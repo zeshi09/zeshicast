@@ -80,26 +80,19 @@ pub fn metric_graph() -> MetricGraph {
         let h = height as f64;
         let pad_x = 5.0;
         let pad_y = 5.0;
-        if w <= pad_x * 2.0 || h <= pad_y * 2.0 || values.is_empty() {
+        if w <= pad_x * 2.0 || h <= pad_y * 2.0 {
             return;
         }
 
-        let n = values.len();
-        let max_slots = MAX_METRIC_SAMPLES.max(n);
-        let step = (w - pad_x * 2.0) / (max_slots.saturating_sub(1).max(1)) as f64;
+        // A baseline track spans the full width so a history that has not
+        // filled yet reads as a chart waiting for data, not as a stray glyph.
+        set_source(cr, (r, g, b, 0.14));
+        cr.set_line_width(1.0);
+        cr.move_to(pad_x, h - pad_y + 0.5);
+        cr.line_to(w - pad_x, h - pad_y + 0.5);
+        let _ = cr.stroke();
 
-        let pts: Vec<(f64, f64)> = values
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                // Newest sample at the right edge: a history that is still
-                // filling grows leftwards like a timeline, instead of a
-                // stub squeezed against the left edge.
-                let x = w - pad_x - (n - 1 - i) as f64 * step;
-                let y = h - pad_y - (v.clamp(0.0, 1.0) * (h - pad_y * 2.0));
-                (x, y)
-            })
-            .collect();
+        let pts = sample_points(&values, w, h, pad_x, pad_y);
 
         if pts.is_empty() {
             return;
@@ -154,6 +147,30 @@ pub fn metric_graph() -> MetricGraph {
     });
 
     MetricGraph { area, values }
+}
+
+/// Minimum samples before a line is drawn: fewer is a point, not a trend.
+const MIN_DRAWN_SAMPLES: usize = 2;
+
+/// Plot positions for the samples: spread across the full width (oldest at
+/// the left edge, newest at the right) so the line never huddles in a corner
+/// while the history fills. Too few samples give no points: the baseline
+/// track alone is drawn.
+fn sample_points(values: &[f64], w: f64, h: f64, pad_x: f64, pad_y: f64) -> Vec<(f64, f64)> {
+    let n = values.len();
+    if n < MIN_DRAWN_SAMPLES {
+        return Vec::new();
+    }
+    let step = (w - pad_x * 2.0) / (n - 1) as f64;
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let x = pad_x + i as f64 * step;
+            let y = h - pad_y - (v.clamp(0.0, 1.0) * (h - pad_y * 2.0));
+            (x, y)
+        })
+        .collect()
 }
 
 fn get_control_points(
@@ -222,6 +239,22 @@ mod tests {
         assert_eq!(c.usage(0.2, 0.6, 0.8), (0.1, 0.1, 0.1, 0.55));
         assert_eq!(c.usage(0.7, 0.6, 0.8), (0.7, 0.3, 0.0, 1.0));
         assert_eq!(c.usage(0.9, 0.6, 0.8), (0.9, 0.1, 0.1, 1.0));
+    }
+
+    #[test]
+    fn sample_points_span_the_full_width_however_few_samples() {
+        let pts = sample_points(&[0.0, 0.5, 1.0], 120.0, 34.0, 5.0, 5.0);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0].0, 5.0, "oldest sample at the left edge");
+        assert_eq!(pts[2].0, 115.0, "newest sample at the right edge");
+        assert_eq!(pts[0].1, 29.0, "zero sits on the baseline");
+        assert_eq!(pts[2].1, 5.0, "full scale sits at the top");
+    }
+
+    #[test]
+    fn sample_points_wait_for_a_trend() {
+        assert!(sample_points(&[], 120.0, 34.0, 5.0, 5.0).is_empty());
+        assert!(sample_points(&[0.4], 120.0, 34.0, 5.0, 5.0).is_empty());
     }
 
     #[test]

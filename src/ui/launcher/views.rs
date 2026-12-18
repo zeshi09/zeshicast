@@ -307,6 +307,20 @@ fn wifi_network_for(ssid: &str) -> Option<crate::services::network::WifiNetworkS
         .find(|network| network.ssid == ssid)
 }
 
+/// What Enter does on a network row, for the footer hint: the same branches
+/// as [`activate_network_row`].
+pub(crate) fn network_enter_label(row: &gtk::ListBoxRow) -> Option<&'static str> {
+    if let Some(ssid) = row_wifi_ssid(row) {
+        wifi_network_for(&ssid).map(|network| crate::ui::views::network::wifi_enter_hint(&network))
+    } else if row_interface_name(row).is_some() {
+        Some("Copy IP")
+    } else if row.widget_name().starts_with("vpn:") {
+        Some("Disconnect")
+    } else {
+        None
+    }
+}
+
 /// R3.4: what Enter / a click does on a Wi-Fi row. Decided by `wifi_intent`
 /// from the snapshot and the pending operation — a row's CSS class only
 /// paints it.

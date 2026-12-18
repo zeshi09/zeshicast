@@ -52,8 +52,8 @@ linux
 - **Name:** Zeshicast.
 - **Tone & Voice:** "Quiet Linux Cockpit" — dense, calm, precise, utilitarian, and distraction-free.
 - **Visual References:** Raycast v2 layout density and handoff styling (`design_handoff_zeshicast/zeshicast-gtk4.css`, `design_handoff_zeshicast/zeshicast.html`).
-- **Typography Identity:** `Outfit` for UI headings and titles, `JetBrains Mono` for code, shortcuts, and keycaps, fallback to `Inter` and `Noto Sans`.
-- **System Theme Harmony:** Follows active GTK theme colors (`@window_bg_color`, `@window_fg_color`, `@accent_color`), accented by four semantic color tokens (`ac_purple`: `#8B7CF8`, `ac_amber`: `#F5A623`, `ac_green`: `#4BD98A`, `ac_red`: `#FF6B5F`).
+- **Typography Identity:** `Outfit` (fallback `Inter`, `Noto Sans`) for all UI text including keycaps, on an 11/13/15/17px scale with an 11px floor, weight 500 for titles and labels, sentence case; `JetBrains Mono` only for identifiers, paths and typed values.
+- **System Theme Harmony:** Follows the active GTK theme colors (`@window_bg_color`, `@window_fg_color`) and the system `@accent_color`; three semantic tokens per theme (`ac_amber`, `ac_green`, `ac_red`) and two text tiers (`fg_secondary`, `fg_tertiary`). Data is neutral: the accent marks only the selection, the primary action and an active state. Full token table in `docs/DESIGN.md`.
 
 ## Evidence on Hand
 
@@ -73,6 +73,8 @@ linux
 ## Accessibility & Inclusion
 
 - High-contrast text legibility respecting system themes and dark modes.
-- Monospace keycap badges (`[Enter]`, `[Ctrl+K]`) with explicit visual cues for all keyboard shortcuts.
-- Clear visual warning distinctions (`ac_red` / `#FF6B5F`) for destructive actions (process kill, system shutdown, clipboard clear).
+- One keycap style (body face, tabular numerals, no brackets) for every keyboard shortcut, and keycap + label hints in every sub-view footer.
+- Every text token is checked at 4.5:1 or better on base, selected and card surfaces in both themes (`scripts/contrast-check.py`); the selected row reads by its fill alone, with the accent stripe as a second cue.
+- Clear warning distinctions (`ac_red`) for destructive actions and critical notifications, carried by an icon or border, never by colour alone on the selection edge.
+- Motion follows `gtk-enable-animations`.
 - Semantic keyboard navigation skipping non-actionable headers and separator rows.

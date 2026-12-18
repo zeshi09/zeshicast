@@ -45,8 +45,8 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
     let cat_bar = GtkBox::new(Orientation::Horizontal, 4);
     cat_bar.set_margin_top(6);
     cat_bar.set_margin_bottom(6);
-    cat_bar.set_margin_start(10);
-    cat_bar.set_margin_end(10);
+    cat_bar.set_margin_start(14);
+    cat_bar.set_margin_end(14);
     cat_scroll.set_child(Some(&cat_bar));
     root.append(&cat_scroll);
 
@@ -63,11 +63,20 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
     flow.set_min_children_per_line(6);
     flow.set_column_spacing(2);
     flow.set_row_spacing(2);
-    flow.set_margin_start(8);
-    flow.set_margin_end(8);
+    flow.set_margin_start(12);
+    flow.set_margin_end(12);
     flow.set_margin_top(4);
     flow_scroll.set_child(Some(&flow));
     root.append(&flow_scroll);
+
+    // A search with no hits is a message, not a blank grid.
+    let empty = crate::ui::empty_state::empty_state(
+        "edit-find-symbolic",
+        "No emoji found",
+        "Try a different word, or pick a category",
+    );
+    empty.set_visible(false);
+    root.append(&empty);
 
     // Build category buttons and initial grid
     const CATEGORIES: &[(&str, &str)] = &[
@@ -105,6 +114,8 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
         let pick_c = Rc::clone(&pick);
         let active_cat_c = Rc::clone(&active_cat);
         let cat_bar_c = cat_bar.clone();
+        let scroll_c = flow_scroll.clone();
+        let empty_c = empty.clone();
         let cat_id_s = cat_id.to_string();
         btn.connect_clicked(move |clicked_btn| {
             // Update active category
@@ -130,6 +141,7 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
             );
             // Repopulate grid
             populate_emoji_flow(&flow_c, &cat_id_s, "", &state_c, &pick_c);
+            show_results(&scroll_c, &empty_c, state_c.borrow().entries.len());
         });
         cat_bar.append(&btn);
     }
@@ -143,9 +155,12 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
         let state_c = Rc::clone(&state);
         let pick_c = Rc::clone(&pick);
         let active_cat_c = Rc::clone(&active_cat);
+        let scroll_c = flow_scroll.clone();
+        let empty_c = empty.clone();
         search.connect_changed(move |entry| {
             let query = entry.text().to_string();
             populate_emoji_flow(&flow_c, &active_cat_c.borrow(), &query, &state_c, &pick_c);
+            show_results(&scroll_c, &empty_c, state_c.borrow().entries.len());
         });
     }
 
@@ -318,6 +333,12 @@ fn scroll_flow_child_into_view(flow: &gtk::FlowBox, child: &gtk::FlowBoxChild) {
     }
 }
 
+/// The grid when there are emoji, the empty state when there are none.
+fn show_results(grid: &gtk::ScrolledWindow, empty: &GtkBox, count: usize) {
+    grid.set_visible(count > 0);
+    empty.set_visible(count == 0);
+}
+
 fn populate_emoji_flow(
     flow: &gtk::FlowBox,
     category: &str,
@@ -349,6 +370,7 @@ fn populate_emoji_flow(
         btn.set_width_request(36);
         btn.set_height_request(36);
         btn.set_tooltip_text(Some(name));
+        crate::ui::a11y::name(&btn, name, None);
 
         let pick_c = Rc::clone(pick);
         btn.connect_clicked(move |_| {

@@ -36,8 +36,11 @@ pub(crate) struct LauncherChrome {
     pub(crate) back_btn: Button,
     /// Q3.1: one tip per opening under the empty search.
     pub(crate) hint_label: Label,
-    /// R2.14: the current view's key hints.
-    pub(crate) view_hints: Label,
+    /// R2.14: the current view's key hints, keycap + label pairs.
+    pub(crate) view_hints: GtkBox,
+    /// The optional status on the right of a sub-view's header (a count, a
+    /// state): set with `crate::ui::set_header_status`.
+    pub(crate) header_status: Label,
 }
 
 /// Everything a launcher handler can act on. Cloning it clones handles

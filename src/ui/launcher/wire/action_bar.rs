@@ -26,7 +26,6 @@ pub(crate) fn build() -> (GtkBox, Label, ActionBarButtons) {
     // Center: result counter (hidden when no results)
     let counter = Label::new(None);
     counter.add_css_class("result-counter");
-    counter.set_hexpand(true);
     counter.set_halign(gtk::Align::Center);
     counter.set_visible(false);
 
@@ -35,12 +34,19 @@ pub(crate) fn build() -> (GtkBox, Label, ActionBarButtons) {
     let actions = footer_button("Actions");
     actions.set_tooltip_text(Some("Actions  Ctrl+K"));
 
-    bar.append(&folder);
-    bar.append(&pin);
-    bar.append(&copy);
-    bar.append(&run);
-    bar.append(&counter);
-    bar.append(&actions);
+    // R7.4: three fixed slots, so hiding the counter (one result, or none)
+    // no longer lets the Actions button slide left next to the icons.
+    let icons = GtkBox::new(Orientation::Horizontal, 6);
+    icons.append(&folder);
+    icons.append(&pin);
+    icons.append(&copy);
+    icons.append(&run);
+    let slots = gtk::CenterBox::new();
+    slots.set_hexpand(true);
+    slots.set_start_widget(Some(&icons));
+    slots.set_center_widget(Some(&counter));
+    slots.set_end_widget(Some(&actions));
+    bar.append(&slots);
     let buttons = ActionBarButtons {
         folder,
         pin,

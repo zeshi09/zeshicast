@@ -77,6 +77,24 @@ fn emit_closed(id: u32, reason: crate::services::notifications::CloseReason) {
     }
 }
 
+/// Tell the notification's client that its action was invoked (unicast to
+/// the sender that created it, like a real daemon would).
+fn emit_action(id: u32, key: &str, sender: Option<&str>) {
+    let connection = CLOSE_CONNECTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(connection) = connection {
+        let _ = connection.emit_signal(
+            sender,
+            PATH,
+            IFACE,
+            "ActionInvoked",
+            Some(&(id, key).to_variant()),
+        );
+    }
+}
+
 /// R3.7: read the `urgency` and `transient` hints out of `a{sv}`.
 fn hints_of(hints: Option<glib::Variant>) -> (bool, bool) {
     let Some(hints) = hints else {
@@ -171,6 +189,7 @@ fn register_object(connection: &gio::DBusConnection) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = Some(connection.clone());
     crate::services::notifications::set_close_hook(emit_closed);
+    crate::services::notifications::set_action_hook(emit_action);
 
     match connection
         .register_object(PATH, &interface)
@@ -227,6 +246,10 @@ fn handle_method_call(
             let body = child_string(4);
             let hints = (params.n_children() > 6).then(|| params.child_value(6));
             let expire_timeout = child_i32(7);
+            let actions = (params.n_children() > 5)
+                .then(|| params.child_value(5).get::<Vec<String>>())
+                .flatten()
+                .unwrap_or_default();
             let (critical, transient) = hints_of(hints);
             let request = crate::services::notifications::NotificationRequest {
                 app_name,
@@ -236,6 +259,7 @@ fn handle_method_call(
                 critical,
                 transient,
                 expire_timeout,
+                actions,
             };
             let shown = request.clone();
             let id = crate::services::notifications::push_request_from(request, _sender);
@@ -278,6 +302,7 @@ fn handle_method_call(
             let caps = vec![
                 "body".to_string(),
                 "persistence".to_string(),
+                "actions".to_string(),
                 "icon-static".to_string(),
             ];
             invocation.return_value(Some(&(caps,).to_variant()));

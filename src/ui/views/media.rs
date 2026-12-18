@@ -64,10 +64,28 @@ pub struct MediaView {
     pub time_pos: Label,
     pub time_total: Label,
     pub art_picture: Image,
-    pub art_icon: Label,
+    pub art_icon: Image,
+    /// The player block (art, track, scrubber, transport); hidden when no player runs.
+    player_box: GtkBox,
+    /// Shown instead of `player_box` when no player runs.
+    empty: GtkBox,
     /// Last art URL we loaded, so we don't refetch on every refresh tick.
     art_url: Rc<RefCell<Option<String>>>,
     scrub: Rc<ScrubState>,
+}
+
+impl MediaView {
+    /// Whether a player is shown (the transport keys have something to drive).
+    pub fn has_player(&self) -> bool {
+        // `get_visible`, not `is_visible` (which also needs the page shown).
+        self.player_box.get_visible()
+    }
+
+    /// Calls `f` whenever a player appears or goes away, so whatever depends on
+    /// [`Self::has_player`] (the footer hints) can follow.
+    pub fn connect_player_changed(&self, f: impl Fn() + 'static) {
+        self.player_box.connect_visible_notify(move |_| f());
+    }
 }
 
 pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
@@ -77,6 +95,16 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     root.set_margin_bottom(18);
     root.set_margin_start(14);
     root.set_margin_end(14);
+
+    // The player block is one widget so it can give way to the empty state.
+    let player_box = GtkBox::new(Orientation::Vertical, 0);
+    root.append(&player_box);
+    let empty = crate::ui::empty_state::empty_state(
+        "audio-x-generic-symbolic",
+        "No active player",
+        "Start a media player and it appears here",
+    );
+    root.append(&empty);
 
     // ── Album art + track info ───────────────────────────────────────────────
     let info_row = GtkBox::new(Orientation::Horizontal, 16);
@@ -92,7 +120,8 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     // out and stretching the art box / info row.
     art.set_hexpand(false);
     art.set_vexpand(false);
-    let art_icon = Label::new(Some("♪"));
+    let art_icon = Image::from_icon_name("audio-x-generic-symbolic");
+    art_icon.set_pixel_size(32);
     art_icon.set_vexpand(true);
     art_icon.set_hexpand(true);
     art_icon.set_valign(gtk::Align::Center);
@@ -100,7 +129,7 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     art_icon.add_css_class("media-art-icon");
     art.append(&art_icon);
 
-    // Real album art (shown instead of the ♪ glyph once loaded). A fixed-size
+    // Real album art (shown instead of the generic icon once loaded). A fixed-size
     // Image scales the (large) cover texture down to 96px.
     let art_picture = Image::new();
     art_picture.set_pixel_size(96);
@@ -134,14 +163,14 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     track_info.append(&player);
     track_info.append(&status);
     info_row.append(&track_info);
-    root.append(&info_row);
+    player_box.append(&info_row);
 
     // ── Scrubber (GtkScale) ──────────────────────────────────────────────────
     let scrubber = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     scrubber.set_draw_value(false);
     scrubber.set_hexpand(true);
     scrubber.set_margin_bottom(4);
-    root.append(&scrubber);
+    player_box.append(&scrubber);
 
     // Time labels
     let time_row = GtkBox::new(Orientation::Horizontal, 0);
@@ -156,7 +185,7 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     time_row.append(&time_pos);
     time_row.append(&time_spacer);
     time_row.append(&time_total);
-    root.append(&time_row);
+    player_box.append(&time_row);
 
     // ── Playback controls ────────────────────────────────────────────────────
     let controls = GtkBox::new(Orientation::Horizontal, 10);
@@ -219,13 +248,14 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     controls.append(&play_pause);
     controls.append(&seek_fwd);
     controls.append(&next);
-    root.append(&controls);
+    player_box.append(&controls);
 
     // Absorbs the remaining height so the player stays pinned to the top
     // (matching the mockup) instead of centring/floating in the page.
     let spacer = GtkBox::new(Orientation::Vertical, 0);
     spacer.set_vexpand(true);
-    root.append(&spacer);
+    player_box.append(&spacer);
+    player_box.set_vexpand(true);
 
     let view = MediaView {
         root,
@@ -240,6 +270,8 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
         time_total,
         art_picture,
         art_icon,
+        player_box,
+        empty,
         art_url: Rc::new(RefCell::new(None)),
         scrub: scrub_state,
     };
@@ -279,7 +311,7 @@ fn media_play_btn(_icon: &str) -> Button {
 
 /// Swap the album art when the URL changes. `file://` loads synchronously;
 /// `http(s)://` is fetched on a background thread (cached by URL so we don't
-/// refetch on every refresh tick). Falls back to the ♪ glyph when absent.
+/// refetch on every refresh tick). Falls back to the generic audio icon when absent.
 fn update_media_art(view: &MediaView, art_url: Option<&str>) {
     if view.art_url.borrow().as_deref() == art_url {
         return; // unchanged — nothing to do
@@ -385,8 +417,32 @@ fn fmt_secs(s: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// The line under the artist: the album, or the player when there is none.
+/// (The player always stays in the title's tooltip; no dot-joined strings.)
+fn meta_line(album: Option<&str>, player: &str) -> String {
+    match album {
+        Some(album) if !album.is_empty() => album.to_string(),
+        _ => player.to_string(),
+    }
+}
+
+/// Whether the player block or the empty state is on screen.
+fn shows_player(snapshot: &MediaSnapshot) -> bool {
+    snapshot.is_active()
+}
+
 pub fn set_media_snapshot(view: &MediaView, snapshot: &MediaSnapshot) {
-    if snapshot.is_active() {
+    let active = shows_player(snapshot);
+    view.player_box.set_visible(active);
+    view.empty.set_visible(!active);
+    // Accent only when a player is ready to be controlled.
+    view.play_pause.set_sensitive(active);
+    if active {
+        view.play_pause.add_css_class("ready");
+    } else {
+        view.play_pause.remove_css_class("ready");
+    }
+    if active {
         // Title (bold) · artist · "album · player" — matches the mockup.
         view.title
             .set_text(snapshot.title.as_deref().unwrap_or("Unknown track"));
@@ -394,13 +450,9 @@ pub fn set_media_snapshot(view: &MediaView, snapshot: &MediaSnapshot) {
             .set_text(snapshot.artist.as_deref().unwrap_or(""));
 
         let player = snapshot.player.as_deref().unwrap_or("");
-        let meta = match snapshot.album.as_deref() {
-            Some(album) if !album.is_empty() && !player.is_empty() => {
-                format!("{album}  ·  {player}")
-            }
-            Some(album) if !album.is_empty() => album.to_string(),
-            _ => player.to_string(),
-        };
+        let meta = meta_line(snapshot.album.as_deref(), player);
+        view.title
+            .set_tooltip_text((!player.is_empty()).then_some(player));
         view.status.set_text(&meta);
 
         update_media_art(view, snapshot.art_url.as_deref());
@@ -472,6 +524,24 @@ mod tests {
             state.accepts_snapshot(requested_at + SEEK_SETTLE, 12.0),
             "a seek that never landed must not block the UI for good"
         );
+    }
+
+    #[test]
+    fn the_meta_line_is_the_album_or_else_the_player() {
+        assert_eq!(meta_line(Some("Kind of Blue"), "mpv"), "Kind of Blue");
+        assert_eq!(meta_line(Some(""), "mpv"), "mpv");
+        assert_eq!(meta_line(None, "mpv"), "mpv");
+    }
+
+    #[test]
+    fn no_player_and_no_title_means_the_empty_state() {
+        let idle = MediaSnapshot::default();
+        assert!(!shows_player(&idle));
+        let playing = MediaSnapshot {
+            player: Some("mpv".into()),
+            ..MediaSnapshot::default()
+        };
+        assert!(shows_player(&playing));
     }
 
     #[test]

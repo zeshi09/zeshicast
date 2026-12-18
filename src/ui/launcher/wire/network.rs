@@ -5,6 +5,16 @@ use super::*;
 pub(crate) fn wire(ctx: &LauncherContext) {
     let network_view = &ctx.views.network_view;
     {
+        // The footer says what Enter does on the selected row (Connect,
+        // Disconnect, Copy IP).
+        let hints_ctx = ctx.clone();
+        network_view.list.connect_row_selected(move |_, _| {
+            if hints_ctx.navigation.current() == crate::ui::LauncherView::Network {
+                super::search::refresh_view_hints(&hints_ctx, crate::ui::LauncherView::Network);
+            }
+        });
+    }
+    {
         let window = ctx.window.clone();
         network_view.list.connect_row_activated(move |list, row| {
             activate_network_row(&window, list, row);

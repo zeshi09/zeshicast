@@ -14,24 +14,28 @@ pub struct ClipboardHistoryView {
     pub detail_size: Label,
     pub detail_mime: Label,
     pub copy: Button,
+    empty: GtkBox,
 }
 
 pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryView {
     let root = GtkBox::new(Orientation::Horizontal, 0);
     root.set_vexpand(true);
 
-    // ── Left panel: list (216px fixed width) ─────────────────────────────────
+    // ── Left panel: list (280px, wide enough for a readable first line) ─────────────────────────────────
     let left_panel = GtkBox::new(Orientation::Vertical, 0);
-    left_panel.set_width_request(216);
+    left_panel.set_width_request(280);
 
     // filter bar at top
     let filters = StringList::new(&["All", "Text", "URL", "Command", "Code", "Image"]);
     let filter = DropDown::new(Some(filters), gtk::Expression::NONE);
     filter.set_selected(0);
+    // A 12px control chip (CSS: .clipboard-filter), not a heading.
+    filter.add_css_class("clipboard-filter");
+    filter.set_halign(gtk::Align::Start);
     filter.set_margin_top(8);
-    filter.set_margin_bottom(4);
-    filter.set_margin_start(10);
-    filter.set_margin_end(10);
+    filter.set_margin_bottom(6);
+    filter.set_margin_start(14);
+    filter.set_margin_end(14);
     left_panel.append(&filter);
 
     // separator
@@ -62,8 +66,9 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     meta_bar.add_css_class("ai-model-bar");
 
     let detail_kind = Label::new(Some("Text"));
+    // Data is neutral: the kind chip carries no accent (CSS: .kind-chip).
     detail_kind.add_css_class("ai-model-btn");
-    detail_kind.add_css_class("active");
+    detail_kind.add_css_class("kind-chip");
     detail_kind.set_valign(gtk::Align::Center);
 
     let meta_spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -116,6 +121,14 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     detail_image.set_visible(false);
     content_box.append(&detail_image);
 
+    let empty = crate::ui::empty_state::empty_state(
+        "edit-paste-symbolic",
+        "Nothing copied yet",
+        "Copied text and images appear here.",
+    );
+    empty.set_visible(false);
+    content_box.append(&empty);
+
     content_scroll.set_child(Some(&content_box));
     right_panel.append(&content_scroll);
 
@@ -124,13 +137,14 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     detail_title.set_visible(false);
     right_panel.append(&detail_title);
 
-    // Copy button (full width, bottom)
+    // Copy button: Enter already copies, so this is a small right-aligned
+    // widget button rather than a full-width bar.
     let copy_row = GtkBox::new(Orientation::Horizontal, 0);
     copy_row.add_css_class("ai-input-row");
 
-    let copy = Button::with_label("Copy to clipboard");
-    copy.add_css_class("ai-send-btn");
-    copy.add_css_class("neutral");
+    let copy = Button::with_label("Copy");
+    copy.add_css_class("widget-btn");
+    copy.set_halign(gtk::Align::End);
     copy.set_hexpand(true);
     copy_row.append(&copy);
     right_panel.append(&copy_row);
@@ -152,6 +166,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
         detail_size,
         detail_mime,
         copy,
+        empty,
     };
     set_clipboard_detail(&view, items.first());
     view
@@ -182,26 +197,26 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
     PREVIEW_PATH.with(|current| *current.borrow_mut() = None);
     let Some(item) = item else {
         // An empty history is a state to explain, not a selection: no
-        // selectable (and pre-selected) text, no kind badge, nothing to copy.
-        view.detail_preview.set_visible(true);
+        // selectable text, no kind badge, nothing to copy.
+        view.detail_preview.set_visible(false);
         view.detail_image.set_visible(false);
-        view.detail_preview.set_selectable(false);
-        view.detail_preview
-            .set_text("Nothing copied yet. Copied text and images appear here.");
+        view.empty.set_visible(true);
         view.detail_kind.set_visible(false);
         view.detail_size.set_text("");
         view.detail_mime.set_text("");
-        view.copy.set_sensitive(false);
+        view.copy.set_visible(false);
         return;
     };
 
+    view.empty.set_visible(false);
     view.detail_preview.set_selectable(true);
     view.detail_kind.set_visible(true);
+    view.copy.set_visible(true);
     view.copy.set_sensitive(true);
     view.detail_kind.set_text(item.kind.label());
     if let Some(ts) = item.timestamp {
         view.detail_mime
-            .set_text(&format!("·  {}", crate::config::format_time_ago(ts)));
+            .set_text(&crate::config::format_time_ago(ts));
     } else {
         view.detail_mime.set_text("");
     }
@@ -269,9 +284,9 @@ fn clipboard_row(item: &ClipboardSummary) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 8);
-    layout.set_margin_start(12);
-    layout.set_margin_end(12);
+    let layout = GtkBox::new(Orientation::Horizontal, 12);
+    layout.set_margin_start(14);
+    layout.set_margin_end(14);
     layout.set_valign(gtk::Align::Center);
 
     // Type icon (16×16; image entries use the generic image icon).
@@ -310,7 +325,7 @@ fn clipboard_row(item: &ClipboardSummary) -> gtk::ListBoxRow {
         text.append(&ago);
     }
 
-    layout.append(&icon);
+    layout.append(&crate::ui::icon_slot(&icon));
     layout.append(&text);
     row.set_child(Some(&layout));
     row

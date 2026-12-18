@@ -264,8 +264,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Notifications,
         "Enter",
-        "Dismiss",
-        ShortcutAction::DismissItem,
+        "Open",
+        ShortcutAction::Choose,
     ),
     view(
         LauncherView::Notifications,
@@ -441,27 +441,95 @@ pub(crate) fn cheat_sheet() -> Vec<(&'static str, &'static str)> {
     rows
 }
 
-/// R2.14: the contextual footer hints for a view, generated from the table.
-pub(crate) fn footer_hints(view: LauncherView) -> String {
-    let mut parts: Vec<String> = Vec::new();
+/// One footer hint: the key(s), drawn on a keycap, and what they do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hint {
+    pub(crate) keys: &'static str,
+    pub(crate) label: &'static str,
+}
+
+/// What the current view knows about its state, for hints that depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HintContext {
+    /// What Enter does on the selected row, when that depends on the row
+    /// (Network: "Connect" or "Disconnect").
+    pub(crate) enter_label: Option<&'static str>,
+    /// The view's list has nothing in it: keys that act on a selected row
+    /// have nothing to act on and are not offered.
+    pub(crate) list_empty: bool,
+}
+
+/// Actions that need a selected row to do anything.
+fn acts_on_selection(action: ShortcutAction) -> bool {
+    matches!(
+        action,
+        ShortcutAction::Choose
+            | ShortcutAction::MoveDown
+            | ShortcutAction::DeleteItem
+            | ShortcutAction::DismissItem
+            | ShortcutAction::EditSnippet
+            | ShortcutAction::SwitchAudioLists
+            | ShortcutAction::ActivateAudio
+            | ShortcutAction::PlayPause
+    )
+}
+
+/// R2.14: the contextual footer hints for a view in a given state, generated
+/// from the table: keycap + label pairs in table order, with "Esc Back"
+/// always offered in a sub-view.
+pub(crate) fn footer_hints_in(view: LauncherView, context: HintContext) -> Vec<Hint> {
+    let mut hints: Vec<Hint> = Vec::new();
     for shortcut in SHORTCUTS {
         let applies = match shortcut.scope {
             ShortcutScope::Root => view == LauncherView::Root,
             ShortcutScope::View(target) => target == view,
             ShortcutScope::Global => false,
         };
-        if !applies {
+        if !applies || (context.list_empty && acts_on_selection(shortcut.action)) {
             continue;
         }
-        let line = format!("{} {}", shortcut.keys, shortcut.label);
-        if !parts.contains(&line) {
-            parts.push(line);
+        let label = match context.enter_label {
+            Some(label) if shortcut.keys == "Enter" => label,
+            _ => shortcut.label,
+        };
+        let hint = Hint {
+            keys: shortcut.keys,
+            label,
+        };
+        if !hints.contains(&hint) {
+            hints.push(hint);
         }
     }
-    if view != LauncherView::Root && !parts.iter().any(|part| part.starts_with("Esc ")) {
-        parts.push("Esc Back".to_string());
+    if view != LauncherView::Root && !hints.iter().any(|hint| hint.keys == "Esc") {
+        hints.push(Hint {
+            keys: "Esc",
+            label: "Back",
+        });
     }
-    parts.join("  ·  ")
+    hints
+}
+
+/// Fill the footer strip with keycap + label pairs (owner decision 4: one
+/// keycap style, no dot-joined string). Labels ellipsize so a long list can
+/// never widen the window.
+pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
+    use gtk::prelude::*;
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    for hint in hints {
+        let pair = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let keycap = gtk::Label::new(Some(hint.keys));
+        keycap.add_css_class("keycap");
+        keycap.set_valign(gtk::Align::Center);
+        let label = gtk::Label::new(Some(hint.label));
+        label.add_css_class("view-hint-label");
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_valign(gtk::Align::Center);
+        pair.append(&keycap);
+        pair.append(&label);
+        container.append(&pair);
+    }
 }
 
 #[cfg(test)]
@@ -502,16 +570,91 @@ mod tests {
         assert!(rows.len() <= SHORTCUTS.len());
     }
 
+    fn footer_hints(view: LauncherView) -> Vec<Hint> {
+        footer_hints_in(view, HintContext::default())
+    }
+
+    fn has(hints: &[Hint], keys: &str, label: &str) -> bool {
+        hints
+            .iter()
+            .any(|hint| hint.keys == keys && hint.label == label)
+    }
+
     #[test]
     fn footer_hints_follow_the_view() {
         let root = footer_hints(LauncherView::Root);
-        assert!(root.contains("Enter Run selected"));
-        assert!(!root.contains("Delete"));
+        assert!(has(&root, "Enter", "Run selected"));
+        assert!(!root.iter().any(|hint| hint.keys == "Delete"));
         let clipboard = footer_hints(LauncherView::Clipboard);
-        assert!(clipboard.starts_with("Esc Back") || clipboard.contains("Esc Back"));
-        assert!(clipboard.contains("Delete Delete entry"));
+        assert!(has(&clipboard, "Esc", "Back"));
+        assert!(has(&clipboard, "Delete", "Delete entry"));
         let emoji = footer_hints(LauncherView::Emoji);
-        assert!(emoji.contains("Enter Pick first result"));
+        assert!(has(&emoji, "Enter", "Pick first result"));
+    }
+
+    #[test]
+    fn footer_hints_are_keycap_label_pairs_without_separators() {
+        for view in [
+            LauncherView::Clipboard,
+            LauncherView::Notifications,
+            LauncherView::Network,
+            LauncherView::SystemMonitor,
+        ] {
+            let hints = footer_hints(view);
+            assert!(!hints.is_empty());
+            for hint in &hints {
+                assert!(!hint.keys.is_empty() && !hint.label.is_empty());
+                assert!(!hint.label.contains('·') && !hint.keys.contains('·'));
+            }
+            // Esc is offered exactly once.
+            assert_eq!(hints.iter().filter(|hint| hint.keys == "Esc").count(), 1);
+        }
+    }
+
+    #[test]
+    fn notification_enter_opens_and_delete_dismisses() {
+        let hints = footer_hints(LauncherView::Notifications);
+        assert!(has(&hints, "Enter", "Open"));
+        assert!(has(&hints, "Delete", "Dismiss"));
+        assert!(!has(&hints, "Enter", "Dismiss"));
+    }
+
+    #[test]
+    fn hints_follow_the_selected_row_and_an_empty_list() {
+        let connected = HintContext {
+            enter_label: Some("Disconnect"),
+            ..HintContext::default()
+        };
+        let network = footer_hints_in(LauncherView::Network, connected);
+        assert!(has(&network, "Enter", "Disconnect"));
+        assert!(!has(&network, "Enter", "Connect"));
+
+        let empty = HintContext {
+            list_empty: true,
+            ..HintContext::default()
+        };
+        let extensions = footer_hints_in(LauncherView::Extensions, empty);
+        assert!(!extensions.iter().any(|hint| hint.keys == "Enter"));
+        assert!(has(&extensions, "Esc", "Back"));
+
+        // No device / no player: only the way out is offered.
+        for view in [LauncherView::Audio, LauncherView::Media] {
+            let hints = footer_hints_in(view, empty);
+            assert_eq!(
+                hints,
+                vec![Hint {
+                    keys: "Esc",
+                    label: "Back"
+                }],
+                "{view:?}"
+            );
+            assert!(footer_hints(view).len() > 1);
+        }
+        assert!(has(
+            &footer_hints(LauncherView::Extensions),
+            "Enter",
+            "Details"
+        ));
     }
 
     #[test]

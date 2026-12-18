@@ -168,9 +168,77 @@ fn selectable_position(list: &ListBox, row: &gtk::ListBoxRow) -> (usize, usize) 
     (position, total)
 }
 
+/// Rebuild the footer's key hints for `view` from the shortcut table and
+/// what the view currently shows (the selected network row, an empty list).
+pub(crate) fn refresh_view_hints(ctx: &LauncherContext, view: crate::ui::LauncherView) {
+    use crate::ui::LauncherView;
+    let hints = if view == LauncherView::Root {
+        Vec::new()
+    } else {
+        let context = crate::ui::shortcuts::HintContext {
+            enter_label: match view {
+                LauncherView::Network => ctx
+                    .views
+                    .network_view
+                    .list
+                    .selected_row()
+                    .and_then(|row| network_enter_label(&row)),
+                _ => None,
+            },
+            list_empty: match view {
+                LauncherView::Extensions => !has_actionable_row(&ctx.views.extension_view.list),
+                LauncherView::Audio => !ctx.views.audio_view.has_devices(),
+                LauncherView::Media => !ctx.views.media_view.has_player(),
+                _ => false,
+            },
+        };
+        crate::ui::shortcuts::footer_hints_in(view, context)
+    };
+    crate::ui::shortcuts::fill_view_hints(&ctx.chrome.view_hints, &hints);
+    ctx.chrome.view_hints.set_visible(!hints.is_empty());
+}
+
+/// Audio and Media fill in after the view opens (the first device or player
+/// snapshot arrives later), so their footer hints are rebuilt when that
+/// content appears or goes away, not only on the view change.
+fn refresh_hints_when_content_changes(ctx: &LauncherContext) {
+    use crate::ui::LauncherView;
+    let refresh_if_shown = |view: LauncherView| {
+        let ctx = ctx.clone();
+        move || {
+            if ctx.navigation.current() == view {
+                refresh_view_hints(&ctx, view);
+            }
+        }
+    };
+    ctx.views
+        .audio_view
+        .connect_devices_changed(refresh_if_shown(LauncherView::Audio));
+    ctx.views
+        .media_view
+        .connect_player_changed(refresh_if_shown(LauncherView::Media));
+}
+
+/// Whether a list holds a row Enter could act on (an empty state or a
+/// section header does not count).
+fn has_actionable_row(list: &ListBox) -> bool {
+    let mut child = list.first_child();
+    while let Some(widget) = child {
+        if let Some(row) = widget.downcast_ref::<gtk::ListBoxRow>()
+            && row.is_selectable()
+            && row.is_activatable()
+        {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
 /// The search bar and footer follow the current view: the back button, the
 /// key hints and the status strip's clock.
 pub(crate) fn wire_chrome(ctx: &LauncherContext) {
+    refresh_hints_when_content_changes(ctx);
     // Navigation view-change callback — single place managing search bar / back button
     {
         let entry_cb = ctx.entry.clone();
@@ -178,16 +246,12 @@ pub(crate) fn wire_chrome(ctx: &LauncherContext) {
         let back_btn_cb = ctx.chrome.back_btn.clone();
         let ctrl_k_hint_cb = ctx.chrome.ctrl_k_hint.clone();
         let status_strip_cb = ctx.status_strip.clone();
-        let view_hints_cb = ctx.chrome.view_hints.clone();
+        let hints_ctx = ctx.clone();
+        let header_status_cb = ctx.chrome.header_status.clone();
         ctx.navigation.connect_view_changed(move |view| {
             let is_root = view == crate::ui::LauncherView::Root;
-            let hints = if is_root {
-                String::new()
-            } else {
-                crate::ui::shortcuts::footer_hints(view)
-            };
-            view_hints_cb.set_text(&hints);
-            view_hints_cb.set_visible(!is_root && !hints.is_empty());
+            refresh_view_hints(&hints_ctx, view);
+            crate::ui::show_header_status_for(&header_status_cb, view);
             // The dashboard's own clock is the big one; no second copy below.
             status_strip_cb.show_clock(view != crate::ui::LauncherView::Dashboard);
             entry_cb.set_visible(is_root);

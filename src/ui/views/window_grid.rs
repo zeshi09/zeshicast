@@ -16,29 +16,53 @@ pub struct WindowGridView {
     pub current_position: Rc<RefCell<WindowSnapPosition>>,
 }
 
+/// Key, label and target of every snap hint, one inner slice per grid row.
+/// The keys are the ones the launcher's key handler listens for.
+const HINT_ROWS: [&[(&str, &str, WindowSnapPosition)]; 3] = [
+    &[
+        ("H", "Left half", WindowSnapPosition::LeftHalf),
+        ("L", "Right half", WindowSnapPosition::RightHalf),
+        ("K", "Top half", WindowSnapPosition::TopHalf),
+        ("J", "Bottom half", WindowSnapPosition::BottomHalf),
+        ("F", "Fullscreen", WindowSnapPosition::Fullscreen),
+    ],
+    &[
+        ("C", "Center", WindowSnapPosition::Center),
+        ("1", "Left ⅓", WindowSnapPosition::FirstThird),
+        ("2", "Mid ⅓", WindowSnapPosition::CenterThird),
+        ("3", "Right ⅓", WindowSnapPosition::RightThird),
+        ("4", "Left ⅔", WindowSnapPosition::LeftTwoThirds),
+    ],
+    &[
+        ("5", "Right ⅔", WindowSnapPosition::RightTwoThirds),
+        ("U", "Top-left ¼", WindowSnapPosition::TopLeftQuarter),
+        ("O", "Top-right ¼", WindowSnapPosition::TopRightQuarter),
+        ("N", "Bottom-left ¼", WindowSnapPosition::BottomLeftQuarter),
+        (
+            "M",
+            "Bottom-right ¼",
+            WindowSnapPosition::BottomRightQuarter,
+        ),
+    ],
+];
+
 pub fn window_grid_view() -> WindowGridView {
     let root = GtkBox::new(Orientation::Vertical, 12);
     root.add_css_class("window-grid-view");
     root.set_vexpand(true);
     root.set_hexpand(true);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
+    root.set_margin_start(14);
+    root.set_margin_end(14);
     root.set_margin_top(12);
     root.set_margin_bottom(12);
 
-    let title_box = GtkBox::new(Orientation::Horizontal, 8);
-    let title = Label::new(Some("Window grid"));
-    title.add_css_class("action-panel-title");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-
+    // The back chip above already names the view; the header row carries only
+    // the status, in the secondary tone (an instruction is not a selection).
     let status_label = Label::new(Some("Select window tile region"));
     status_label.add_css_class("window-grid-status");
     status_label.set_xalign(1.0);
-
-    title_box.append(&title);
-    title_box.append(&status_label);
-    root.append(&title_box);
+    status_label.set_hexpand(true);
+    root.append(&status_label);
 
     let current_position = Rc::new(RefCell::new(WindowSnapPosition::LeftHalf));
 
@@ -62,140 +86,32 @@ pub fn window_grid_view() -> WindowGridView {
 
     root.append(&drawing_area);
 
-    // Keyboard Shortcuts / Action bar
-    let hints_box = GtkBox::new(Orientation::Vertical, 6);
-    hints_box.add_css_class("grid-hints-box");
-
-    let row1 = GtkBox::new(Orientation::Horizontal, 8);
-    row1.append(&grid_hint_btn(
-        "H",
-        "Left half",
-        WindowSnapPosition::LeftHalf,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row1.append(&grid_hint_btn(
-        "L",
-        "Right half",
-        WindowSnapPosition::RightHalf,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row1.append(&grid_hint_btn(
-        "K",
-        "Top half",
-        WindowSnapPosition::TopHalf,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row1.append(&grid_hint_btn(
-        "J",
-        "Bottom half",
-        WindowSnapPosition::BottomHalf,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row1.append(&grid_hint_btn(
-        "F",
-        "Fullscreen",
-        WindowSnapPosition::Fullscreen,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row1.append(&grid_hint_btn(
-        "C",
-        "Center",
-        WindowSnapPosition::Center,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-
-    let row2 = GtkBox::new(Orientation::Horizontal, 8);
-    row2.append(&grid_hint_btn(
-        "1",
-        "Left ⅓",
-        WindowSnapPosition::FirstThird,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row2.append(&grid_hint_btn(
-        "2",
-        "Mid ⅓",
-        WindowSnapPosition::CenterThird,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row2.append(&grid_hint_btn(
-        "3",
-        "Right ⅓",
-        WindowSnapPosition::RightThird,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row2.append(&grid_hint_btn(
-        "4",
-        "Left ⅔",
-        WindowSnapPosition::LeftTwoThirds,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row2.append(&grid_hint_btn(
-        "5",
-        "Right ⅔",
-        WindowSnapPosition::RightTwoThirds,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-
-    let row3 = GtkBox::new(Orientation::Horizontal, 8);
-    row3.append(&grid_hint_btn(
-        "U",
-        "Top-left ¼",
-        WindowSnapPosition::TopLeftQuarter,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row3.append(&grid_hint_btn(
-        "I",
-        "Top-right ¼",
-        WindowSnapPosition::TopRightQuarter,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row3.append(&grid_hint_btn(
-        "N",
-        "Bottom-left ¼",
-        WindowSnapPosition::BottomLeftQuarter,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-    row3.append(&grid_hint_btn(
-        "M",
-        "Bottom-right ¼",
-        WindowSnapPosition::BottomRightQuarter,
-        &current_position,
-        &drawing_area,
-        &status_label,
-    ));
-
-    hints_box.append(&row1);
-    hints_box.append(&row2);
-    hints_box.append(&row3);
-    root.append(&hints_box);
+    // Keyboard shortcuts: one homogeneous grid, so the cells align in columns.
+    let hints = gtk::Grid::new();
+    hints.add_css_class("grid-hints-box");
+    hints.set_column_homogeneous(true);
+    hints.set_row_homogeneous(true);
+    hints.set_column_spacing(8);
+    hints.set_row_spacing(6);
+    for (row, items) in HINT_ROWS.iter().enumerate() {
+        for (col, (key, label, pos)) in items.iter().enumerate() {
+            hints.attach(
+                &grid_hint_btn(
+                    key,
+                    label,
+                    *pos,
+                    &current_position,
+                    &drawing_area,
+                    &status_label,
+                ),
+                col as i32,
+                row as i32,
+                1,
+                1,
+            );
+        }
+    }
+    root.append(&hints);
 
     WindowGridView {
         root,
@@ -216,17 +132,24 @@ fn grid_hint_btn(
     let btn = Button::builder().hexpand(true).build();
     btn.add_css_class("dashboard-button");
 
-    let h_box = GtkBox::new(Orientation::Horizontal, 6);
-    let key_lbl = Label::new(Some(&format!("[{key}]")));
-    key_lbl.add_css_class("keycap-badge");
+    let h_box = GtkBox::new(Orientation::Horizontal, 8);
+    // The shared keycap: body face, tabular numerals, no brackets.
+    let key_lbl = Label::new(Some(key));
+    key_lbl.add_css_class("keycap");
+    // Every key cell is the same width, so key cells differ by shape only
+    // and no key looks like a different size of the same glyph.
+    key_lbl.set_width_chars(2);
+    key_lbl.set_xalign(0.5);
 
     let text_lbl = Label::new(Some(label));
     text_lbl.add_css_class("result-title");
     text_lbl.set_xalign(0.0);
+    text_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     h_box.append(&key_lbl);
     h_box.append(&text_lbl);
     btn.set_child(Some(&h_box));
+    crate::ui::a11y::name(&btn, label, Some(&format!("Key {key}")));
 
     let cur_pos_c = Rc::clone(current_pos);
     let area_c = area.clone();
@@ -387,4 +310,28 @@ fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: Wind
     cr.set_line_width(2.0);
     cr.stroke().ok();
     cr.restore().ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hint_keys_and_targets_are_unique() {
+        let all: Vec<_> = HINT_ROWS.iter().flat_map(|row| row.iter()).collect();
+        assert_eq!(all.len(), 15);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.0, b.0, "one key, one snap position");
+                assert!(a.2 != b.2, "one snap position per key: {}", a.1);
+            }
+        }
+    }
+
+    #[test]
+    fn hint_rows_fit_five_homogeneous_columns() {
+        let columns = HINT_ROWS.iter().map(|row| row.len()).max().unwrap_or(0);
+        assert_eq!(columns, 5, "15 hints fill 5 columns by 3 rows");
+        assert!(HINT_ROWS.iter().all(|row| row.len() <= columns));
+    }
 }

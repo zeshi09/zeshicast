@@ -122,6 +122,9 @@ use gtk::prelude::*;
 use gtk::{Box as GtkBox, Entry, Label, Orientation, Paned, Stack};
 use std::collections::HashMap;
 
+/// The settings sidebar's width in px (≈170, R7.8); style.css matches it.
+const SIDEBAR_WIDTH: i32 = 170;
+
 #[derive(Clone)]
 pub struct PreferencesView {
     pub root: GtkBox,
@@ -194,6 +197,9 @@ fn preference_field_row(
 
     let entry = Entry::new();
     entry.add_css_class("pref-entry");
+    if pref_value_is_code(key) {
+        entry.add_css_class("mono");
+    }
     entry.set_width_chars(if is_bool { 0 } else { 14 });
     entry.set_valign(gtk::Align::Center);
     entry.set_text(effective_val);
@@ -281,6 +287,18 @@ fn preference_field_row(
     fields.push((key.to_string(), entry));
     fields_box.append(&row);
     row
+}
+
+/// Whether a setting holds code, a path, a URL or an identifier (set in the
+/// monospace face); prose-like and numeric values stay in the body face.
+fn pref_value_is_code(key: &str) -> bool {
+    key.ends_with("_endpoint")
+        || key.ends_with("_model")
+        || key.ends_with("_api_key")
+        || matches!(
+            key,
+            "script_dirs" | "files_exclude" | "clipboard_ignore_apps" | "status_items"
+        )
 }
 
 /// Whether a settings row matches the search (Q3.3): every word of `query`
@@ -381,11 +399,11 @@ fn append_about(fields_box: &GtkBox, rows: &mut SearchRows) {
         std::env::consts::ARCH,
     );
     let lbl = Label::new(Some(&about_text));
-    lbl.add_css_class("result-subtitle");
+    lbl.add_css_class("meta-text");
     lbl.set_xalign(0.0);
     lbl.set_wrap(true);
     lbl.set_selectable(true);
-    lbl.set_margin_start(14);
+    lbl.set_margin_start(crate::ui::GUTTER);
     lbl.set_margin_top(14);
     fields_box.append(&lbl);
     rows.push((lbl.upcast(), format!("about version {about_text}")));
@@ -403,8 +421,8 @@ fn append_keyboard_cheat_sheet(fields_box: &GtkBox, rows: &mut SearchRows) {
         lbl.set_hexpand(true);
         row.append(&lbl);
         let kbd = Label::new(Some(key));
-        kbd.add_css_class("ctrl-k-hint");
-        kbd.set_xalign(1.0);
+        kbd.add_css_class("keycap");
+        kbd.set_valign(gtk::Align::Center);
         row.append(&kbd);
         fields_box.append(&row);
         rows.push((row.upcast(), format!("{desc} {key} shortcut")));
@@ -434,7 +452,7 @@ fn append_privacy_notes(fields_box: &GtkBox, rows: &mut SearchRows) {
         name_lbl.add_css_class("pref-field-label");
         name_lbl.set_xalign(0.0);
         let detail_lbl = Label::new(Some(detail));
-        detail_lbl.add_css_class("result-subtitle");
+        detail_lbl.add_css_class("meta-text");
         detail_lbl.set_xalign(0.0);
         text.append(&name_lbl);
         text.append(&detail_lbl);
@@ -454,7 +472,8 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     let paned = Paned::new(Orientation::Horizontal);
     paned.set_vexpand(true);
     paned.set_hexpand(true);
-    paned.set_position(138);
+    // R7.8: wide enough for "Search settings" and every section name.
+    paned.set_position(SIDEBAR_WIDTH);
     paned.set_shrink_start_child(false);
     paned.set_shrink_end_child(false);
 
@@ -477,8 +496,8 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
         let sidebar_label = Label::new(Some(section.name));
         sidebar_label.add_css_class("pref-sidebar-label");
         sidebar_label.set_xalign(0.0);
-        sidebar_label.set_margin_start(12);
-        sidebar_label.set_margin_end(12);
+        sidebar_label.set_margin_start(crate::ui::GUTTER);
+        sidebar_label.set_margin_end(crate::ui::GUTTER);
         sidebar_row.set_child(Some(&sidebar_label));
         sidebar.append(&sidebar_row);
 
@@ -525,7 +544,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     }
 
     let no_match = Label::new(None);
-    no_match.add_css_class("result-subtitle");
+    no_match.add_css_class("meta-text");
     no_match.set_wrap(true);
     no_match.set_margin_top(24);
     content_stack.add_named(&no_match, Some(NO_MATCH_PAGE));
@@ -591,6 +610,16 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_code_like_settings_use_the_mono_face() {
+        for key in ["ollama_endpoint", "ai_model", "ai_api_key", "script_dirs"] {
+            assert!(pref_value_is_code(key), "{key}");
+        }
+        for key in ["ui_font_family", "clipboard_retention", "translate_target"] {
+            assert!(!pref_value_is_code(key), "{key}");
+        }
+    }
 
     #[test]
     fn settings_match_on_label_key_section_and_every_word() {

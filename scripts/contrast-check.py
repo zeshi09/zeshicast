@@ -141,7 +141,10 @@ def measure_surfaces(theme_dir: Path, theme: str):
 
     bg = common(dashboard)
     selected = common(search, exclude={bg})
-    accent = common(clipboard, exclude={bg, selected})
+    # The accent is read from the selected row's 3px leading stripe: it is
+    # the one place the accent is guaranteed to be painted (views keep data
+    # neutral, so a view's most common non-grey colour is not reliable).
+    accent = stripe_accent(search) or common(clipboard, exclude={bg, selected})
 
     # The clock is painted alpha 0.95 over the window foreground; undo the
     # alpha to recover the theme foreground (what every text alpha is based on).
@@ -155,6 +158,20 @@ def measure_surfaces(theme_dir: Path, theme: str):
     if contrast(fg, bg) < contrast(measured_fg, bg) + 0.5:
         fg = measured_fg  # no clock found; fall back to the measured extreme
     return {"bg": bg, "selected": selected, "accent": accent, "fg": fg, "measured_fg": measured_fg}
+
+
+def stripe_accent(img):
+    """The most common saturated colour in the frame's leftmost columns."""
+    width, height, bpp, rows = img
+    counts = Counter()
+    for y in range(160, min(840, height)):
+        row = rows[y]
+        for x in range(340, min(362, width)):
+            i = x * bpp
+            c = (row[i], row[i + 1], row[i + 2])
+            if max(c) - min(c) > 40:
+                counts[c] += 1
+    return counts.most_common(1)[0][0] if counts else None
 
 
 def parse_style_rs(style_rs: Path):
@@ -181,9 +198,10 @@ def parse_style_rs(style_rs: Path):
     sec = pair("FG_SECONDARY_ALPHA", ("0.62", "0.62"))
     ter = pair("FG_TERTIARY_ALPHA", ("0.50", "0.50"))
     acc = pair("ON_ACCENT", ("#FFFFFF", "#FFFFFF"))
+    tro = pair("TROUGH_ALPHA", ("0.40", "0.58"))
     alphas = {
-        "dark": {"fg_secondary": float(sec[0]), "fg_tertiary": float(ter[0])},
-        "light": {"fg_secondary": float(sec[1]), "fg_tertiary": float(ter[1])},
+        "dark": {"fg_secondary": float(sec[0]), "fg_tertiary": float(ter[0]), "slider_trough": float(tro[0])},
+        "light": {"fg_secondary": float(sec[1]), "fg_tertiary": float(ter[1]), "slider_trough": float(tro[1])},
     }
     on_accent = {"dark": hex_rgb(acc[0]), "light": hex_rgb(acc[1])}
     return accents, alphas, on_accent
@@ -229,6 +247,83 @@ def parse_css(css: Path, theme_alphas: dict[str, float]):
         if in_white and "}" in line:
             in_white = False
     return alphas, accent_text, semantic, white_lines
+
+
+def css_rules(css_text: str) -> dict[str, dict[str, str]]:
+    """Declarations per selector (comma lists split, later rules win)."""
+    text = re.sub(r"/\*.*?\*/", "", css_text, flags=re.S)
+    rules: dict[str, dict[str, str]] = {}
+    for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", text):
+        decls = {}
+        for decl in body.split(";"):
+            if ":" in decl:
+                prop, value = decl.split(":", 1)
+                decls[prop.strip()] = value.strip()
+        for selector in selectors.split(","):
+            key = " ".join(selector.split())
+            if key:
+                rules.setdefault(key, {}).update(decls)
+    return rules
+
+
+def fg_alpha(value: str, alphas: dict[str, float]) -> float:
+    """Opacity over the window foreground for a colour value from style.css."""
+    value = value.strip()
+    if value == "@window_fg_color":
+        return 1.0
+    if value in ("@fg_secondary", "@fg_tertiary", "@slider_trough"):
+        return alphas[value[1:]]
+    m = re.fullmatch(r"alpha\(@window_fg_color,\s*([0-9.]+)\)", value)
+    if m:
+        return float(m.group(1))
+    raise ValueError(f"not a foreground tint: {value}")
+
+
+def declaration(rules, selector: str, *props: str) -> str:
+    decls = rules.get(selector)
+    if decls is None:
+        raise KeyError(f"style.css has no rule for `{selector}`")
+    for prop in props:
+        if prop in decls:
+            return decls[prop]
+    raise KeyError(f"`{selector}` sets none of {props}")
+
+
+def component_pairs(css: Path, alphas: dict[str, float]):
+    """Pairs that are not a plain token on a surface: text on its own tinted
+    fill, and the non-text parts of a control (WCAG 1.4.11, 3:1).
+
+    Yields (name, text_or_part, fill_over, surface_name, minimum) where
+    text_or_part/fill_over are callables of (fg, surface) -> colour.
+    """
+    rules = css_rules(css.read_text())
+
+    # Placeholders: the colour token at full opacity (GTK dims them again otherwise).
+    placeholder = rules.get("entry placeholder", {})
+    if placeholder.get("opacity") != "1":
+        raise KeyError("`entry placeholder` must set opacity: 1")
+    text = fg_alpha(placeholder["color"], alphas)
+    yield ("placeholder text", text, 0.0, "base", 4.5)
+
+    # Text on a tinted fill of its own: (name, text selector, fill selector, surface).
+    for name, text_sel, fill_sel, surface in (
+        ("keycap text", ".keycap", ".keycap", "base"),
+        ("keycap text on a selected row", ".keycap", ".result-row:selected .keycap", "selected"),
+        ("stat chip key", ".stat-chip .metric-label", ".stat-chip", "base"),
+        ("stat chip value", ".stat-chip label", ".stat-chip", "base"),
+        ("type badge on a selected row", ".result-badge", ".result-badge", "selected"),
+        ("OSD +N badge", ".osd-notification-badge", ".osd-notification-badge", "base"),
+    ):
+        text = fg_alpha(declaration(rules, text_sel, "color"), alphas)
+        fill = fg_alpha(declaration(rules, fill_sel, "background", "background-color"), alphas)
+        yield (name, text, fill, surface, 4.5)
+
+    # Slider: the thumb must stand out from the surface (3:1, non-text).
+    thumb = fg_alpha(declaration(rules, "scale slider", "background"), alphas)
+    yield ("slider thumb (non-text)", thumb, 0.0, "base", 3.0)
+    # The trough frames the control and shows the unfilled part: 3:1 as well.
+    trough = fg_alpha(declaration(rules, "scale trough", "background-color"), alphas)
+    yield ("slider trough (non-text)", trough, 0.0, "base", 3.0)
 
 
 def main() -> int:
@@ -290,6 +385,16 @@ def main() -> int:
             if not ok and args.verbose:
                 for source in sources:
                     print(f"    <- {source}")
+
+        # Component pairs: text on its own fill, and non-text control parts.
+        for name, text_alpha, fill_alpha, surface_name, minimum in component_pairs(css, theme_alphas[theme]):
+            surface = surfaces[surface_name]
+            fill = over(fg, surface, fill_alpha) if fill_alpha else surface
+            value = contrast(over(fg, fill, text_alpha), fill)
+            ok = value >= minimum
+            if not ok:
+                failures += 1
+            print(f"{name:<44} {value:>7.2f} {'':>9} {'':>7}  {'ok' if ok else 'FAIL'} (min {minimum})")
 
         # Text on an accent fill (@on_accent) is measured against the accent itself.
         value = contrast(on_accent[theme], accent)

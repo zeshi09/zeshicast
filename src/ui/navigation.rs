@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{Stack, Widget};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LauncherView {
     Root,
     Actions,
@@ -69,6 +69,67 @@ impl LauncherView {
             Self::WindowGrid => "Window grid",
         }
     }
+}
+
+/// The status each view shows on the right of the header (a count, a
+/// state), kept per view so it survives navigating away and back.
+#[derive(Debug, Default)]
+struct HeaderStatuses {
+    texts: std::collections::HashMap<LauncherView, String>,
+}
+
+impl HeaderStatuses {
+    /// Store `text` for `view`; an empty text clears it.
+    fn set(&mut self, view: LauncherView, text: &str) {
+        if text.trim().is_empty() {
+            self.texts.remove(&view);
+        } else {
+            self.texts.insert(view, text.to_string());
+        }
+    }
+
+    /// The text to show in the header for `view` (never one in Root, whose
+    /// header is the search field).
+    fn text_for(&self, view: LauncherView) -> Option<&str> {
+        if view == LauncherView::Root {
+            return None;
+        }
+        self.texts.get(&view).map(String::as_str)
+    }
+}
+
+thread_local! {
+    static HEADER_STATUSES: RefCell<HeaderStatuses> = RefCell::new(HeaderStatuses::default());
+    /// The header label of the open palette and the view it is showing.
+    static HEADER_LABEL: RefCell<Option<(gtk::Label, LauncherView)>> = const { RefCell::new(None) };
+}
+
+/// Optional, right-aligned status in a sub-view's header, e.g. "3 notifications"
+/// or "Connected". A view calls this whenever its count or state changes;
+/// an empty `text` clears it. Use it instead of repeating the view's title
+/// under the back chip.
+pub fn set_header_status(view: LauncherView, text: &str) {
+    HEADER_STATUSES.with(|statuses| statuses.borrow_mut().set(view, text));
+    HEADER_LABEL.with(|slot| {
+        if let Some((label, current)) = slot.borrow().as_ref()
+            && *current == view
+        {
+            apply_header_status(label, view);
+        }
+    });
+}
+
+/// Called by the launcher when the view changes: shows that view's status.
+pub(crate) fn show_header_status_for(label: &gtk::Label, view: LauncherView) {
+    HEADER_LABEL.with(|slot| *slot.borrow_mut() = Some((label.clone(), view)));
+    apply_header_status(label, view);
+}
+
+fn apply_header_status(label: &gtk::Label, view: LauncherView) {
+    let text =
+        HEADER_STATUSES.with(|statuses| statuses.borrow().text_for(view).map(str::to_string));
+    label.set_text(text.as_deref().unwrap_or_default());
+    label.set_visible(text.is_some());
 }
 
 type ViewCallback = Box<dyn Fn(LauncherView)>;
@@ -185,5 +246,28 @@ impl NavigationStack {
 impl Default for NavigationStack {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_status_is_kept_per_view_and_cleared_by_an_empty_text() {
+        let mut statuses = HeaderStatuses::default();
+        statuses.set(LauncherView::Notifications, "3 notifications");
+        statuses.set(LauncherView::Network, "Connected");
+        assert_eq!(
+            statuses.text_for(LauncherView::Notifications),
+            Some("3 notifications")
+        );
+        assert_eq!(statuses.text_for(LauncherView::Network), Some("Connected"));
+        assert_eq!(statuses.text_for(LauncherView::Clipboard), None);
+        statuses.set(LauncherView::Network, "  ");
+        assert_eq!(statuses.text_for(LauncherView::Network), None);
+        // Root's header is the search field: never a status there.
+        statuses.set(LauncherView::Root, "x");
+        assert_eq!(statuses.text_for(LauncherView::Root), None);
     }
 }

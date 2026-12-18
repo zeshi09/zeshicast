@@ -101,6 +101,8 @@ fn wire_context_and_history(
             ai_chat_view.messages_box.append(&ai_chat_view.output);
             ai_chat_view.input.set_text("");
             ai_chat_view.status.set_visible(false);
+            ai_chat_view.set_empty(true);
+            ai_chat_view.sync_actions();
             ai_chat_view.input.grab_focus();
         });
     }

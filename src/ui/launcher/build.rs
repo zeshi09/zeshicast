@@ -176,7 +176,7 @@ fn build_chrome() -> LauncherChrome {
     mode_badge.set_valign(gtk::Align::Center);
 
     let ctrl_k_hint = Label::new(Some("Ctrl+K"));
-    ctrl_k_hint.add_css_class("ctrl-k-hint");
+    ctrl_k_hint.add_css_class("keycap");
     ctrl_k_hint.set_valign(gtk::Align::Center);
 
     let back_btn = Button::new();
@@ -193,13 +193,21 @@ fn build_chrome() -> LauncherChrome {
 
     // R2.14: contextual key hints for the current view, generated from the
     // shortcut table (footer_hints); hidden in Root, where the search tip and
-    // the action bar already say what the keys do.
-    let view_hints = Label::new(None);
-    view_hints.add_css_class("launcher-hint");
+    // the action bar already say what the keys do. Keycap + label pairs, 14px
+    // apart, in a 38px strip like the root action bar.
+    let view_hints = GtkBox::new(Orientation::Horizontal, 14);
     view_hints.add_css_class("view-hints");
-    view_hints.set_xalign(0.0);
-    view_hints.set_wrap(true);
     view_hints.set_visible(false);
+
+    // A sub-view's count or state, right-aligned in the otherwise empty
+    // header (instead of a second title under the back chip).
+    let header_status = Label::new(None);
+    header_status.add_css_class("meta-text");
+    header_status.set_hexpand(true);
+    header_status.set_halign(gtk::Align::End);
+    header_status.set_valign(gtk::Align::Center);
+    header_status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    header_status.set_visible(false);
 
     LauncherChrome {
         mode_badge,
@@ -207,6 +215,7 @@ fn build_chrome() -> LauncherChrome {
         back_btn,
         hint_label,
         view_hints,
+        header_status,
     }
 }
 
@@ -333,6 +342,7 @@ fn assemble_layout(ctx: &LauncherContext) {
     search_shell.append(&ctx.chrome.back_btn);
     search_shell.append(&ctx.chrome.mode_badge);
     search_shell.append(&ctx.entry);
+    search_shell.append(&ctx.chrome.header_status);
     search_shell.append(&ctx.chrome.ctrl_k_hint);
 
     root.append(&search_shell);

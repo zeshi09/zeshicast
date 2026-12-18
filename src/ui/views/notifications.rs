@@ -8,7 +8,6 @@ pub struct NotificationsView {
     pub backend: Label,
     pub count: Label,
     pub dnd: Label,
-    pub message: Label,
     pub history: ListBox,
     pub toggle_dnd: Button,
     pub close_all: Button,
@@ -55,18 +54,15 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     history.add_css_class("results-list");
     history.set_vexpand(true);
     history.set_activate_on_single_click(false);
+    // Enter/click invokes the default action; dismissing is Delete or the
+    // row's close button, so the default key is never destructive.
     history.connect_row_activated(|_, row| {
-        dismiss_notification_row(row);
+        activate_notification_row(row);
     });
 
     // The empty state is the list's placeholder: centred in the list area,
     // instead of a second expanding widget pushed below an empty list.
-    let message = Label::new(Some("No notifications"));
-    message.add_css_class("result-subtitle");
-    message.set_xalign(0.5);
-    message.set_valign(gtk::Align::Center);
-    message.set_vexpand(true);
-    history.set_placeholder(Some(&message));
+    // (set_notification_snapshot fills the placeholder.)
 
     let scroller = super::scrollable_list(&history);
     root.append(&scroller);
@@ -80,7 +76,6 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
         backend,
         count,
         dnd,
-        message,
         history,
         toggle_dnd,
         close_all,
@@ -90,14 +85,24 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     view
 }
 
-pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &NotificationSnapshot) {
-    // The backend is zeshicast itself; what the user wants here is how many.
-    let count = snapshot.history.len();
-    view.backend.set_text(&match count {
+/// Header status for the history: "1 notification", "3 notifications", or
+/// nothing when empty.
+fn notification_count_text(count: usize) -> String {
+    match count {
         0 => String::new(),
         1 => "1 notification".to_string(),
         n => format!("{n} notifications"),
-    });
+    }
+}
+
+pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &NotificationSnapshot) {
+    // The back chip names the view; the count rides in the header status.
+    let count = snapshot.history.len();
+    crate::ui::set_header_status(
+        crate::ui::LauncherView::Notifications,
+        &notification_count_text(count),
+    );
+    view.backend.set_text("");
     view.close_all.set_sensitive(count > 0);
 
     let dnd_on = snapshot.dnd.unwrap_or(false);
@@ -113,11 +118,20 @@ pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &Notificati
     set_notification_history_rows(&view.history, snapshot);
 
     if snapshot.history.is_empty() {
-        view.message.set_text(if snapshot.is_available() {
-            "No notifications"
+        let (title, hint) = if snapshot.is_available() {
+            ("No notifications", "")
         } else {
-            "Notifications go to another daemon, so there is no history here"
-        });
+            (
+                "No history here",
+                "Notifications go to another daemon, so there is no history here.",
+            )
+        };
+        view.history
+            .set_placeholder(Some(&crate::ui::empty_state::empty_state(
+                "preferences-system-notifications-symbolic",
+                title,
+                hint,
+            )));
     }
 }
 
@@ -158,9 +172,9 @@ fn notification_history_row(
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
     // R3.7: a critical notification keeps its red marker in the history too.
-    if entry.critical {
-        row.add_css_class("notif-critical");
-    }
+    // The leading edge belongs to selection, so the marker is a red-tinted
+    // tile plus a trailing warning icon (the tile takes ac_red in letter_icon_with).
+    let marker = critical_marker(entry.critical);
 
     let layout = GtkBox::new(Orientation::Horizontal, 10);
     layout.set_margin_top(10);
@@ -170,7 +184,7 @@ fn notification_history_row(
 
     // App icon 32×32 — colored letter square
     let app_str = entry.app_name.as_deref().unwrap_or("App");
-    let icon_area = super::letter_icon(app_str, 32);
+    let icon_area = crate::ui::letter_icon_with(app_str, 32, marker.tinted_tile);
     icon_area.set_valign(gtk::Align::Start);
     layout.append(&icon_area);
 
@@ -184,6 +198,16 @@ fn notification_history_row(
     app_name.set_xalign(0.0);
     app_name.set_hexpand(true);
     meta_row.append(&app_name);
+    // Before the time label, so "now" lines up on critical and normal rows.
+    if marker.warning_icon {
+        let warn = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        warn.set_pixel_size(16);
+        warn.add_css_class("notif-critical-icon");
+        warn.set_valign(gtk::Align::Center);
+        warn.set_tooltip_text(Some("Critical"));
+        crate::ui::a11y::name(&warn, "Critical notification", None);
+        meta_row.append(&warn);
+    }
     if let Some(ts) = &entry.timestamp {
         let ts_lbl = Label::new(Some(ts.as_str()));
         ts_lbl.add_css_class("notif-time");
@@ -212,13 +236,13 @@ fn notification_history_row(
 
     layout.append(&text);
 
-    // Dismiss × button — closes the notification by id when available
-    let dismiss = Button::with_label("×");
+    // Dismiss button — closes the notification by id when available
+    let dismiss = Button::from_icon_name("window-close-symbolic");
     dismiss.add_css_class("action-bar-btn");
     dismiss.add_css_class("kill-btn");
     dismiss.set_valign(gtk::Align::Start);
     dismiss.set_tooltip_text(Some("Dismiss notification"));
-    // R3.8: "×" is not a name a screen reader can read.
+    // R3.8: an icon-only button needs a name a screen reader can read.
     crate::ui::a11y::name(&dismiss, "Dismiss notification", None);
     if let Some(id) = entry.id {
         row.set_widget_name(&format!("notif:{id}"));
@@ -233,6 +257,57 @@ fn notification_history_row(
 
     row.set_child(Some(&layout));
     row
+}
+
+/// How a critical notification is marked in the list. Never on the leading
+/// edge (that is the selection cue): a tinted tile and a trailing warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CriticalMarker {
+    tinted_tile: bool,
+    warning_icon: bool,
+}
+
+fn critical_marker(critical: bool) -> CriticalMarker {
+    CriticalMarker {
+        tinted_tile: critical,
+        warning_icon: critical,
+    }
+}
+
+/// What Enter does on a notification row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationEnter {
+    InvokeDefaultAction,
+    Nothing,
+}
+
+/// Enter invokes the notification's default action when it has one and does
+/// nothing otherwise; it never dismisses (that is Delete).
+pub fn notification_enter(has_default_action: bool) -> NotificationEnter {
+    if has_default_action {
+        NotificationEnter::InvokeDefaultAction
+    } else {
+        NotificationEnter::Nothing
+    }
+}
+
+/// Enter / double-click on a row: invoke the notification's `default`
+/// action (an `ActionInvoked` signal to its client) when it has one.
+pub fn activate_notification_row(row: &ListBoxRow) {
+    let Some(id) = row
+        .widget_name()
+        .strip_prefix("notif:")
+        .and_then(|id| id.parse::<u32>().ok())
+    else {
+        return;
+    };
+    let has_default_action = crate::services::notifications::notification_has_default_action(id);
+    match notification_enter(has_default_action) {
+        NotificationEnter::InvokeDefaultAction => {
+            crate::services::notifications::invoke_default_action(id);
+        }
+        NotificationEnter::Nothing => {}
+    }
 }
 
 pub fn dismiss_notification_row(row: &ListBoxRow) {
@@ -268,5 +343,34 @@ pub fn dismiss_notification_row(row: &ListBoxRow) {
         if let Some(list) = list {
             super::select_row_clamped(&list, index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_text_is_empty_for_zero_and_pluralises() {
+        assert_eq!(notification_count_text(0), "");
+        assert_eq!(notification_count_text(1), "1 notification");
+        assert_eq!(notification_count_text(3), "3 notifications");
+    }
+
+    #[test]
+    fn enter_never_dismisses() {
+        assert_eq!(
+            notification_enter(true),
+            NotificationEnter::InvokeDefaultAction
+        );
+        assert_eq!(notification_enter(false), NotificationEnter::Nothing);
+    }
+
+    #[test]
+    fn critical_is_marked_by_tile_and_icon_only_when_critical() {
+        let critical = critical_marker(true);
+        assert!(critical.tinted_tile && critical.warning_icon);
+        let normal = critical_marker(false);
+        assert!(!normal.tinted_tile && !normal.warning_icon);
     }
 }

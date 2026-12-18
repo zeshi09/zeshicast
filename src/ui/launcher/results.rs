@@ -379,14 +379,8 @@ pub(crate) fn render_results(
     let displayed_actions = if query.trim().is_empty() {
         append_grouped_root_actions(launcher, list, actions)
     } else if !actions.is_empty() {
-        let mut stagger = 0usize;
         for action in &actions {
-            let row = crate::ui::result_row(action);
-            if stagger < 5 {
-                row.add_css_class(&format!("row-stagger-{stagger}"));
-                stagger += 1;
-            }
-            list.append(&row);
+            list.append(&crate::ui::result_row(action));
         }
         actions
     } else if !query.starts_with('=') {
@@ -397,8 +391,8 @@ pub(crate) fn render_results(
         let header_box = GtkBox::new(Orientation::Vertical, 4);
         header_box.set_margin_top(16);
         header_box.set_margin_bottom(8);
-        header_box.set_margin_start(16);
-        header_box.set_margin_end(16);
+        header_box.set_margin_start(crate::ui::GUTTER);
+        header_box.set_margin_end(crate::ui::GUTTER);
 
         let title_lbl = Label::new(Some(&format!("No results for \"{query}\"")));
         title_lbl.add_css_class("no-results-label");
@@ -423,6 +417,9 @@ pub(crate) fn render_results(
     };
 
     let displayed_actions = with_calc_row_first(calc, displayed_actions);
+    if ROW_ENTRANCE.with(RowEntrance::take) {
+        mark_row_entrance(list);
+    }
 
     let total = displayed_actions.len();
     results.borrow_mut().replace(displayed_actions, query);
@@ -453,6 +450,54 @@ pub(crate) fn render_results(
         } else {
             ctr.set_visible(false);
         }
+    }
+}
+
+/// R7.11: the row entrance plays once per opening of the palette, on the
+/// first render after it is shown, never on every keystroke.
+#[derive(Debug, Default)]
+pub(crate) struct RowEntrance {
+    armed: std::cell::Cell<bool>,
+}
+
+impl RowEntrance {
+    /// The palette is being shown: the next render animates its rows.
+    pub(crate) fn arm(&self) {
+        self.armed.set(true);
+    }
+
+    /// Whether this render animates, disarming for the renders after it.
+    pub(crate) fn take(&self) -> bool {
+        self.armed.replace(false)
+    }
+}
+
+thread_local! {
+    pub(crate) static ROW_ENTRANCE: RowEntrance = RowEntrance::default();
+}
+
+/// How many leading rows get a stagger step; the rest enter with the last.
+const STAGGERED_ROWS: usize = 5;
+
+/// The entrance classes for the `index`-th result row.
+pub(crate) fn entrance_classes(index: usize) -> [String; 2] {
+    [
+        "row-enter".to_string(),
+        format!("row-stagger-{}", index.min(STAGGERED_ROWS - 1)),
+    ]
+}
+
+fn mark_row_entrance(list: &ListBox) {
+    let mut index = 0;
+    let mut child = list.first_child();
+    while let Some(widget) = child {
+        if widget.has_css_class("result-row") {
+            for class in entrance_classes(index) {
+                widget.add_css_class(&class);
+            }
+            index += 1;
+        }
+        child = widget.next_sibling();
     }
 }
 
@@ -683,7 +728,25 @@ pub(crate) fn action_index_from_tag(tag: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::PendingEnter;
+    use super::{PendingEnter, RowEntrance, entrance_classes};
+
+    #[test]
+    fn rows_enter_once_per_show_not_per_keystroke() {
+        let entrance = RowEntrance::default();
+        assert!(!entrance.take(), "no entrance before the palette is shown");
+        entrance.arm();
+        assert!(entrance.take(), "the first render after a show animates");
+        assert!(!entrance.take(), "typing re-renders without the entrance");
+        entrance.arm();
+        assert!(entrance.take(), "the next show animates again");
+    }
+
+    #[test]
+    fn the_stagger_stops_after_five_rows() {
+        assert_eq!(entrance_classes(0), ["row-enter", "row-stagger-0"]);
+        assert_eq!(entrance_classes(4), ["row-enter", "row-stagger-4"]);
+        assert_eq!(entrance_classes(9), ["row-enter", "row-stagger-4"]);
+    }
 
     #[test]
     fn a_deferred_enter_runs_once_on_the_matching_render() {

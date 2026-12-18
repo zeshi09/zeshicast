@@ -9,11 +9,10 @@ pub struct SnippetManagerView {
 }
 
 pub fn snippet_manager_view(items: &[SnippetSummary]) -> SnippetManagerView {
-    let root = super::panel_root(8, 12);
+    // Full-bleed like the root list so the selection stripe sits at the window
+    // edge, and no title: the back chip above already names the view.
+    let root = GtkBox::new(Orientation::Vertical, 0);
     root.set_vexpand(true);
-
-    let header = super::panel_title("Snippets");
-    root.append(&header);
 
     let list = super::results_list();
     set_snippet_items(&list, items);
@@ -41,14 +40,14 @@ fn snippet_row(item: &SnippetSummary) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 10);
+    let layout = GtkBox::new(Orientation::Horizontal, 12);
     layout.set_margin_top(8);
     layout.set_margin_bottom(8);
-    layout.set_margin_start(10);
-    layout.set_margin_end(10);
+    layout.set_margin_start(14);
+    layout.set_margin_end(14);
 
     let icon = gtk::Image::from_icon_name("insert-text-symbolic");
-    icon.set_pixel_size(20);
+    icon.set_pixel_size(18);
     icon.add_css_class("result-icon");
 
     let text = GtkBox::new(Orientation::Vertical, 2);
@@ -69,7 +68,7 @@ fn snippet_row(item: &SnippetSummary) -> gtk::ListBoxRow {
     text.append(&title);
     text.append(&subtitle);
 
-    layout.append(&icon);
+    layout.append(&crate::ui::icon_slot(&icon));
     layout.append(&text);
     row.set_child(Some(&layout));
     row

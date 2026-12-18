@@ -55,6 +55,9 @@ struct StoredNotification {
     sender: Option<String>,
     /// A `critical` notification: always shown, marked in the UI.
     critical: bool,
+    /// The client's `(key, label)` actions; the session-only part of the
+    /// entry (not persisted: a restored row has no client to call back).
+    actions: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -147,6 +150,7 @@ pub fn enable_persistence(config_dir: &std::path::Path, keep_bodies: bool) {
             received_at: row.received_at,
             sender: None,
             critical: row.critical,
+            actions: Vec::new(),
         });
         for entry in restored {
             if !state.entries.iter().any(|existing| existing.id == entry.id) {
@@ -273,6 +277,69 @@ pub struct NotificationRequest {
     pub transient: bool,
     /// `expire_timeout` from the call: 0 = never expires on its own.
     pub expire_timeout: i32,
+    /// The wire `actions` array: alternating key, label.
+    pub actions: Vec<String>,
+}
+
+/// The key of the action Enter / click invokes (freedesktop spec).
+pub const DEFAULT_ACTION_KEY: &str = "default";
+
+/// Pair the wire `actions` array (key, label, key, label…). A trailing key
+/// without a label is dropped.
+pub fn parse_actions(wire: &[String]) -> Vec<(String, String)> {
+    wire.chunks_exact(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect()
+}
+
+fn has_default_action(actions: &[(String, String)]) -> bool {
+    actions.iter().any(|(key, _)| key == DEFAULT_ACTION_KEY)
+}
+
+/// Whether the stored notification `id` offers a `default` action.
+pub fn notification_has_default_action(id: u32) -> bool {
+    lock_state()
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .is_some_and(|entry| has_default_action(&entry.actions))
+}
+
+type ActionHook = std::sync::Arc<dyn Fn(u32, &str, Option<&str>) + Send + Sync>;
+
+static ACTION_HOOK: Mutex<Option<ActionHook>> = Mutex::new(None);
+
+/// The D-Bus server registers how `ActionInvoked` reaches the bus.
+pub fn set_action_hook(hook: impl Fn(u32, &str, Option<&str>) + Send + Sync + 'static) {
+    *ACTION_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(hook));
+}
+
+/// Invoke the notification's `default` action: emit `ActionInvoked(id,
+/// "default")` to its client. Returns false when there is no such action (or
+/// no server to tell). The notification is not dismissed here: the client
+/// closes it itself if it wants to.
+pub fn invoke_default_action(id: u32) -> bool {
+    let sender = {
+        let state = lock_state();
+        let Some(entry) = state.entries.iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        if !has_default_action(&entry.actions) {
+            return false;
+        }
+        entry.sender.clone()
+    };
+    let hook = ACTION_HOOK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    match hook {
+        Some(hook) => {
+            hook(id, DEFAULT_ACTION_KEY, sender.as_deref());
+            true
+        }
+        None => false,
+    }
 }
 
 /// Why the server closed a notification; the wire values of `NotificationClosed`.
@@ -344,6 +411,7 @@ pub fn push_request_from(request: NotificationRequest, sender: Option<&str>) -> 
             received_at: now_secs(),
             sender: sender.map(str::to_string),
             critical: request.critical,
+            actions: parse_actions(&request.actions),
         },
     );
     state.entries.truncate(MAX_HISTORY);
@@ -846,6 +914,7 @@ mod tests {
             critical: false,
             transient: true,
             expire_timeout: 0,
+            actions: Vec::new(),
         };
 
         let id = push_request_from(request, Some(":1.7"));
@@ -878,6 +947,7 @@ mod tests {
             critical: true,
             transient: false,
             expire_timeout: 0,
+            actions: Vec::new(),
         };
 
         push_request_from(request, Some(":1.9"));
@@ -942,5 +1012,60 @@ mod tests {
         // The owner still can.
         close_notification_from(second, Some(":1.2"));
         assert_eq!(notification_snapshot().count, Some(1));
+    }
+
+    #[test]
+    fn actions_are_paired_and_a_dangling_key_is_dropped() {
+        let wire: Vec<String> = ["default", "Open", "reply", "Reply", "orphan"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            parse_actions(&wire),
+            vec![
+                ("default".to_string(), "Open".to_string()),
+                ("reply".to_string(), "Reply".to_string())
+            ]
+        );
+        assert!(parse_actions(&[]).is_empty());
+    }
+
+    fn request_with_actions(actions: &[&str]) -> NotificationRequest {
+        NotificationRequest {
+            app_name: "Mail".to_string(),
+            summary: "new".to_string(),
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_default_action_is_detected_and_invoked_without_dismissing() {
+        let _guard = isolated();
+        mark_server_active();
+        let with = push_request_from(
+            request_with_actions(&["default", "Open", "x", "Other"]),
+            Some(":1.5"),
+        );
+        let without = push_request_from(request_with_actions(&["x", "Other"]), Some(":1.5"));
+        assert!(notification_has_default_action(with));
+        assert!(!notification_has_default_action(without));
+
+        type Call = (u32, String, Option<String>);
+        let calls: std::sync::Arc<Mutex<Vec<Call>>> = Default::default();
+        let sink = calls.clone();
+        set_action_hook(move |id, key, sender| {
+            sink.lock()
+                .unwrap()
+                .push((id, key.to_string(), sender.map(str::to_string)));
+        });
+        assert!(invoke_default_action(with));
+        assert!(!invoke_default_action(without));
+        assert!(!invoke_default_action(9999));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(with, "default".to_string(), Some(":1.5".to_string()))]
+        );
+        // Still in the history: the client decides whether to close it.
+        assert_eq!(notification_snapshot().history.len(), 2);
     }
 }

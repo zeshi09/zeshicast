@@ -46,8 +46,8 @@ pub(super) fn ask_ai_from_view(
     ai_chat_view.status.set_visible(true);
     ai_chat_view.ask.set_visible(false);
     ai_chat_view.stop.set_visible(true);
-    ai_chat_view.copy.set_sensitive(false);
-    ai_chat_view.save.set_sensitive(false);
+    ai_chat_view.set_empty(false);
+    ai_chat_view.sync_actions();
 
     // Record user message in history
     ai_chat_view
@@ -152,8 +152,7 @@ fn finish_ai_view(view: &crate::ui::AiChatView) {
     view.status.set_visible(false);
     view.ask.set_visible(true);
     view.stop.set_visible(false);
-    view.copy.set_sensitive(true);
-    view.save.set_sensitive(true);
+    view.sync_actions();
 }
 
 /// Whether a question may be sent now (M-8).

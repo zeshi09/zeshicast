@@ -311,6 +311,7 @@ pub fn present_launcher_view(state: &GuiState, view: Option<&str>) -> bool {
     // R2.1: the reset to Root notifies the view change, which cancels an
     // Enter still waiting from before (wire/search.rs).
     show_root_view(&ctx.navigation, &ctx.entry, &ctx.action_bar);
+    results::ROW_ENTRANCE.with(results::RowEntrance::arm);
     crate::trace::timed("show: results", || reset_to_empty_query(ctx));
     let opened = view.is_some_and(|name| open_view_by_name(ctx, name));
     if !opened {

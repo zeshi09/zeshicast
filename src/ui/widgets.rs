@@ -2,10 +2,18 @@ use gtk::cairo;
 use gtk::prelude::*;
 use gtk::{
     ApplicationWindow, Box as GtkBox, DrawingArea, Label, ListBox, ListBoxRow, Orientation,
-    PolicyType, ProgressBar, ScrolledWindow,
+    PolicyType, ScrolledWindow,
 };
 
 use crate::action::Action;
+
+/// R7.1: the one left/right content edge, in px, for row layouts and headers.
+pub const GUTTER: i32 = 14;
+/// Owner decision 3: every row icon occupies one slot this wide, so titles
+/// line up whether the row shows an app icon, a letter avatar or a glyph.
+pub const ICON_SLOT: i32 = 28;
+/// A symbolic glyph's size inside the slot.
+const GLYPH_SIZE: i32 = 18;
 
 pub fn action_panel(
     parent: &ApplicationWindow,
@@ -290,6 +298,19 @@ fn cached_icon_image(icon_name: &str, size: i32) -> gtk::Image {
     gtk::Image::from_paintable(Some(&paintable))
 }
 
+/// Centres any leading glyph in the shared icon slot so every view's titles
+/// start at the same x as the root list's.
+pub fn icon_slot(child: &impl IsA<gtk::Widget>) -> GtkBox {
+    let slot = GtkBox::new(Orientation::Horizontal, 0);
+    slot.set_size_request(ICON_SLOT, -1);
+    slot.set_hexpand(false);
+    slot.set_valign(gtk::Align::Center);
+    child.set_halign(gtk::Align::Center);
+    child.set_hexpand(true);
+    slot.append(child);
+    slot
+}
+
 pub fn row_icon(icon_name: &str, title: &str, size: i32) -> gtk::Widget {
     let kind = row_icon_kind(icon_name, |name| {
         gtk::gdk::Display::default()
@@ -297,9 +318,11 @@ pub fn row_icon(icon_name: &str, title: &str, size: i32) -> gtk::Widget {
     });
     match kind {
         RowIconKind::Letter => letter_icon(title, size).upcast(),
+        // Owner decision 3: a symbolic icon sits bare (no tile) at 18px in
+        // the same 28px slot a letter avatar or an app icon fills.
         RowIconKind::Glyph => {
-            let image = cached_icon_image(icon_name, 16);
-            image.set_pixel_size(16);
+            let image = cached_icon_image(icon_name, GLYPH_SIZE);
+            image.set_pixel_size(GLYPH_SIZE);
             image.set_size_request(size, size);
             image.set_halign(gtk::Align::Center);
             image.set_valign(gtk::Align::Center);
@@ -320,7 +343,22 @@ pub fn row_icon(icon_name: &str, title: &str, size: i32) -> gtk::Widget {
     }
 }
 
+/// Alpha of the tile fill, its hairline and the letter. A critical tile is
+/// tinted strongly enough to read as red at a glance; a normal one stays a
+/// faint neutral tile.
+pub fn tile_alphas(critical: bool) -> (f64, f64, f64) {
+    if critical {
+        (0.18, 0.55, 1.0)
+    } else {
+        (0.06, 0.12, 0.72)
+    }
+}
+
 pub fn letter_icon(title: &str, size: i32) -> DrawingArea {
+    letter_icon_with(title, size, false)
+}
+
+pub fn letter_icon_with(title: &str, size: i32, critical: bool) -> DrawingArea {
     use gtk::prelude::*;
     let first = title.chars().next().unwrap_or('?').to_ascii_uppercase();
     let letter_str = first.to_string();
@@ -337,7 +375,18 @@ pub fn letter_icon(title: &str, size: i32) -> DrawingArea {
         let r = (wf.min(hf) * 0.22).round(); // corner radius ≈ 7px for 28px square
         #[allow(deprecated)] // `WidgetExt::color` needs GTK 4.10
         let fg = area.style_context().color();
-        let (fr, fg_, fb) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
+        // The hue is a theme token, not the widget's `color`: that CSS
+        // property never reached a drawing area's style here, so a rule on the
+        // tile could not turn it red. `ac_red` follows the active theme.
+        #[allow(deprecated)] // StyleContext is the GTK 4.6 way to read it
+        let hue = if critical {
+            area.style_context().lookup_color("ac_red")
+        } else {
+            None
+        }
+        .unwrap_or(fg);
+        let (fr, fg_, fb) = (hue.red() as f64, hue.green() as f64, hue.blue() as f64);
+        let (fill_a, line_a, glyph_a) = tile_alphas(critical);
 
         // Rounded rect background
         cr.new_sub_path();
@@ -361,13 +410,13 @@ pub fn letter_icon(title: &str, size: i32) -> DrawingArea {
         // Neutral like the rest of the chrome: a faint tile with a hairline
         // and the letter in secondary text. A hue per name turned every list
         // into a rainbow that meant nothing.
-        cr.set_source_rgba(fr, fg_, fb, 0.06);
+        cr.set_source_rgba(fr, fg_, fb, fill_a);
         let _ = cr.fill_preserve();
-        cr.set_source_rgba(fr, fg_, fb, 0.12);
+        cr.set_source_rgba(fr, fg_, fb, line_a);
         cr.set_line_width(1.0);
         let _ = cr.stroke();
 
-        cr.set_source_rgba(fr, fg_, fb, 0.72);
+        cr.set_source_rgba(fr, fg_, fb, glyph_a);
         let font_size = wf * 0.48;
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         cr.set_font_size(font_size);
@@ -390,13 +439,14 @@ pub fn result_row(action: &Action) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
 
+    // R7.1/R7.2: the row's 14px gutter is this margin (the row has no
+    // horizontal CSS padding); its height and vertical padding come from the
+    // density in CSS, so no vertical margin here.
     let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_top(8);
-    layout.set_margin_bottom(8);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(GUTTER);
+    layout.set_margin_end(GUTTER);
 
-    let icon = row_icon(&action.icon_name, &action.title, 28);
+    let icon = row_icon(&action.icon_name, &action.title, ICON_SLOT);
 
     // Title above subtitle (stacked), matching the mockup.
     let text = GtkBox::new(Orientation::Vertical, 1);
@@ -428,108 +478,12 @@ pub fn result_row(action: &Action) -> ListBoxRow {
 
     layout.append(&icon);
     layout.append(&text);
-    layout.append(&category);
+    // Calculator mode already shows its own pill in the search bar.
+    if action.category != "Calculator" {
+        layout.append(&category);
+    }
     row.set_child(Some(&layout));
     row
-}
-
-/// Metric card: small uppercase label → large value + unit → progress bar.
-/// Layout matches design: CPU\n23 %\n[====...]
-pub fn metric_card(title: &str, _icon_name: &str) -> (GtkBox, Label, Label, ProgressBar) {
-    let card = GtkBox::new(Orientation::Vertical, 6);
-    card.add_css_class("metric-card");
-    card.set_hexpand(true);
-
-    // Title row (uppercase label)
-    let title_label = Label::new(Some(title));
-    title_label.add_css_class("metric-label");
-    title_label.set_xalign(0.0);
-    card.append(&title_label);
-
-    // Value row: big number + small unit
-    let value_row = GtkBox::new(Orientation::Horizontal, 3);
-    value_row.set_valign(gtk::Align::Baseline);
-
-    let value_label = Label::new(Some("—"));
-    value_label.add_css_class("metric-value");
-    value_label.set_xalign(0.0);
-    value_row.append(&value_label);
-
-    let subtitle_label = Label::new(None);
-    subtitle_label.add_css_class("metric-unit");
-    subtitle_label.set_xalign(0.0);
-    subtitle_label.set_valign(gtk::Align::End);
-    subtitle_label.set_margin_bottom(2);
-    value_row.append(&subtitle_label);
-
-    card.append(&value_row);
-
-    let bar = ProgressBar::new();
-    bar.add_css_class("dashboard-metric-bar");
-    card.append(&bar);
-
-    (card, value_label, subtitle_label, bar)
-}
-
-/// Control card: icon box + label header → value (bold) → sub text → action buttons.
-/// Layout matches: [icon] NETWORK / Connected / wlo1 · 94 Mbps
-pub fn control_card(title: &str, icon_name: &str) -> (GtkBox, Label, GtkBox) {
-    let card = GtkBox::new(Orientation::Vertical, 6);
-    card.add_css_class("control-card");
-    card.set_hexpand(true);
-
-    // Header: small icon box + label (left-aligned, like the mockup)
-    let header = GtkBox::new(Orientation::Horizontal, 8);
-
-    let icon_box = GtkBox::new(Orientation::Vertical, 0);
-    icon_box.set_size_request(26, 26);
-    icon_box.set_halign(gtk::Align::Start);
-    icon_box.set_valign(gtk::Align::Center);
-    icon_box.set_hexpand(false);
-    // Explicit false on BOTH axes so the inner image's expand (used to centre
-    // the glyph) can't propagate up and stretch the header / card.
-    icon_box.set_vexpand(false);
-    icon_box.add_css_class("control-card-icon");
-    // Real Adwaita symbolic icon (recoloured by the theme/CSS) instead of a
-    // Font Awesome glyph — FA isn't installed, so the PUA codepoints fell back
-    // to whatever font happened to have them and rendered broken.
-    let icon = gtk::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(15);
-    icon.add_css_class("control-card-glyph");
-    // Fill the 26×26 box so the icon is centred: a vertical GtkBox ignores a
-    // child's valign on its main (vertical) axis and would pin the image to the
-    // top. Letting the image expand to fill makes Gtk.Image draw the glyph
-    // centred within its allocation. The box has hexpand(false) + a fixed
-    // size_request, so this expansion can't propagate out and stretch it.
-    icon.set_halign(gtk::Align::Fill);
-    icon.set_valign(gtk::Align::Fill);
-    icon.set_hexpand(true);
-    icon.set_vexpand(true);
-    icon_box.append(&icon);
-
-    let title_label = Label::new(Some(title));
-    title_label.add_css_class("control-card-heading");
-    title_label.set_xalign(0.0);
-    title_label.set_hexpand(true);
-    title_label.set_valign(gtk::Align::Center);
-
-    header.append(&icon_box);
-    header.append(&title_label);
-    card.append(&header);
-
-    // Value (bold, primary)
-    let state_label = Label::new(None);
-    state_label.add_css_class("control-card-value");
-    state_label.set_xalign(0.0);
-    state_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    card.append(&state_label);
-
-    // Actions row (sub text or buttons)
-    let actions_row = GtkBox::new(Orientation::Horizontal, 4);
-    actions_row.add_css_class("control-card-actions");
-    card.append(&actions_row);
-
-    (card, state_label, actions_row)
 }
 
 pub fn section_header(title: &str) -> ListBoxRow {
@@ -541,10 +495,8 @@ pub fn section_header(title: &str) -> ListBoxRow {
     let label = Label::new(Some(title));
     label.add_css_class("section-header");
     label.set_xalign(0.0);
-    label.set_margin_top(8);
-    label.set_margin_bottom(4);
-    label.set_margin_start(16);
-    label.set_margin_end(16);
+    label.set_margin_start(GUTTER);
+    label.set_margin_end(GUTTER);
     row.set_child(Some(&label));
     row
 }
@@ -562,10 +514,8 @@ pub fn secondary_action_row_with_shortcut(
     row.add_css_class("result-row");
 
     let layout = GtkBox::new(Orientation::Horizontal, 10);
-    layout.set_margin_top(10);
-    layout.set_margin_bottom(10);
-    layout.set_margin_start(10);
-    layout.set_margin_end(10);
+    layout.set_margin_start(GUTTER);
+    layout.set_margin_end(GUTTER);
 
     let icon = super::icons::fa_icon(icon_name, 20);
 
@@ -580,7 +530,7 @@ pub fn secondary_action_row_with_shortcut(
     layout.append(&label);
     if let Some(shortcut) = shortcut {
         let badge = Label::new(Some(shortcut));
-        badge.add_css_class("hotkey-badge");
+        badge.add_css_class("keycap");
         badge.set_valign(gtk::Align::Center);
         layout.append(&badge);
     }
@@ -591,6 +541,13 @@ pub fn secondary_action_row_with_shortcut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn critical_tile_is_tinted_harder_than_a_normal_one() {
+        let (nf, nl, ng) = tile_alphas(false);
+        let (cf, cl, cg) = tile_alphas(true);
+        assert!(cf > nf * 2.0 && cl > nl && cg > ng);
+    }
 
     #[test]
     fn rows_show_the_theme_icon_and_fall_back_to_the_letter() {

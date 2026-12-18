@@ -1,3 +1,18 @@
+/* zeshicast stylesheet. Tokens first; docs/DESIGN.md explains the rules.
+   The double-underscore placeholders are filled per theme and size by
+   src/ui/style.rs.
+
+   Scales (R7.10):
+   - type: 11 / 13 / 15 / 17 px, plus display sizes (clock, metric figures,
+     OSD layout code). Nothing under 11px.
+   - radius: 5 chip and keycap, 8 control and tile, 10 card, 14-16 window
+     and OSD. Thin bars round at half their height.
+   - gutter: one 14px left/right content edge. Row layouts carry it as their
+     code margin (rows have no horizontal CSS padding); chrome carries it as
+     CSS padding.
+   - selection: one recipe for every list (see LISTS). The 3px leading edge
+     means "selected" and nothing else. */
+
 /* Text tiers over the theme's foreground. The alphas are per theme (style.rs):
    both tiers pass 4.5:1 on base, selected and card surfaces. */
 @define-color fg_secondary alpha(@window_fg_color, __FG_SECONDARY_ALPHA__);
@@ -7,20 +22,35 @@
 @define-color ac_amber  __COLOR_AMBER__;
 @define-color ac_green  __COLOR_GREEN__;
 @define-color ac_red    __COLOR_RED__;
+/* The selected row's fill: reads as selected even without the stripe. */
+@define-color row_selected alpha(@window_fg_color, __SELECTED_ALPHA__);
+/* The unfilled slider track: per theme, 3:1 against the surface. */
+@define-color slider_trough alpha(@window_fg_color, __TROUGH_ALPHA__);
+@define-color row_hover alpha(@window_fg_color, 0.045);
+/* Drop shadow under floating cards: heavy on dark, light on a light theme. */
+@define-color shadow alpha(black, __SHADOW_ALPHA__);
 
-* { font-family: __FONT_FAMILY__; }
+/* The body face is set once on every toplevel and inherited (R7.3). */
+window,
+tooltip {
+  font-family: __FONT_FAMILY__;
+}
+
+/* The one place the monospace family is named: identifiers, paths, model
+   names and typed values. Figures use tabular numerals instead. */
 .mono,
 .process-name,
-.ip-addr { font-family: 'JetBrains Mono', 'Fira Code', monospace; }
+.ai-model-btn,
+.clipboard-text.code {
+  font-family: 'JetBrains Mono', 'Fira Code', monospace;
+}
 
 .dashboard-clock,
 .metric-value,
 .status-time,
-.hotkey-badge,
-.process-mem,
-.ip-addr,
 .mono,
 .result-counter,
+.tabular,
 .stat-chip label {
   font-feature-settings: "tnum" 1;
 }
@@ -30,7 +60,53 @@
 window { background-color: transparent; }
 
 /* ════════════════════════════════════════════════════════════
-   ANIMATIONS
+   SHARED COMPONENTS (used by every view; see docs/DESIGN.md)
+   ════════════════════════════════════════════════════════════ */
+
+/* One rendering of a key everywhere: Ctrl+K, footer hints, window-grid keys,
+   action shortcuts. A plain label in the body face with tabular numerals and
+   no brackets. */
+.keycap {
+  background: alpha(@window_fg_color, 0.060);
+  border: 1px solid alpha(@window_fg_color, 0.120);
+  border-radius: 5px;
+  padding: 1px 6px;
+  min-width: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  font-feature-settings: "tnum" 1;
+  color: @fg_secondary;
+}
+
+/* Nothing to show yet: an icon, a title and a hint, centred, no live controls
+   (src/ui/empty_state.rs). */
+.empty-state {
+  padding: 24px 14px;
+}
+.empty-state-icon {
+  color: @fg_tertiary;
+  margin-bottom: 4px;
+}
+.empty-state-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: @fg_secondary;
+}
+.empty-state-hint {
+  font-size: 13px;
+  color: @fg_tertiary;
+}
+
+/* Secondary information next to a value (a count, a status, a timestamp),
+   and the optional status on the right of a view's header. */
+.meta-text {
+  font-size: __SUBTITLE_SIZE__px;
+  color: @fg_secondary;
+  font-feature-settings: "tnum" 1;
+}
+
+/* ════════════════════════════════════════════════════════════
+   ANIMATIONS (all gated by gtk-enable-animations)
    ════════════════════════════════════════════════════════════ */
 
 @keyframes launcher-open {
@@ -73,7 +149,7 @@ window { background-color: transparent; }
 }
 
 /* ════════════════════════════════════════════════════════════
-   SEARCH BAR
+   SEARCH BAR / VIEW HEADER
    ════════════════════════════════════════════════════════════ */
 
 .search-bar {
@@ -82,10 +158,13 @@ window { background-color: transparent; }
   border-bottom: 1px solid alpha(@window_fg_color, 0.070);
 }
 
-.search-input,
+/* The search text starts on the gutter: no inner padding of its own. A
+   sub-view's search field in a .search-bar is the same field as the root's. */
 entry.search-input,
 entry.search-input:focus,
-entry.search-input:focus-within {
+entry.search-input:focus-within,
+.search-bar entry.search-entry,
+.search-bar entry.search-entry:focus {
   font-size: __SEARCH_SIZE__px;
   font-weight: 400;
   letter-spacing: -0.02em;
@@ -95,7 +174,7 @@ entry.search-input:focus-within {
   border: none;
   box-shadow: none;
   outline: none;
-  padding: 0 4px;
+  padding: 0;
   min-height: 56px;
 }
 
@@ -108,7 +187,7 @@ entry.search-input overshoot {
   background: none;
 }
 
-/* sub-view entry fields (AI chat search, emoji search, etc.) */
+/* Inline text fields inside views (forms, panels, AI chat). */
 entry.search-entry,
 entry.search-entry:focus {
   font-size: __SUBTITLE_SIZE__px;
@@ -120,28 +199,26 @@ entry.search-entry:focus {
   min-height: 36px;
 }
 
-entry placeholder {
+/* GTK dims the placeholder again on top of its colour; one tier, full opacity. */
+entry placeholder,
+entry > text > placeholder {
   color: @fg_secondary;
-}
-
-/* A kill button on every process row read as a wall of danger: it shows on
-   the row under the pointer and on the selected one. */
-row .row-kill-button {
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
-row:hover .row-kill-button,
-row:selected .row-kill-button {
   opacity: 1;
 }
 
-/* A row that scrolls sideways shows a fade at the edge with more behind it
-   (GTK draws the undershoot only there), instead of a chip cut in half. */
-scrolledwindow undershoot.right {
-  background: linear-gradient(to right, alpha(@window_bg_color, 0), @window_bg_color);
+entry, entry:focus, entry:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
-scrolledwindow undershoot.left {
-  background: linear-gradient(to left, alpha(@window_bg_color, 0), @window_bg_color);
+
+/* The AI prompt is a real field: a border, and the accent when focused. */
+entry.ai-input {
+  border: 1px solid alpha(@window_fg_color, 0.22);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+entry.ai-input:focus-within {
+  border-color: @accent_color;
 }
 
 /* Selected text takes the accent, not GTK's stock blue. */
@@ -152,37 +229,44 @@ entry selection {
   color: @window_fg_color;
 }
 
-entry, entry:focus, entry:focus-visible {
-  outline: none;
-  box-shadow: none;
-}
-
 /* Mode badge (Calculator, File Search…) */
 .mode-badge {
   background: alpha(@accent_color, 0.110);
   border: 1px solid alpha(@accent_color, 0.260);
-  border-radius: 7px;
+  border-radius: 5px;
   padding: 2px 8px 2px 7px;
   color: @accent_color;
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.01em;
 }
 
-/* Ctrl+K hint badge */
-.ctrl-k-hint {
-  background: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.100);
-  border-radius: 5px;
-  padding: 2px 5px;
-  font-size: 11px;
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  color: @fg_tertiary;
-  letter-spacing: 0.01em;
+/* The way back out of a view: a bordered chip, so it reads as a button. */
+.nav-back {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: alpha(@window_fg_color, 0.050);
+  border: 1px solid alpha(@window_fg_color, 0.120);
+  color: @fg_secondary;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nav-back:hover {
+  background: alpha(@window_fg_color, 0.090);
+  border-color: alpha(@window_fg_color, 0.180);
+  color: @window_fg_color;
+}
+
+/* Q3.1 tip under the empty search: on the gutter like the search text. */
+.launcher-hint {
+  font-size: __SUBTITLE_SIZE__px;
+  color: @fg_secondary;
+  padding: 6px 14px 2px 14px;
 }
 
 /* ════════════════════════════════════════════════════════════
-   RESULTS LIST
+   LISTS — one selection recipe everywhere (owner decision 1)
    ════════════════════════════════════════════════════════════ */
 
 .results-list {
@@ -196,38 +280,38 @@ entry, entry:focus, entry:focus-visible {
   min-height: 240px;
 }
 
-.section-header-row {
-  min-height: 28px;
-}
-
-.section-header {
-  padding: 10px 14px 3px;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: @fg_tertiary;
-}
-
-/* ════════════════════════════════════════════════════════════
-   RESULT ROW
-   ════════════════════════════════════════════════════════════ */
-
+/* Rows are full-bleed: no horizontal padding (the row layout's 14px margin is
+   the gutter), the vertical padding and the height follow density (R7.2). */
 .result-row {
   min-height: __ROW_HEIGHT__px;
-  padding: 0 14px;
+  padding: __ROW_PADDING__px 0;
   border-radius: 0;
   background: transparent;
-  animation: row-enter 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
   transition: background 70ms ease;
 }
 
-.result-row:hover {
-  background: alpha(@window_fg_color, 0.040);
+/* R7.11: the entrance plays on the first render after the palette is shown,
+   never on every keystroke (results.rs adds the class). */
+.result-row.row-enter {
+  animation: row-enter 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.row-stagger-0 { animation-delay:  0ms; }
+.row-stagger-1 { animation-delay:  9ms; }
+.row-stagger-2 { animation-delay: 18ms; }
+.row-stagger-3 { animation-delay: 27ms; }
+.row-stagger-4 { animation-delay: 36ms; }
+
+.result-row:hover,
+.pref-sidebar-row:hover {
+  background: @row_hover;
 }
 
-.result-row:selected,
-.result-row.selected {
-  background-color: alpha(@window_fg_color, 0.085);
+/* The selection recipe. The `row` element in the selector outranks any
+   two-class state rule (.result-row.notif-critical …), so no later rule can
+   take the selection cue away. */
+row.result-row:selected,
+row.pref-sidebar-row:selected {
+  background-color: @row_selected;
   box-shadow: inset 3px 0 0 @accent_color;
   color: @window_fg_color;
 }
@@ -240,55 +324,58 @@ entry, entry:focus, entry:focus-visible {
   opacity: 0.5;
 }
 
+/* Critical notification: the letter tile and a trailing warning icon turn
+   red; the leading edge stays the selection's. */
+.notif-critical-icon {
+  color: @ac_red;
+  /* A warning symbolic icon paints its triangle in the palette's yellow
+     unless the palette is overridden. */
+  -gtk-icon-palette: warning @ac_red, error @ac_red;
+}
+
+.section-header-row {
+  min-height: 28px;
+}
+
+/* No horizontal padding: the header's layout margin is the gutter, the same
+   as a row's. */
+.section-header {
+  padding: 10px 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: @fg_tertiary;
+}
+
+/* One 28px icon slot (owner decision 3): app icons and letter avatars fill it,
+   symbolic command icons sit bare in it, in the secondary tone. */
 .result-icon {
   min-width: 18px;
   min-height: 18px;
-  color: alpha(@window_fg_color, 0.72);
+  color: @fg_secondary;
 }
 
-.result-icon.app {
-  border-radius: 5px;
-  border: 1px solid alpha(@window_fg_color, 0.055);
-}
-
-.result-icon.command {
-  border-radius: 50px;
-  background: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.085);
-  color: @fg_tertiary;
+.row-icon-tile {
+  background: none;
+  border: none;
+  color: @fg_secondary;
 }
 
 .fa-icon {
   font-family: 'Font Awesome 6 Free', 'Font Awesome 6 Free Solid',
                'FontAwesome', 'Font Awesome 5 Free';
   font-weight: 900;
-  color: alpha(@window_fg_color, 0.72);
+  color: @fg_secondary;
 }
 
 .result-title {
   font-size: __FONT_SIZE__px;
   font-weight: 500;
-  letter-spacing: 0;
   color: alpha(@window_fg_color, 0.930);
-  min-height: 22px;
-}
-
-.pref-search {
-  margin: 8px 8px 0 8px;
-}
-
-.launcher-hint {
-  font-size: __SUBTITLE_SIZE__px;
-  color: @fg_secondary;
-  /* Starts where the search text starts, not 4px left of it. */
-  padding: 6px 18px 2px 18px;
 }
 
 .result-subtitle {
   font-size: __SUBTITLE_SIZE__px;
   color: @fg_secondary;
-  margin-top: 1px;
-  min-height: 18px;
 }
 
 .result-subtitle.script-failed {
@@ -296,25 +383,7 @@ entry, entry:focus, entry:focus-visible {
   font-weight: 600;
 }
 
-.category-pill {
-  padding: 2px 7px;
-  background: alpha(@window_fg_color, 0.055);
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  color: @fg_tertiary;
-  letter-spacing: 0.010em;
-  min-height: 18px;
-  opacity: 0;
-  transition: opacity 80ms ease;
-}
-
-.result-row:selected .category-pill,
-.result-row.selected .category-pill {
-  opacity: 1;
-}
-
-/* ── Result type badge (alias for category-pill with spec styling) ── */
+/* Type badge, shown only on the active row. */
 .result-badge {
   padding: 1px 7px;
   background: alpha(@window_fg_color, 0.055);
@@ -322,46 +391,62 @@ entry, entry:focus, entry:focus-visible {
   border-radius: 5px;
   font-size: 11px;
   font-weight: 500;
-  color: @fg_tertiary;
-  letter-spacing: 0.010em;
-  min-height: 18px;
+  color: @fg_secondary;
   opacity: 0;
   transition: opacity 80ms ease;
 }
 
-/* Type badge only on the active row (mockup behaviour). */
-.result-row:selected .result-badge,
-.result-row.selected .result-badge {
+.result-row:selected .result-badge {
   opacity: 1;
 }
 
-/* ── Letter icon square (colored app icon) ── */
-.letter-icon {
-  border-radius: 7px;
-  min-width: 28px;
-  min-height: 28px;
+.result-row:selected .keycap {
+  background: alpha(@window_fg_color, 0.090);
+  border-color: alpha(@window_fg_color, 0.160);
 }
 
-/* ── Row entrance stagger ── */
-.row-stagger-0 { animation-delay:  0ms; }
-.row-stagger-1 { animation-delay:  9ms; }
-.row-stagger-2 { animation-delay: 18ms; }
-.row-stagger-3 { animation-delay: 27ms; }
-.row-stagger-4 { animation-delay: 36ms; }
-
-/* ── No results / Smart Empty State ── */
+/* ── No results ── */
 .no-results-label {
   font-size: 13px;
   font-weight: 500;
   color: @fg_secondary;
 }
 
-/* ── Font Browser ── */
+/* ── Font browser ── */
 .font-name-label {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: @fg_tertiary;
+}
+
+/* The sample line in a font's own face: its ink can exceed the line box
+   (tall ascenders, deep descenders), so it gets room above and below and is
+   cut off horizontally only. */
+.font-preview-label {
+  padding: 3px 0;
+}
+
+/* A kill button on every process row read as a wall of danger: it shows on
+   the row under the pointer and on the selected one. */
+row .row-kill-button,
+.kill-btn {
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+row:hover .row-kill-button,
+row:selected .row-kill-button,
+.result-row:hover .kill-btn,
+.result-row:selected .kill-btn {
+  opacity: 1;
+}
+
+/* A row that scrolls sideways shows a fade at the edge with more behind it
+   (GTK draws the undershoot only there), instead of a chip cut in half. */
+scrolledwindow undershoot.right {
+  background: linear-gradient(to right, alpha(@window_bg_color, 0), @window_bg_color);
+}
+scrolledwindow undershoot.left {
+  background: linear-gradient(to left, alpha(@window_bg_color, 0), @window_bg_color);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -369,10 +454,9 @@ entry, entry:focus, entry:focus-visible {
    ════════════════════════════════════════════════════════════ */
 
 .action-panel {
-  background: alpha(@window_bg_color, 1.000);
-  border: 1px solid alpha(@accent_color, 0.30);
-  border-radius: 12px;
-  font-family: __FONT_FAMILY__;
+  background: @window_bg_color;
+  border: 1px solid alpha(@window_fg_color, 0.14);
+  border-radius: 14px;
   animation: panel-slide-in 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
@@ -385,16 +469,13 @@ entry, entry:focus, entry:focus-visible {
 .action-panel-label {
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: @fg_tertiary;
-  min-height: 24px;
 }
 
 .action-panel-title {
   font-size: __PANEL_TITLE_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg_color, 0.850);
-  letter-spacing: 0;
 }
 
 .panel-error {
@@ -402,13 +483,19 @@ entry, entry:focus, entry:focus-visible {
   color: @ac_red;
 }
 
+/* The filter is a visible bordered field, not bare text. */
 .action-panel-filter {
-  font-size: __PANEL_TITLE_SIZE__px;
+  font-size: 13px;
   color: alpha(@window_fg_color, 0.850);
-  background: transparent;
-  border: none;
+  background: alpha(@window_fg_color, 0.050);
+  border: 1px solid alpha(@window_fg_color, 0.120);
+  border-radius: 8px;
   box-shadow: none;
-  letter-spacing: 0;
+  padding: 3px 8px;
+  min-width: 150px;
+}
+.action-panel-filter:focus-within {
+  border-color: alpha(@accent_color, 0.55);
 }
 
 .action-section-row {
@@ -417,79 +504,27 @@ entry, entry:focus, entry:focus-visible {
 
 .action-section-label {
   color: @fg_tertiary;
-  font-size: __SUBTITLE_SIZE__px;
+  font-size: 11px;
   font-weight: 500;
-  min-height: 14px;
   padding-top: 6px;
   padding-bottom: 2px;
 }
 
-/* ── Action rows ── */
-.action-row {
-  min-height: 38px;
-  padding: 0 14px;
-  background: transparent;
-  transition: background 70ms ease;
-}
-
-.action-row:hover {
-  background: alpha(@window_fg_color, 0.048);
-}
-
-.action-row:selected,
-.action-row.selected {
-  background: alpha(@window_fg_color, 0.070);
-  box-shadow: inset 3px 0 0 @accent_color;
-}
-
-.action-row-label {
-  font-size: __PANEL_TITLE_SIZE__px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: alpha(@window_fg_color, 0.850);
-}
-
-.action-row-label.danger {
-  color: @ac_red;
-}
-
-/* ── Hotkey badges ── */
-.hotkey-badge {
-  background: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.100);
-  border-radius: 5px;
-  padding: 2px 5px;
-  font-size: 11px;
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  color: @fg_tertiary;
-  letter-spacing: 0.010em;
-  transition: color 80ms ease, background 80ms ease, border-color 80ms ease;
-}
-
-.result-row:selected .hotkey-badge,
-.result-row.selected .hotkey-badge,
-.action-row:selected .hotkey-badge,
-.action-row.selected .hotkey-badge {
-  background: alpha(@window_fg_color, 0.090);
-  border-color: alpha(@window_fg_color, 0.160);
-  color: @fg_secondary;
-}
-
 /* ════════════════════════════════════════════════════════════
-   ACTION BAR (footer)
+   FOOTER: root action bar and sub-view key hints
    ════════════════════════════════════════════════════════════ */
 
 .action-bar {
   min-height: 38px;
-  padding: 0 12px;
-  border-top: 1px solid alpha(@window_fg_color, 0.060);
+  padding: 0 14px;
+  border-top: 1px solid alpha(@window_fg_color, 0.070);
 }
 
 .action-bar-btn {
   min-width: 26px;
   min-height: 26px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   border: 1px solid transparent;
   color: @fg_tertiary;
@@ -497,59 +532,54 @@ entry, entry:focus, entry:focus-visible {
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 60ms ease;
 }
 
-.action-bar-btn:hover {
-  background: alpha(@window_fg_color, 0.055);
-  border-color: alpha(@window_fg_color, 0.080);
-  color: @fg_tertiary;
-}
-
-.action-bar-btn:active {
-  transform: scale(0.96);
-}
-
 .action-bar-more {
   padding: 3px 8px;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   border: 1px solid transparent;
   color: @fg_tertiary;
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.010em;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 60ms ease;
 }
 
+.action-bar-btn:hover,
 .action-bar-more:hover {
   background: alpha(@window_fg_color, 0.055);
   border-color: alpha(@window_fg_color, 0.080);
-  color: @fg_tertiary;
 }
 
+.action-bar-btn:active,
 .action-bar-more:active {
   transform: scale(0.96);
 }
 
-/* The way back out of a view: a bordered pill, as in the handoff mockup,
-   so it reads as a button rather than a caption. */
-.nav-back {
-  padding: 4px 10px;
-  border-radius: 7px;
-  background: alpha(@window_fg_color, 0.050);
-  border: 1px solid alpha(@window_fg_color, 0.120);
-  color: @fg_secondary;
-  font-size: 12px;
-  font-weight: 500;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+button.action-bar-btn:disabled,
+button.action-bar-more:disabled {
+  opacity: 0.4;
 }
 
-.nav-back:hover {
-  background: alpha(@window_fg_color, 0.090);
-  border-color: alpha(@window_fg_color, 0.180);
-  color: @window_fg_color;
+.result-counter {
+  font-size: 11px;
+  font-weight: 500;
+  color: @fg_tertiary;
+}
+
+/* Sub-view key hints: keycap + label pairs in the same 38px bordered strip as
+   the root action bar (shortcuts.rs builds them). */
+.view-hints {
+  min-height: 38px;
+  padding: 0 14px;
+  border-top: 1px solid alpha(@window_fg_color, 0.070);
+}
+
+.view-hint-label {
+  font-size: 11px;
+  color: @fg_secondary;
 }
 
 /* ════════════════════════════════════════════════════════════
-   KEYBOARD FOCUS RINGS (A11y & Navigation)
+   KEYBOARD FOCUS RINGS
    ════════════════════════════════════════════════════════════ */
 
 button:focus-visible,
@@ -566,13 +596,6 @@ entry.search-entry:focus-visible {
   outline-offset: 1px;
 }
 
-.result-counter {
-  font-size: 11px;
-  font-weight: 500;
-  color: @fg_tertiary;
-  letter-spacing: 0;
-}
-
 /* ════════════════════════════════════════════════════════════
    STATUS STRIP
    ════════════════════════════════════════════════════════════ */
@@ -583,23 +606,21 @@ entry.search-entry:focus-visible {
 }
 
 .status-time {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
   color: @fg_secondary;
-  letter-spacing: 0;
 }
 
 .status-date {
   font-size: 11px;
   color: @fg_tertiary;
-  letter-spacing: 0.010em;
 }
 
 .status-chip {
   padding: 3px 8px;
   background-color: alpha(@window_fg_color, 0.08);
   border: 1px solid alpha(@window_fg_color, 0.12);
-  border-radius: 6px;
+  border-radius: 5px;
   font-size: 11px;
   font-weight: 500;
   color: @fg_tertiary;
@@ -613,7 +634,6 @@ entry.search-entry:focus-visible {
 /* Connected: a step brighter than idle, not the accent (it shows on every
    screen; the accent stays for the selection). */
 .status-chip.active {
-  background-color: alpha(@window_fg_color, 0.08);
   border-color: alpha(@window_fg_color, 0.14);
   color: alpha(@window_fg_color, 0.80);
 }
@@ -634,30 +654,37 @@ entry.search-entry:focus-visible {
   color: alpha(@window_fg_color, 0.950);
 }
 
-.dashboard-clock-sep {
-  color: @fg_tertiary;
-}
-
 .dashboard-date {
   font-size: 15px;
   color: @fg_secondary;
-  letter-spacing: 0.010em;
   margin-top: 4px;
 }
 
-/* ── Stat chips ── */
+/* ── Stat chips: a key (.metric-label, tertiary) and a value (primary) ── */
 .stat-chip {
   padding: 4px 10px;
   background-color: alpha(@window_fg_color, 0.06);
   border: 1px solid alpha(@window_fg_color, 0.10);
-  border-radius: 7px;
-  font-size: 12px;
+  border-radius: 5px;
+  font-size: 11px;
 }
 
-/* R2.10: highlighted by the dashboard arrow keys. */
+.stat-chip label {
+  font-size: 11px;
+  font-weight: 500;
+  color: @window_fg_color;
+}
+
+.stat-chip .metric-label,
+.stat-chip.stat-chip-button label.metric-label {
+  margin-bottom: 0;
+  font-size: 11px;
+  color: @fg_tertiary;
+}
+
+/* R2.10: highlighted by the dashboard arrow keys. One ring: the border. */
 .stat-chip.chip-selected {
   border-color: @accent_color;
-  box-shadow: 0 0 0 1px @accent_color;
 }
 
 /* A stat chip that does something on click (the power profile). */
@@ -673,9 +700,7 @@ entry.search-entry:focus-visible {
   opacity: 1;
 }
 .stat-chip.stat-chip-button label {
-  font-size: 12px;
   font-weight: 400;
-  color: inherit;
 }
 
 /* ── Signal bars (Wi-Fi strength indicator) ── */
@@ -701,6 +726,7 @@ entry.search-entry:focus-visible {
 }
 
 /* ── Metric cards ── */
+/* No hover lift (R7.11): a keyboard-driven view; hover only tints. */
 .metric-card {
   background-color: alpha(@window_fg_color, 0.038);
   border: 1px solid alpha(@window_fg_color, 0.070);
@@ -714,38 +740,43 @@ entry.search-entry:focus-visible {
 .metric-card:hover {
   background-color: alpha(@window_fg_color, 0.085);
   border-color: alpha(@window_fg_color, 0.130);
-  transform: translateY(-1px);
 }
 
+/* One focus ring on the dashboard (R7.11): the accent border alone. */
 .metric-card.card-selected {
   background-color: alpha(@window_fg_color, 0.085);
   border-color: @accent_color;
-  box-shadow: 0 0 0 1px @accent_color;
+}
+
+.metric-card:focus,
+.control-card:focus,
+.stat-chip:focus {
+  outline: none;
 }
 
 .metric-card .metric-value {
   font-size: 52px;
   font-weight: 500;
-  letter-spacing: 0;
 }
 
+/* 1px start padding: Outfit's "T" overhangs its origin ("1emp", R7.11). */
 .metric-label {
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: @fg_tertiary;
   margin-bottom: 6px;
+  padding-left: 1px;
 }
 
 .metric-value {
   font-size: 26px;
   font-weight: 500;
-  letter-spacing: 0;
   color: alpha(@window_fg_color, 0.930);
 }
 
+/* Units sit on the figure's baseline at body-small size. */
 .metric-unit {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   color: @fg_tertiary;
 }
@@ -754,7 +785,7 @@ entry.search-entry:focus-visible {
 .dashboard-metric-bar trough {
   min-height: 3px;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.070);
+  background: alpha(@window_fg_color, 0.100);
 }
 
 .dashboard-metric-bar progress {
@@ -778,87 +809,6 @@ entry.search-entry:focus-visible {
   background: @accent_color;
 }
 
-
-/* ── Media player buttons ── */
-/* Circular icon buttons. The element+class selector and zeroed min/padding
-   override the theme's button padding (which otherwise makes a fixed-height
-   button wider than tall → oval); the square size comes from size_request. */
-button.media-btn-primary {
-  background: @accent_color;
-  border: none;
-  border-radius: 50%;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  color: @on_accent;
-  transition: background 120ms ease;
-}
-
-button.media-btn-primary:hover {
-  background: alpha(@accent_color, 0.850);
-}
-
-button.media-btn-secondary {
-  background: alpha(@window_fg_color, 0.080);
-  border: none;
-  border-radius: 50%;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  color: @fg_secondary;
-  transition: background 120ms ease;
-}
-
-button.media-btn-secondary:hover {
-  background: alpha(@window_fg_color, 0.130);
-}
-
-/* Outer skip buttons (⏮ ⏭): no fill */
-button.media-btn-skip {
-  background: transparent;
-  border: none;
-  border-radius: 50%;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  color: @fg_tertiary;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-button.media-btn-skip:hover {
-  background: alpha(@window_fg_color, 0.080);
-  color: alpha(@window_fg_color, 0.700);
-}
-
-/* Inner seek buttons (10s ⏪ ⏩): neutral subtle circles */
-button.media-btn-seek {
-  background: alpha(@window_fg_color, 0.080);
-  border: none;
-  border-radius: 50%;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  color: @fg_secondary;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-button.media-btn-seek:hover {
-  background: alpha(@window_fg_color, 0.130);
-  color: alpha(@window_fg_color, 0.850);
-}
-
-/* ── Process kill button (hidden until row hovered/selected) ── */
-.kill-btn {
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-.result-row:hover .kill-btn,
-.result-row:selected .kill-btn,
-.result-row.selected .kill-btn {
-  opacity: 1;
-}
-
 /* ── Control cards ── */
 .control-card {
   background-color: alpha(@window_fg_color, 0.055);
@@ -877,59 +827,60 @@ button.media-btn-seek:hover {
 .control-card.card-selected {
   background-color: alpha(@window_fg_color, 0.095);
   border-color: @accent_color;
-  box-shadow: 0 0 0 1px @accent_color;
+}
+
+/* The glyph sits bare, inline with the heading (owner decision 3). */
+.card-heading-icon {
+  color: @fg_secondary;
+  -gtk-icon-style: symbolic;
 }
 
 .control-card-icon {
   min-width: 26px;
   min-height: 26px;
-  border-radius: 7px;
-  background: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.080);
-  color: @fg_tertiary;
-  font-size: 13px;
+  color: @fg_secondary;
 }
 
 .control-card-icon.active {
-  background: alpha(@accent_color, 0.130);
-  border-color: alpha(@accent_color, 0.260);
   color: @accent_color;
 }
 
 .control-card-heading {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
-  color: @fg_tertiary;
-  letter-spacing: 0.010em;
+  color: @fg_secondary;
 }
 
 .control-card-value {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
-  letter-spacing: 0;
   color: alpha(@window_fg_color, 0.880);
-}
-
-.control-card-sub {
-  font-size: 11px;
-  color: @fg_secondary;
 }
 
 .control-card-actions {
   padding-top: 4px;
 }
 
-.widget-btn {
-  background: alpha(@window_fg_color, 0.080);
+/* Small buttons inside views, and the stock controls styled to match (R7.8):
+   13px/500, 32px high, a neutral surface. */
+.widget-btn,
+dropdown > button,
+.linked > button {
+  min-height: 32px;
+  padding: 0 10px;
+  background: alpha(@window_fg_color, 0.070);
   border: 1px solid alpha(@window_fg_color, 0.120);
-  border-radius: 6px;
-  padding: 3px 8px;
-  font-size: 11px;
-  color: alpha(@window_fg_color, 0.700);
+  border-radius: 8px;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: alpha(@window_fg_color, 0.850);
   transition: background 100ms ease;
 }
 
-.widget-btn:hover {
+.widget-btn:hover,
+dropdown > button:hover,
+.linked > button:hover {
   background: alpha(@window_fg_color, 0.120);
 }
 
@@ -939,41 +890,29 @@ button.media-btn-seek:hover {
   color: @accent_color;
 }
 
-/* backward compat for old dashboard-card classes */
-.dashboard-card {
-  background: alpha(@window_fg_color, 0.038);
-  border: 1px solid alpha(@window_fg_color, 0.070);
-  border-radius: 10px;
-  padding: 12px 14px;
-  animation: dashboard-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  transition: background 140ms ease;
+/* A segmented choice: one shape, the chosen segment a step brighter. */
+.linked > button:checked {
+  background: alpha(@window_fg_color, 0.160);
+  color: @window_fg_color;
 }
-
-.dashboard-card-title {
-  font-size: __SUBTITLE_SIZE__px;
-  font-weight: 500;
-  color: @fg_tertiary;
+.linked > button:not(:first-child) {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left-width: 0;
 }
-
-.dashboard-card-value {
-  font-size: 14px;
-  font-weight: 500;
-  color: alpha(@window_fg_color, 0.880);
-  min-height: 16px;
-}
-
-.dashboard-card-actions {
-  padding-top: 4px;
+.linked > button:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
 }
 
 .dashboard-button {
   min-height: 24px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: 8px;
   background: alpha(@window_fg_color, 0.060);
   border: 1px solid alpha(@window_fg_color, 0.090);
   font-size: __SUBTITLE_SIZE__px;
-  color: alpha(@window_fg_color, 0.700);
+  color: alpha(@window_fg_color, 0.760);
   transition: background 100ms ease;
 }
 
@@ -982,7 +921,7 @@ button.media-btn-seek:hover {
 }
 
 .metric-graph {
-  border-radius: 4px;
+  border-radius: 5px;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1000,7 +939,6 @@ button.media-btn-seek:hover {
   border: 1px solid alpha(@window_fg_color, 0.070);
   border-radius: 5px;
   font-size: 11px;
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
   color: @fg_tertiary;
   transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
 }
@@ -1011,27 +949,11 @@ button.media-btn-seek:hover {
   color: @accent_color;
 }
 
-/* ── Emoji Picker ── */
-.emoji-btn {
-  background: transparent;
-  border: none;
-  border-radius: 8px;
-  font-size: 22px;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0;
-}
-
-.emoji-btn:hover {
-  background: alpha(@accent_color, 0.22);
-  border: 1px solid alpha(@accent_color, 0.50);
-}
-
-.emoji-confirm {
-  font-size: 13px;
-  font-weight: 500;
-  color: @ac_green;
-  letter-spacing: 0;
+/* Clipboard kind chip: data is neutral, never the accent. */
+.ai-model-btn.kind-chip {
+  background: alpha(@window_fg_color, 0.060);
+  border-color: alpha(@window_fg_color, 0.100);
+  color: @fg_secondary;
 }
 
 .ai-message-user {
@@ -1064,11 +986,11 @@ button.media-btn-seek:hover {
 .ai-send-btn {
   min-width: 26px;
   min-height: 26px;
-  border-radius: 7px;
+  border-radius: 8px;
   border: none;
   background: alpha(@window_fg_color, 0.070);
   color: @fg_tertiary;
-  font-size: 12px;
+  font-size: 13px;
   transition: background 140ms ease, color 140ms ease;
 }
 
@@ -1077,38 +999,36 @@ button.media-btn-seek:hover {
   color: @on_accent;
 }
 
-/* A secondary action (clipboard "Copy"): the accent means selection, so this
-   stays a neutral surface with full-strength text. */
-.ai-send-btn.neutral {
-  color: alpha(@window_fg_color, 0.90);
-}
-
 /* Nothing to send or copy: a quiet surface, not a block of accent. */
 .ai-send-btn.ready:disabled {
   background: alpha(@window_fg_color, 0.06);
   color: @fg_tertiary;
 }
 
+button.ai-send-btn:disabled {
+  opacity: 0.4;
+}
+
+/* ── Emoji picker ── */
+/* The border is always there (transparent), so hover changes only the fill
+   and the glyph never shifts (R7.11). */
+.emoji-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 22px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+.emoji-btn:hover {
+  background: alpha(@window_fg_color, 0.10);
+}
+
 /* ════════════════════════════════════════════════════════════
    CLIPBOARD VIEW
    ════════════════════════════════════════════════════════════ */
-
-.clipboard-row {
-  min-height: 52px;
-  padding: 0 14px;
-  background: transparent;
-  animation: row-enter 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  transition: background 70ms ease;
-}
-
-.clipboard-row:hover {
-  background: alpha(@window_fg_color, 0.040);
-}
-
-.clipboard-row:selected {
-  background: alpha(@window_fg_color, 0.085);
-  box-shadow: inset 3px 0 0 @accent_color;
-}
 
 .clipboard-text {
   font-size: 13px;
@@ -1116,9 +1036,7 @@ button.media-btn-seek:hover {
 }
 
 .clipboard-text.code {
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 12px;
-  letter-spacing: 0;
+  font-size: 13px;
 }
 
 .clipboard-time {
@@ -1132,21 +1050,15 @@ button.media-btn-seek:hover {
   border: 1px solid alpha(@window_fg_color, 0.120);
 }
 
+/* The kind filter: a compact control, not a heading-sized block. */
+dropdown.clipboard-filter > button {
+  min-height: 28px;
+  padding: 0 8px;
+}
+
 /* ════════════════════════════════════════════════════════════
    AUDIO VIEW
    ════════════════════════════════════════════════════════════ */
-
-.audio-volume-bar trough {
-  min-height: 6px;
-  border-radius: 4px;
-  background: alpha(@window_fg_color, 0.100);
-}
-
-.audio-volume-bar progress {
-  min-height: 6px;
-  border-radius: 4px;
-  background: @accent_color;
-}
 
 .audio-volume-value {
   font-weight: 500;
@@ -1156,31 +1068,33 @@ button.media-btn-seek:hover {
 
 .notif-time {
   font-size: 11px;
-  color: @fg_tertiary;
-  letter-spacing: 0.010em;
+  color: @fg_secondary;
+  font-feature-settings: "tnum" 1;
 }
 
 /* ════════════════════════════════════════════════════════════
    SYSTEM MONITOR
    ════════════════════════════════════════════════════════════ */
 
+.process-memory-bar trough,
+.process-memory-bar progress {
+  min-height: 3px;
+  border-radius: 2px;
+}
+
 .process-memory-bar trough {
-  min-height: 6px;
-  border-radius: 4px;
   background: alpha(@window_fg_color, 0.100);
 }
 
 .process-memory-bar progress {
-  border-radius: 4px;
-  background: @accent_color;
+  background: alpha(@window_fg_color, 0.40);
 }
 
-.process-memory-bar trough,
-.process-memory-bar progress {
-  min-height: 3px;
+.process-pid {
+  font-size: 11px;
+  color: @fg_tertiary;
+  font-feature-settings: "tnum" 1;
 }
-
-.process-memory-bar progress { background: alpha(@window_fg_color, 0.40); }
 
 /* ════════════════════════════════════════════════════════════
    MEDIA VIEW
@@ -1189,60 +1103,119 @@ button.media-btn-seek:hover {
 .media-title {
   font-size: 17px;
   font-weight: 500;
-  letter-spacing: 0;
   color: alpha(@window_fg_color, 0.940);
 }
 
 .media-artist {
-  font-size: 14px;
+  font-size: 15px;
   color: @fg_secondary;
 }
 
 .media-meta {
-  font-size: 12px;
+  font-size: 13px;
   color: @fg_secondary;
 }
 
 /* Album-art placeholder: neutral tinted square. */
 .media-art {
-  border-radius: 12px;
+  border-radius: 10px;
   background: alpha(@window_fg_color, 0.060);
   border: 1px solid alpha(@window_fg_color, 0.090);
 }
 
 .media-art-icon {
-  font-size: 30px;
   color: @fg_tertiary;
 }
 
 .media-art-image {
-  border-radius: 12px;
+  border-radius: 10px;
+}
+
+/* Circular icon buttons. The element+class selector and zeroed min/padding
+   override the theme's button padding (which otherwise makes a fixed-height
+   button wider than tall → oval); the square size comes from size_request. */
+button.media-btn-primary,
+button.media-btn-skip,
+button.media-btn-seek {
+  border: none;
+  border-radius: 50%;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+/* Play is the primary action only while a player is ready; otherwise it is
+   as quiet as the rest. */
+button.media-btn-primary {
+  background: @accent_color;
+  color: @on_accent;
+}
+
+button.media-btn-primary:hover {
+  background: alpha(@accent_color, 0.850);
+}
+
+button.media-btn-primary:not(.ready) {
+  background-image: none;
+  background-color: alpha(@window_fg_color, 0.08);
+  color: @fg_secondary;
+}
+
+button.media-btn-primary:disabled {
+  opacity: 0.5;
+}
+
+/* Outer skip buttons: no fill. */
+button.media-btn-skip {
+  background: transparent;
+  color: @fg_tertiary;
+}
+
+button.media-btn-skip:hover {
+  background: alpha(@window_fg_color, 0.080);
+  color: alpha(@window_fg_color, 0.760);
+}
+
+/* Inner seek buttons: neutral subtle circles. */
+button.media-btn-seek {
+  background: alpha(@window_fg_color, 0.080);
+  color: @fg_secondary;
+}
+
+button.media-btn-seek:hover {
+  background: alpha(@window_fg_color, 0.130);
+  color: alpha(@window_fg_color, 0.850);
 }
 
 /* ════════════════════════════════════════════════════════════
-   PREFERENCES
+   PREFERENCES (R7.8: quiet sidebar, primary labels)
    ════════════════════════════════════════════════════════════ */
 
+.pref-search {
+  margin: 8px 8px 0 8px;
+  font-size: 13px;
+}
+
 .pref-sidebar {
-  background: alpha(@window_fg_color, 0.040);
+  background: alpha(@window_fg_color, 0.035);
   border-right: 1px solid alpha(@window_fg_color, 0.080);
-  min-width: 138px;
+  min-width: 170px;
 }
 
 .pref-sidebar-row {
-  min-height: 34px;
+  min-height: 32px;
   border-radius: 0;
 }
 
-.pref-sidebar-row:selected {
-  background: alpha(@accent_color, 0.100);
-  box-shadow: inset 2px 0 0 @accent_color;
-  color: @window_fg_color;
+.pref-sidebar-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: @fg_secondary;
 }
 
-.pref-sidebar-label {
-  font-size: __FONT_SIZE__px;
-  font-weight: 500;
+.pref-sidebar-row:selected .pref-sidebar-label {
+  color: @window_fg_color;
 }
 
 .pref-content {
@@ -1252,47 +1225,79 @@ button.media-btn-seek:hover {
 .pref-field-row {
   padding: 5px 0;
   min-height: 36px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.040);
+  border-bottom: 1px solid alpha(@window_fg_color, 0.050);
 }
 
 .pref-field-label {
-  font-size: __SUBTITLE_SIZE__px;
-  color: @fg_secondary;
+  font-size: 13px;
+  color: alpha(@window_fg_color, 0.900);
+}
+
+.pref-entry,
+.pref-entry:focus {
+  background: alpha(@window_fg_color, 0.060);
+  border: 1px solid alpha(@window_fg_color, 0.120);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 13px;
+  color: alpha(@window_fg_color, 0.850);
+  min-height: 0;
+}
+
+.pref-entry:focus,
+.pref-entry:focus-within {
+  border-color: @accent_color;
+  box-shadow: 0 0 0 2px alpha(@accent_color, 0.200);
+}
+
+spinbutton.pref-entry,
+spinbutton.pref-entry entry {
+  font-size: 13px;
 }
 
 /* ════════════════════════════════════════════════════════════
-   SCALE (GtkScale — volume, scrubber)
+   STOCK CONTROLS: scale, switch, scrollbar
    ════════════════════════════════════════════════════════════ */
 
+/* The trough and the thumb read in both themes: the thumb is the foreground
+   colour (well over 3:1 on any surface), the trough a visible tint. */
 scale trough {
   min-height: 4px;
-  border-radius: 3px;
-  background: alpha(@window_fg_color, 0.100);
+  border-radius: 2px;
+  background-color: @slider_trough;
 }
 
 scale trough highlight {
   min-height: 4px;
-  border-radius: 3px;
+  border-radius: 2px;
   background: @accent_color;
 }
 
 scale slider {
-  min-width: 16px;
-  min-height: 16px;
-  margin: -6px 0;
+  min-width: 14px;
+  min-height: 14px;
+  margin: -5px 0;
   border-radius: 50%;
-  background: white;
-  box-shadow: 0 1px 4px alpha(black, 0.4);
+  background: @window_fg_color;
+  border: 2px solid @window_bg_color;
+  box-shadow: none;
 }
 
-scale.audio-volume-bar trough { min-height: 6px; border-radius: 4px; }
-scale.audio-volume-bar trough highlight { min-height: 6px; border-radius: 4px; }
+scale.audio-volume-bar trough,
+scale.audio-volume-bar trough highlight {
+  min-height: 6px;
+  border-radius: 3px;
+}
 
-/* GtkSwitch styling */
+/* An insensitive scale (no device, no player) looks it. */
+scale:disabled {
+  opacity: 0.4;
+}
+
 switch {
   border-radius: 9px;
-  background: alpha(@window_fg_color, 0.120);
-  border: 1px solid alpha(@window_fg_color, 0.100);
+  background: alpha(@window_fg_color, 0.180);
+  border: 1px solid alpha(@window_fg_color, 0.120);
   min-width: 34px;
   min-height: 18px;
 }
@@ -1302,17 +1307,16 @@ switch:checked {
   border-color: @accent_color;
 }
 
+/* The knob is the window surface with a hairline, so it stands out on the
+   grey track and on the accent in both themes. */
 switch slider {
   border-radius: 50%;
-  background: white;
+  background: @window_bg_color;
+  border: 1px solid alpha(@window_fg_color, 0.25);
   min-width: 14px;
   min-height: 14px;
-  margin: 2px;
+  margin: 1px;
 }
-
-/* ════════════════════════════════════════════════════════════
-   SCROLLBAR
-   ════════════════════════════════════════════════════════════ */
 
 scrollbar {
   background: transparent;
@@ -1331,29 +1335,21 @@ scrollbar slider:hover {
   background: alpha(@window_fg_color, 0.180);
 }
 
-/* ── Network connected row ── */
-.result-row.selected .result-title {
-  font-weight: 500;
-}
+/* ════════════════════════════════════════════════════════════
+   NETWORK VIEW
+   ════════════════════════════════════════════════════════════ */
 
-/* ── Stat chip in NET row ── */
-.stat-chip label {
-  font-size: 11px;
-  font-weight: 500;
-  color: @fg_secondary;
-}
-
-/* ── Network active access point ── */
-.network-active {
-  box-shadow: inset 2px 0 0 @accent_color;
-  background: alpha(@accent_color, 0.060);
-}
-
+/* Connected is said by the accent status text and a trailing check, never by
+   the leading edge or a tint (that is the selection's). */
 .network-status-connected {
   color: @accent_color;
   font-weight: 500;
   /* Status sits under the name, smaller than it, never above it in size. */
   font-size: __SUBTITLE_SIZE__px;
+}
+
+.network-connected-check {
+  color: @accent_color;
 }
 
 /* R3.4: an in-flight connect/disconnect — same size as the status line so the
@@ -1368,21 +1364,26 @@ scrollbar slider:hover {
   color: @fg_tertiary;
 }
 
+/* The connected interface's glyph a step brighter: neutral, not a stripe. */
 .network-active .network-wired-icon {
-  color: @accent_color;
+  color: @fg_secondary;
 }
 
 /* Connect: a hairline secondary button (one per row, so never the accent).
-   Disconnect: subtle grey filled pill. */
-.network-connect-btn {
-  padding: 4px 12px;
+   Disconnect: a subtle grey filled button. */
+.network-connect-btn,
+.network-disconnect-btn {
+  padding: 3px 10px;
   border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.network-connect-btn {
   background: transparent;
   border: 1px solid alpha(@window_fg_color, 0.14);
   color: alpha(@window_fg_color, 0.80);
-  font-size: 11px;
-  font-weight: 500;
-  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .network-connect-btn:hover {
@@ -1391,14 +1392,9 @@ scrollbar slider:hover {
 }
 
 .network-disconnect-btn {
-  padding: 4px 12px;
-  border-radius: 7px;
   background: alpha(@window_fg_color, 0.075);
   border: 1px solid transparent;
   color: @fg_secondary;
-  font-size: 11px;
-  font-weight: 500;
-  transition: background 120ms ease, color 120ms ease;
 }
 
 .network-disconnect-btn:hover {
@@ -1406,33 +1402,8 @@ scrollbar slider:hover {
   color: alpha(@window_fg_color, 0.800);
 }
 
-/* ── Preferences text inputs ── */
-.pref-entry,
-.pref-entry:focus {
-  background: alpha(@window_fg_color, 0.060);
-  border: 1px solid alpha(@window_fg_color, 0.120);
-  border-radius: 7px;
-  padding: 5px 10px;
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 12px;
-  color: alpha(@window_fg_color, 0.850);
-  min-height: 0;
-}
-
-.pref-entry:focus,
-.pref-entry:focus-within {
-  border-color: @accent_color;
-  box-shadow: 0 0 0 2px alpha(@accent_color, 0.200);
-}
-
-spinbutton.pref-entry,
-spinbutton.pref-entry entry {
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 12px;
-}
-
 /* ════════════════════════════════════════════════════════════
-   OSD (keyboard-layout pill, etc.)
+   OSD (keyboard-layout pill, toasts, level, notifications)
    ════════════════════════════════════════════════════════════ */
 
 window.osd-window,
@@ -1442,13 +1413,13 @@ window.osd-window,
   /* Margin keeps the drop shadow inside the (transparent) window so it isn't
      clipped to a square at the corners — it must exceed the shadow's reach. */
   margin: 34px;
-  /* Opaque Adwaita surface — a translucent fill would let the content behind
+  /* Opaque surface — a translucent fill would let the content behind
      bleed through and tint the pill. */
   background-color: @window_bg_color;
   border: 1px solid alpha(@window_fg_color, 0.10);
-  border-radius: 26px;
+  border-radius: 16px;
   padding: 24px 44px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.50);
+  box-shadow: 0 6px 24px @shadow;
 }
 
 .osd-pill-label {
@@ -1464,13 +1435,12 @@ window.osd-window,
   border: 1px solid alpha(@window_fg_color, 0.12);
   border-radius: 16px;
   padding: 12px 24px;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.40);
+  box-shadow: 0 4px 18px @shadow;
 }
 
 .osd-toast-label {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: alpha(@window_fg_color, 0.95);
 }
 
@@ -1486,14 +1456,14 @@ window.osd-window,
   border-color: alpha(@ac_red, 0.55);
 }
 
-/* ── Level OSD (volume, brightness): bottom center ── */
+/* ── Level OSD (volume, brightness): bottom center, a capsule ── */
 .osd-level {
   margin: 24px;
   background-color: @window_bg_color;
   border: 1px solid alpha(@window_fg_color, 0.12);
   border-radius: 999px;
   padding: 12px 22px;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.40);
+  box-shadow: 0 4px 18px @shadow;
   color: @accent_color;
   opacity: 0;
   transform: translateY(14px);
@@ -1505,14 +1475,18 @@ window.osd-window,
 }
 .osd-level.muted { color: @fg_tertiary; }
 .osd-level-icon { color: @window_fg_color; }
+/* The bar is drawn in the pill's colour (accent, tertiary when muted). */
+.osd-level-bar {
+  min-height: 8px;
+}
 .osd-level-value {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
-  font-feature-settings: "tnum";
+  font-feature-settings: "tnum" 1;
   color: alpha(@window_fg_color, 0.90);
 }
 
-/* ── Notification Toast OSD (top-right corner) ── */
+/* ── Notification toast OSD (top-right corner) ── */
 .osd-notification {
   /* Must exceed the shadow's reach (8px offset + 28px blur) or it is clipped. */
   margin: 40px;
@@ -1521,7 +1495,7 @@ window.osd-window,
   border: 1px solid alpha(@window_fg_color, 0.12);
   border-radius: 16px;
   padding: 12px 14px;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 8px 28px @shadow;
   transition: border-color 140ms ease;
 }
 
@@ -1529,29 +1503,27 @@ window.osd-window,
   border-color: alpha(@window_fg_color, 0.22);
 }
 
-/* R3.7: a critical notification is marked with a red stripe. */
-.osd-notification.critical {
-  border-left: 4px solid @ac_red;
+/* R3.7: critical is the whole 1px border in red — no wider edge, which bent
+   round the 16px corner as a side stripe. */
+.osd-notification.critical,
+.osd-notification.critical:hover {
+  border-color: alpha(@ac_red, 0.70);
 }
 
-/* R3.7: the same marker in the history list. */
-.result-row.notif-critical {
-  box-shadow: inset 3px 0 0 @ac_red;
-}
-
+/* "+2 more": a count, not a danger — neutral. */
 .osd-notification-badge {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   padding: 1px 6px;
-  border-radius: 8px;
-  background-color: alpha(@ac_red, 0.18);
-  color: @ac_red;
+  border-radius: 5px;
+  background-color: alpha(@window_fg_color, 0.10);
+  color: @fg_secondary;
+  font-feature-settings: "tnum" 1;
 }
 
 .osd-notification-app {
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: @fg_tertiary;
 }
 
@@ -1560,7 +1532,7 @@ window.osd-window,
   min-height: 22px;
   padding: 2px;
   margin: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   border: none;
   color: @fg_tertiary;
@@ -1576,48 +1548,34 @@ window.osd-window,
   font-size: 13px;
   font-weight: 500;
   color: alpha(@window_fg_color, 0.95);
-  letter-spacing: 0;
 }
 
 .osd-notification-body {
-  font-size: 12px;
-  line-height: 1.35;
+  font-size: 13px;
   color: alpha(@window_fg_color, 0.72);
   margin-top: 2px;
 }
 
 /* ════════════════════════════════════════════════════════════
-   WINDOW GRID OVERLAY
+   WINDOW GRID
    ════════════════════════════════════════════════════════════ */
 
 .window-grid-view {
-  padding: 16px 20px;
+  padding: 16px 0;
 }
 
-.window-grid-hint {
-  font-family: 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: @fg_tertiary;
-  background: alpha(@window_fg_color, 0.05);
-  border: 1px solid alpha(@window_fg_color, 0.08);
-  border-radius: 6px;
+/* Keys are .keycap; the hint cells are a homogeneous grid of buttons. */
+.grid-hints-box {
+  margin-top: 2px;
+}
+
+.grid-hints-box button.dashboard-button {
   padding: 4px 8px;
 }
 
+/* An instruction, not a selection: secondary, not the accent. */
 .window-grid-status {
   font-size: 13px;
   font-weight: 500;
-  color: @accent_color;
-}
-
-
-
-/* A command's symbolic icon on the same neutral tile as a letter. */
-.row-icon-tile {
-  background-color: alpha(@window_fg_color, 0.06);
-  border: 1px solid alpha(@window_fg_color, 0.12);
-  border-radius: 6px;
-  color: alpha(@window_fg_color, 0.72);
+  color: @fg_secondary;
 }

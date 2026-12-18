@@ -260,7 +260,9 @@ pub struct MetricsSnapshot {
     pub gpus: Vec<GpuSnapshot>,
 }
 
-/// Human-readable lines for the monitor; parts with no data are left out.
+/// Human-readable lines; parts with no data are left out. The monitor lays
+/// the same data out as grid columns itself (`system_monitor::metric_rows`).
+#[cfg(test)]
 pub fn metric_lines(metrics: &MetricsSnapshot) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
     let pressure = [
@@ -304,7 +306,7 @@ pub fn metric_lines(metrics: &MetricsSnapshot) -> Vec<(&'static str, String)> {
     lines
 }
 
-fn rate(bytes_per_sec: f64) -> String {
+pub(crate) fn rate(bytes_per_sec: f64) -> String {
     if bytes_per_sec < 1024.0 {
         format!("{bytes_per_sec:.0} B/s")
     } else if bytes_per_sec < 1024.0 * 1024.0 {

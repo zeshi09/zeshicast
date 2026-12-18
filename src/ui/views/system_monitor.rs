@@ -158,13 +158,10 @@ pub fn system_monitor_view(
     let net_label = overview_row_label("Net");
     let net_rx = Label::new(Some("—"));
     net_rx.add_css_class("result-subtitle");
-    net_rx.add_css_class("mono");
     net_rx.set_xalign(0.0);
     let net_tx = Label::new(Some("—"));
     net_tx.add_css_class("result-subtitle");
-    net_tx.add_css_class("mono");
     net_tx.set_xalign(0.0);
-    net_tx.set_hexpand(true);
     net_row.append(&net_label);
     let rx_chip = net_chip("↓", &net_rx);
     let tx_chip = net_chip("↑", &net_tx);
@@ -197,6 +194,8 @@ pub fn system_monitor_view(
     let list = super::results_list();
     list.set_vexpand(true);
     let scroller = super::scrollable_list(&list);
+    // The last row must not touch the footer's divider.
+    scroller.set_margin_bottom(8);
     root.append(&scroller);
 
     let view = SystemMonitorView {
@@ -317,7 +316,6 @@ fn overview_row_label(text: &str) -> Label {
 fn overview_value_label() -> Label {
     let label = Label::new(Some("—"));
     label.add_css_class("metric-value");
-    label.add_css_class("mono");
     label.set_width_chars(10);
     label.set_xalign(0.0);
     label
@@ -338,6 +336,10 @@ fn overview_graph() -> MetricGraph {
 fn net_chip(arrow: &str, value: &Label) -> GtkBox {
     let chip = GtkBox::new(Orientation::Horizontal, 3);
     chip.add_css_class("stat-chip");
+    // A chip is as wide as its text: a child that expands would stretch it
+    // across the whole row.
+    chip.set_hexpand(false);
+    chip.set_halign(gtk::Align::Start);
     let icon = Label::new(Some(arrow));
     icon.add_css_class("result-subtitle");
     chip.append(&icon);
@@ -364,8 +366,10 @@ fn process_header() -> (GtkBox, Button, Button) {
     sort.set_tooltip_text(Some("Sort processes"));
     header.append(&sort);
 
+    // The one labelled terminate control, for the highlighted row; the per-row
+    // stop icon only repeats it for the mouse.
     let kill = Button::builder()
-        .icon_name("process-stop-symbolic")
+        .label("Terminate")
         .tooltip_text("Terminate selected process")
         .build();
     crate::ui::a11y::name(&kill, "Terminate selected process", None);
@@ -498,7 +502,67 @@ pub fn set_system_monitor_snapshot(
     );
 }
 
-/// One row per PSI/disk/GPU line; a part without data has no row (Q7.3).
+/// One row of the metrics grid: its name, then one cell per column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetricRow {
+    name: &'static str,
+    cells: Vec<String>,
+}
+
+/// PSI, disk and GPU data as grid rows, one cell per column instead of text
+/// joined with separators; a part without data has no row (Q7.3).
+fn metric_rows(metrics: &crate::services::system_metrics::MetricsSnapshot) -> Vec<MetricRow> {
+    let mut rows = Vec::new();
+    let pressure: Vec<String> = [
+        ("CPU", metrics.pressure.cpu),
+        ("Mem", metrics.pressure.memory),
+        ("IO", metrics.pressure.io),
+    ]
+    .iter()
+    .filter_map(|(name, pressure)| pressure.map(|p| format!("{name} {:.1}%", p.some_avg10)))
+    .collect();
+    if !pressure.is_empty() {
+        rows.push(MetricRow {
+            name: "PSI",
+            cells: pressure,
+        });
+    }
+    for disk in &metrics.disks {
+        rows.push(MetricRow {
+            name: "IO",
+            cells: vec![
+                disk.name.clone(),
+                format!(
+                    "R {}",
+                    crate::services::system_metrics::rate(disk.read_bytes_per_sec)
+                ),
+                format!(
+                    "W {}",
+                    crate::services::system_metrics::rate(disk.write_bytes_per_sec)
+                ),
+                format!("{:.0}% busy", disk.busy_percent),
+            ],
+        });
+    }
+    for gpu in &metrics.gpus {
+        let mut cells = vec![gpu.driver.clone()];
+        if let Some(busy) = gpu.busy_percent {
+            cells.push(format!("{busy}%"));
+        }
+        if let (Some(used), Some(total)) = (gpu.vram_used_mib, gpu.vram_total_mib) {
+            cells.push(format!("VRAM {used} / {total} MiB"));
+        }
+        if let Some((current, max)) = gpu.clock_mhz {
+            cells.push(format!("{current} / {max} MHz"));
+        }
+        if cells.len() > 1 {
+            rows.push(MetricRow { name: "GPU", cells });
+        }
+    }
+    rows
+}
+
+/// The PSI, disk and GPU rows as one grid, rebuilt on each refresh.
 fn set_metric_lines(
     container: &GtkBox,
     metrics: &crate::services::system_metrics::MetricsSnapshot,
@@ -506,22 +570,28 @@ fn set_metric_lines(
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
-    for (label, text) in crate::services::system_metrics::metric_lines(metrics) {
-        let row = GtkBox::new(Orientation::Horizontal, 10);
-        let name = Label::new(Some(label));
+    let rows = metric_rows(metrics);
+    if rows.is_empty() {
+        return;
+    }
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(14);
+    grid.set_row_spacing(4);
+    for (row, line) in rows.iter().enumerate() {
+        let name = Label::new(Some(line.name));
         name.add_css_class("metric-label");
         name.set_width_chars(4);
         name.set_xalign(0.0);
-        let value = Label::new(Some(&text));
-        value.add_css_class("result-subtitle");
-        value.add_css_class("mono");
-        value.set_xalign(0.0);
-        value.set_hexpand(true);
-        value.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        row.append(&name);
-        row.append(&value);
-        container.append(&row);
+        grid.attach(&name, 0, row as i32, 1, 1);
+        for (col, text) in line.cells.iter().enumerate() {
+            let cell = Label::new(Some(text));
+            cell.add_css_class("result-subtitle");
+            cell.set_xalign(0.0);
+            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            grid.attach(&cell, col as i32 + 1, row as i32, 1, 1);
+        }
     }
+    container.append(&grid);
 }
 
 /// The figure at full size, its detail small and dim beside it: the detail
@@ -532,6 +602,71 @@ fn metric_markup(figure: &str, detail: &str) -> String {
         glib::markup_escape_text(figure),
         glib::markup_escape_text(detail)
     )
+}
+
+/// Longest name shown in a process row before it is cut with an ellipsis.
+const PROCESS_NAME_CHARS: usize = 28;
+
+/// The name a process row shows: the basename of the command line's program
+/// rather than the kernel's 15-character `comm` ("Isolated Web Co"), or of the
+/// script when an interpreter runs one. Falls back to `comm` for kernel
+/// threads and unreadable command lines. Pure so it is testable without /proc.
+fn process_display_name(comm: &str, cmdline: &[u8]) -> String {
+    const INTERPRETERS: [&str; 8] = [
+        "python", "python3", "node", "sh", "bash", "perl", "ruby", "java",
+    ];
+    let base = |arg: &str| {
+        // Programs that rewrite argv[0] pack their flags into it ("/x/foo -bar").
+        let program = arg.split(' ').next().unwrap_or(arg);
+        program.rsplit('/').next().unwrap_or(program).to_string()
+    };
+    let text = String::from_utf8_lossy(cmdline);
+    let mut args = text.split('\0').filter(|arg| !arg.is_empty());
+    let Some(first) = args.next() else {
+        return comm.to_string();
+    };
+    let mut name = base(first);
+    if INTERPRETERS.contains(&name.as_str())
+        && let Some(script) = args.find(|arg| !arg.starts_with('-'))
+    {
+        name = base(script);
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return comm.to_string();
+    }
+    if name.chars().count() > PROCESS_NAME_CHARS {
+        let cut: String = name.chars().take(PROCESS_NAME_CHARS - 1).collect();
+        return format!("{cut}…");
+    }
+    name.to_string()
+}
+
+thread_local! {
+    /// Display names by (pid, start time): `/proc/<pid>/cmdline` is read once
+    /// per process, not on every 1 s refresh. The start time keeps a reused
+    /// PID from showing the old process's name.
+    static DISPLAY_NAMES: RefCell<std::collections::HashMap<(u32, Option<u64>), String>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// [`process_display_name`] for a live process, cached.
+fn process_label(process: &ProcessSummary) -> String {
+    DISPLAY_NAMES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 2048 {
+            cache.clear();
+        }
+        cache
+            .entry((process.pid, process.start_time))
+            .or_insert_with(|| {
+                // procfs is memory, not disk: this read does not block.
+                let cmdline =
+                    std::fs::read(format!("/proc/{}/cmdline", process.pid)).unwrap_or_default();
+                process_display_name(&process.name, &cmdline)
+            })
+            .clone()
+    })
 }
 
 /// A process's memory in the units the rest of the monitor uses.
@@ -703,7 +838,13 @@ fn update_process_row(
     let Ok(title) = c0.downcast::<Label>() else {
         return false;
     };
-    let Some(c1) = title.next_sibling() else {
+    let Some(cp) = title.next_sibling() else {
+        return false;
+    };
+    let Ok(pid_lbl) = cp.downcast::<Label>() else {
+        return false;
+    };
+    let Some(c1) = pid_lbl.next_sibling() else {
         return false;
     };
     let Ok(mem_bar) = c1.downcast::<ProgressBar>() else {
@@ -716,8 +857,13 @@ fn update_process_row(
         return false;
     };
 
-    if title.text().as_str() != process.name {
-        title.set_text(&process.name);
+    let name = process_label(process);
+    if title.text().as_str() != name {
+        title.set_text(&name);
+    }
+    let pid_text = process.pid.to_string();
+    if pid_lbl.text().as_str() != pid_text {
+        pid_lbl.set_text(&pid_text);
     }
 
     let mem_frac = process
@@ -760,13 +906,20 @@ fn process_row(
     layout.set_valign(gtk::Align::Center);
 
     // Process name (monospace, flex-1)
-    let title = Label::new(Some(&process.name));
+    let title = Label::new(Some(&process_label(process)));
     title.add_css_class("result-title");
     title.add_css_class("process-name");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     layout.append(&title);
+
+    // The PID tells apart the many processes that share a program name.
+    let pid = Label::new(Some(&process.pid.to_string()));
+    pid.add_css_class("process-pid");
+    pid.set_width_chars(7);
+    pid.set_xalign(1.0);
+    layout.append(&pid);
 
     // Mini memory usage bar (36×3px, width relative to max in process list).
     // Neutral: the bar compares processes, it does not warn.
@@ -838,6 +991,68 @@ mod tests {
         let markup = metric_markup("51%", "31.9 / 62.7 GiB");
         assert!(markup.starts_with("51%  <span font_family=\"Outfit\" size=\"12288\""));
         assert!(metric_markup("<b>", "&").contains("&lt;b&gt;"), "escaped");
+    }
+
+    #[test]
+    fn process_names_come_from_the_command_line_basename() {
+        // comm is cut at 15 characters; the command line is whole.
+        assert_eq!(
+            process_display_name(
+                "Isolated Web Co",
+                b"/nix/store/abc-firefox/lib/firefox/firefox\0-contentproc\0tab\0"
+            ),
+            "firefox"
+        );
+        assert_eq!(
+            process_display_name(".Telegram-wrapp", b"/nix/store/x/bin/.Telegram-wrapped\0"),
+            ".Telegram-wrapped"
+        );
+        // A rewritten argv[0] with its flags packed in.
+        assert_eq!(
+            process_display_name("chrome", b"/opt/chrome/chrome --type=renderer\0"),
+            "chrome"
+        );
+        // An interpreter shows the script it runs.
+        assert_eq!(
+            process_display_name("python3", b"/usr/bin/python3\0-u\0/home/u/tools/sync.py\0"),
+            "sync.py"
+        );
+        // Kernel threads and unreadable command lines keep comm.
+        assert_eq!(process_display_name("kworker/0:1", b""), "kworker/0:1");
+        assert_eq!(process_display_name("kthreadd", b"\0\0"), "kthreadd");
+    }
+
+    #[test]
+    fn long_process_names_are_ellipsized() {
+        let long = "a".repeat(60);
+        let name = process_display_name("a", format!("/bin/{long}\0").as_bytes());
+        assert_eq!(name.chars().count(), PROCESS_NAME_CHARS);
+        assert!(name.ends_with('…'));
+    }
+
+    #[test]
+    fn metric_rows_use_one_cell_per_column() {
+        use crate::services::system_metrics::{DiskRate, MetricsSnapshot, Pressure};
+        let mut metrics = MetricsSnapshot::default();
+        metrics.pressure.cpu = Some(Pressure {
+            some_avg10: 1.5,
+            full_avg10: None,
+        });
+        metrics.disks.push(DiskRate {
+            name: "nvme0n1".into(),
+            read_bytes_per_sec: 2048.0,
+            write_bytes_per_sec: 10.0,
+            busy_percent: 3.2,
+        });
+        let rows = metric_rows(&metrics);
+        assert_eq!(rows[0].name, "PSI");
+        assert_eq!(rows[0].cells, vec!["CPU 1.5%"]);
+        assert_eq!(rows[1].name, "IO");
+        assert_eq!(
+            rows[1].cells,
+            vec!["nvme0n1", "R 2 KB/s", "W 10 B/s", "3% busy"]
+        );
+        assert!(metric_rows(&MetricsSnapshot::default()).is_empty());
     }
 
     #[test]

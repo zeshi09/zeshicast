@@ -38,16 +38,11 @@ pub fn install_css() {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|value| (12..=22).contains(value))
         .unwrap_or(15);
-    let subtitle_size = font_size.saturating_sub(3).max(11);
-    let search_size = font_size + 2;
-    let panel_title_size = font_size - 2;
-    let dashboard_clock_size = 64u32;
-
     let density = preferences
         .get("ui_density")
         .map(String::as_str)
         .unwrap_or("compact");
-    let row_height: u32 = if density == "compact" { 44 } else { 52 };
+    let metrics = Metrics::new(font_size, density);
 
     let theme = preferences
         .get("ui_theme")
@@ -57,24 +52,12 @@ pub fn install_css() {
 
     let is_dark = resolve_is_dark(theme);
     let palette = ThemePalette::for_theme(is_dark);
-
-    let css = include_str!("../../resources/style.css")
-        .replace("__COLOR_AMBER__", palette.amber)
-        .replace("__COLOR_GREEN__", palette.green)
-        .replace("__COLOR_RED__", palette.red)
-        .replace("__COLOR_ON_ACCENT__", palette.on_accent)
-        .replace("__FG_SECONDARY_ALPHA__", palette.fg_secondary_alpha)
-        .replace("__FG_TERTIARY_ALPHA__", palette.fg_tertiary_alpha)
-        .replace("__FONT_FAMILY__", &font_family)
-        .replace("__FONT_SIZE__", &font_size.to_string())
-        .replace("__SUBTITLE_SIZE__", &subtitle_size.to_string())
-        .replace("__SEARCH_SIZE__", &search_size.to_string())
-        .replace("__PANEL_TITLE_SIZE__", &panel_title_size.to_string())
-        .replace(
-            "__DASHBOARD_CLOCK_SIZE__",
-            &dashboard_clock_size.to_string(),
-        )
-        .replace("__ROW_HEIGHT__", &row_height.to_string());
+    let css = render_css(
+        include_str!("../../resources/style.css"),
+        &palette,
+        &metrics,
+        &font_family,
+    );
 
     let provider = CssProvider::new();
     provider.load_from_data(&css);
@@ -137,7 +120,7 @@ fn color_scheme_from_signal(params: &glib::Variant) -> Option<u32> {
 // constants: every text token must stay >= 4.5:1 on the base, selected and
 // card surfaces in both themes. Dark uses vibrant tones, light deep ones.
 const SEMANTIC_COLORS: [(&str, &str, &str); 2] = [
-    ("#F5A623", "#4BD98A", "#FF7A70"),
+    ("#F5A623", "#4BD98A", "#FF867B"),
     ("#A14A08", "#137537", "#C81E1E"),
 ];
 /// Secondary and tertiary text are alphas over the window foreground. Light
@@ -146,6 +129,14 @@ const FG_SECONDARY_ALPHA: [&str; 2] = ["0.68", "0.80"];
 const FG_TERTIARY_ALPHA: [&str; 2] = ["0.56", "0.72"];
 /// Text on an `@accent_color` fill: the accent is light in dark mode.
 const ON_ACCENT: [&str; 2] = ["#101014", "#FFFFFF"];
+/// The selected row's fill (owner decision 1): strong enough that the row
+/// reads as selected without the 3px leading stripe.
+const SELECTED_ALPHA: [&str; 2] = ["0.12", "0.10"];
+/// Drop shadows under the OSD cards: a light surface needs far less.
+const SHADOW_ALPHA: [&str; 2] = ["0.45", "0.18"];
+/// The unfilled part of a slider: at least 3:1 against the surface (a
+/// non-text control part), which a light surface needs far more alpha for.
+const TROUGH_ALPHA: [&str; 2] = ["0.40", "0.58"];
 
 #[derive(Debug, PartialEq, Eq)]
 struct ThemePalette {
@@ -155,6 +146,9 @@ struct ThemePalette {
     on_accent: &'static str,
     fg_secondary_alpha: &'static str,
     fg_tertiary_alpha: &'static str,
+    selected_alpha: &'static str,
+    shadow_alpha: &'static str,
+    trough_alpha: &'static str,
 }
 
 impl ThemePalette {
@@ -168,8 +162,80 @@ impl ThemePalette {
             on_accent: ON_ACCENT[i],
             fg_secondary_alpha: FG_SECONDARY_ALPHA[i],
             fg_tertiary_alpha: FG_TERTIARY_ALPHA[i],
+            selected_alpha: SELECTED_ALPHA[i],
+            shadow_alpha: SHADOW_ALPHA[i],
+            trough_alpha: TROUGH_ALPHA[i],
         }
     }
+}
+
+/// Type sizes and row geometry from the font-size and density preferences.
+/// The type scale is 11/13/15/17 at the default 15px body (docs/DESIGN.md):
+/// secondary text two steps below the body, never under the 11px floor.
+#[derive(Debug, PartialEq, Eq)]
+struct Metrics {
+    font_size: u32,
+    subtitle_size: u32,
+    search_size: u32,
+    panel_title_size: u32,
+    /// R7.2: rows are 44px (compact) or 52px (comfortable) tall, labels carry
+    /// no min-height of their own, and the vertical padding follows density.
+    row_height: u32,
+    row_padding: u32,
+}
+
+impl Metrics {
+    /// GTK's `min-height` excludes padding, so the CSS value is the row
+    /// height minus the padding above and below.
+    fn row_min_height(&self) -> u32 {
+        self.row_height - 2 * self.row_padding
+    }
+
+    fn new(font_size: u32, density: &str) -> Self {
+        let comfortable = density == "comfortable";
+        Self {
+            font_size,
+            subtitle_size: font_size.saturating_sub(2).max(11),
+            search_size: font_size + 2,
+            panel_title_size: font_size.saturating_sub(2).max(11),
+            row_height: if comfortable { 52 } else { 44 },
+            row_padding: if comfortable { 5 } else { 2 },
+        }
+    }
+}
+
+/// The stylesheet with every `__TOKEN__` replaced for one theme and size.
+fn render_css(
+    template: &str,
+    palette: &ThemePalette,
+    metrics: &Metrics,
+    font_family: &str,
+) -> String {
+    let dashboard_clock_size = 64u32;
+    template
+        .replace("__COLOR_AMBER__", palette.amber)
+        .replace("__COLOR_GREEN__", palette.green)
+        .replace("__COLOR_RED__", palette.red)
+        .replace("__COLOR_ON_ACCENT__", palette.on_accent)
+        .replace("__FG_SECONDARY_ALPHA__", palette.fg_secondary_alpha)
+        .replace("__FG_TERTIARY_ALPHA__", palette.fg_tertiary_alpha)
+        .replace("__SELECTED_ALPHA__", palette.selected_alpha)
+        .replace("__TROUGH_ALPHA__", palette.trough_alpha)
+        .replace("__SHADOW_ALPHA__", palette.shadow_alpha)
+        .replace("__FONT_FAMILY__", font_family)
+        .replace("__FONT_SIZE__", &metrics.font_size.to_string())
+        .replace("__SUBTITLE_SIZE__", &metrics.subtitle_size.to_string())
+        .replace("__SEARCH_SIZE__", &metrics.search_size.to_string())
+        .replace(
+            "__PANEL_TITLE_SIZE__",
+            &metrics.panel_title_size.to_string(),
+        )
+        .replace(
+            "__DASHBOARD_CLOCK_SIZE__",
+            &dashboard_clock_size.to_string(),
+        )
+        .replace("__ROW_HEIGHT__", &metrics.row_min_height().to_string())
+        .replace("__ROW_PADDING__", &metrics.row_padding.to_string())
 }
 
 /// Whether the UI is dark. `system` asks the desktop portal first.
@@ -354,6 +420,59 @@ mod theme_tests {
     }
 
     #[test]
+    fn density_changes_the_row_height_and_the_type_scale_keeps_its_floor() {
+        let compact = Metrics::new(15, "compact");
+        let comfortable = Metrics::new(15, "comfortable");
+        assert_eq!((compact.row_height, comfortable.row_height), (44, 52));
+        assert!(comfortable.row_padding > compact.row_padding);
+        // min-height excludes padding: content box + padding is the row height.
+        assert_eq!(
+            (compact.row_min_height(), comfortable.row_min_height()),
+            (40, 42)
+        );
+        for m in [&compact, &comfortable] {
+            assert_eq!(m.row_min_height() + 2 * m.row_padding, m.row_height);
+        }
+        // 11/13/15/17 at the default body size.
+        assert_eq!(
+            (
+                compact.subtitle_size,
+                compact.font_size,
+                compact.search_size
+            ),
+            (13, 15, 17)
+        );
+        // The smallest body size never pushes secondary text under 11px.
+        assert_eq!(Metrics::new(12, "compact").subtitle_size, 11);
+        // An unknown density is compact.
+        assert_eq!(Metrics::new(15, "roomy"), compact);
+    }
+
+    #[test]
+    fn selection_and_shadows_are_per_theme() {
+        let dark = ThemePalette::for_theme(true);
+        let light = ThemePalette::for_theme(false);
+        assert_eq!(
+            (dark.selected_alpha, light.selected_alpha),
+            ("0.12", "0.10")
+        );
+        let alpha = |s: &str| s.parse::<f64>().unwrap();
+        assert!(alpha(light.shadow_alpha) < alpha(dark.shadow_alpha));
+    }
+
+    #[test]
+    fn the_rendered_stylesheet_has_no_tokens_left() {
+        let css = render_css(
+            include_str!("../../resources/style.css"),
+            &ThemePalette::for_theme(false),
+            &Metrics::new(15, "compact"),
+            "Outfit",
+        );
+        assert!(!css.contains("__"), "a placeholder was not replaced");
+        assert!(css.contains("min-height: 40px"));
+    }
+
+    #[test]
     fn stylesheet_has_no_unreplaced_placeholders() {
         // Every `__NAME__` token in style.css must be handled by install_css.
         let css = include_str!("../../resources/style.css");
@@ -371,6 +490,10 @@ mod theme_tests {
             "__PANEL_TITLE_SIZE__",
             "__DASHBOARD_CLOCK_SIZE__",
             "__ROW_HEIGHT__",
+            "__ROW_PADDING__",
+            "__SELECTED_ALPHA__",
+            "__TROUGH_ALPHA__",
+            "__SHADOW_ALPHA__",
         ];
         let mut rest = css;
         while let Some(start) = rest.find("__") {

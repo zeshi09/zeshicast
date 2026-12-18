@@ -2,6 +2,7 @@ mod a11y;
 mod action_panel_controller;
 mod clipboard_capture;
 mod dmenu;
+mod empty_state;
 mod fonts;
 mod forms;
 pub(crate) mod icons;
@@ -34,7 +35,8 @@ pub use launcher::{
     present_launcher_with_query, run_command_by_id, toggle_launcher,
 };
 pub use layer_shell::configure_launcher;
-pub use navigation::{LauncherView, NavigationStack};
+pub(crate) use navigation::show_header_status_for;
+pub use navigation::{LauncherView, NavigationStack, set_header_status};
 pub use osd::{
     Level, LevelKind, NotificationToast, ToastKind, change_brightness, change_volume,
     destroy_cached_windows, dismiss_notification_osd, exit_deadline, exit_is_due,
@@ -116,26 +118,27 @@ pub use views::{
     DashboardView, EmojiPickerView, ExtensionBrowserView, FontBrowserView, MediaView, NetworkView,
     NotificationsView, PreferencesView, ScriptOutputView, SnippetManagerView, SystemMonitorView,
     WifiIntent, WindowGridView, action_panel_view, activate_focused_dashboard_card,
-    activate_selected_audio_device, ai_chat_view, audio_device_list_has_focus, audio_view,
-    begin_script_output, clipboard_history_view, dashboard_nav_move, dashboard_view,
-    dismiss_notification_row, emoji_picker_view, extension_browser_view, fail_script_output,
-    finish_script_output, font_browser_view, media_view, move_audio_device_selection,
-    move_audio_device_selection_by_page, move_audio_device_selection_to_edge, network_view,
-    notifications_view, preferences_view, reset_dashboard_focus, script_output_run_is,
-    script_output_view, set_action_panel_items, set_action_panel_list, set_audio_snapshot,
-    set_clipboard_detail, set_clipboard_history_items, set_dashboard_audio_snapshot,
-    set_dashboard_battery_snapshot, set_dashboard_media_snapshot, set_dashboard_network_snapshot,
-    set_dashboard_notification_snapshot, set_dashboard_snapshot, set_dashboard_thermal,
-    set_media_snapshot, set_network_snapshot, set_notification_snapshot, set_snippet_items,
-    set_system_monitor_snapshot, set_system_monitor_thermal_snapshot, show_extension_detail_panel,
-    show_wifi_password_panel, snippet_manager_view, start_wifi_connect, start_wifi_disconnect,
-    system_monitor_view, toggle_audio_device_list_focus, toggle_default_mute, wifi_intent,
-    wifi_pending, window_grid_view,
+    activate_notification_row, activate_selected_audio_device, ai_chat_view,
+    audio_device_list_has_focus, audio_view, begin_script_output, clipboard_history_view,
+    dashboard_nav_move, dashboard_view, dismiss_notification_row, emoji_picker_view,
+    extension_browser_view, fail_script_output, finish_script_output, font_browser_view,
+    media_view, move_audio_device_selection, move_audio_device_selection_by_page,
+    move_audio_device_selection_to_edge, network_view, notifications_view, preferences_view,
+    reset_dashboard_focus, script_output_run_is, script_output_view, set_action_panel_items,
+    set_action_panel_list, set_audio_snapshot, set_clipboard_detail, set_clipboard_history_items,
+    set_dashboard_audio_snapshot, set_dashboard_battery_snapshot, set_dashboard_media_snapshot,
+    set_dashboard_network_snapshot, set_dashboard_notification_snapshot, set_dashboard_snapshot,
+    set_dashboard_thermal, set_media_snapshot, set_network_snapshot, set_notification_snapshot,
+    set_snippet_items, set_system_monitor_snapshot, set_system_monitor_thermal_snapshot,
+    show_extension_detail_panel, show_wifi_password_panel, snippet_manager_view,
+    start_wifi_connect, start_wifi_disconnect, system_monitor_view, toggle_audio_device_list_focus,
+    toggle_default_mute, wifi_intent, wifi_pending, window_grid_view,
 };
 pub use widgets::{
-    action_panel, control_card, letter_icon, metric_card, move_selection, move_selection_by_page,
-    move_selection_to_edge, panel_root, panel_title, result_row, results_list, scrollable_list,
-    secondary_action_row, section_header, select_row_clamped, selection_target,
+    GUTTER, ICON_SLOT, action_panel, icon_slot, letter_icon, letter_icon_with, move_selection,
+    move_selection_by_page, move_selection_to_edge, panel_root, panel_title, result_row,
+    results_list, scrollable_list, secondary_action_row, section_header, select_row_clamped,
+    selection_target,
 };
 
 /// R3.6: UI labels are sentence case -- no Title Case words after the first

@@ -97,6 +97,12 @@ impl ScriptOutputState {
     fn failed(&self) -> bool {
         self.failed
     }
+
+    /// A run that finished cleanly and printed nothing: an empty state rather
+    /// than a blank pane.
+    fn shows_empty_state(&self) -> bool {
+        self.run > 0 && !self.failed && self.status.is_empty() && self.body.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -105,11 +111,14 @@ pub struct ScriptOutputView {
     pub title: gtk::Label,
     pub status: gtk::Label,
     pub output: gtk::Label,
+    scroll: gtk::ScrolledWindow,
+    empty: GtkBox,
     state: Rc<RefCell<ScriptOutputState>>,
 }
 
 pub fn script_output_view() -> ScriptOutputView {
-    let root = super::panel_root(10, 12);
+    // 14px gutter like every other view.
+    let root = super::panel_root(10, 14);
     root.set_vexpand(true);
 
     let title = super::panel_title("Script output");
@@ -138,11 +147,21 @@ pub fn script_output_view() -> ScriptOutputView {
     scroll.set_child(Some(&output));
     root.append(&scroll);
 
+    let empty = crate::ui::empty_state::empty_state(
+        "text-x-generic-symbolic",
+        "No output",
+        "The script finished without printing anything.",
+    );
+    empty.set_visible(false);
+    root.append(&empty);
+
     ScriptOutputView {
         root,
         title,
         status,
         output,
+        scroll,
+        empty,
         state: Rc::new(RefCell::new(ScriptOutputState::default())),
     }
 }
@@ -152,6 +171,9 @@ fn render(view: &ScriptOutputView) {
     view.title.set_text(state.title());
     view.status.set_text(state.status());
     view.output.set_text(state.body());
+    let empty = state.shows_empty_state();
+    view.empty.set_visible(empty);
+    view.scroll.set_visible(!empty);
     if state.failed() {
         view.status.add_css_class("script-failed");
     } else {
@@ -226,6 +248,22 @@ mod tests {
         assert_eq!(state.status(), "");
         assert_eq!(state.body(), "new output");
         assert!(!state.failed());
+    }
+
+    #[test]
+    fn a_clean_run_without_output_shows_the_empty_state() {
+        let mut state = ScriptOutputState::default();
+        assert!(!state.shows_empty_state(), "nothing has run yet");
+        let token = state.begin("Quiet");
+        assert!(!state.shows_empty_state(), "still running");
+        assert!(state.finish(token, "Quiet", "  \n"));
+        assert!(state.shows_empty_state());
+        let token = state.begin("Loud");
+        assert!(state.finish(token, "Loud", "hi"));
+        assert!(!state.shows_empty_state());
+        let token = state.begin("Broken");
+        assert!(state.fail(token, "Broken", Some(1), false, "", ""));
+        assert!(!state.shows_empty_state(), "a failure explains itself");
     }
 
     #[test]

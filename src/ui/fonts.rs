@@ -208,16 +208,18 @@ fn populate_font_list(list: &ListBox, fonts: &[String], query: &str, preview: &s
 fn font_row(font_name: &str, preview: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
-    row.set_height_request(52);
+    // A minimum only: fonts with tall ascenders or deep descenders grow the
+    // row instead of being cut off by it.
+    row.set_height_request(56);
 
     let layout = GtkBox::new(Orientation::Vertical, 2);
     layout.set_margin_start(14);
     layout.set_margin_end(14);
     layout.set_valign(gtk::Align::Center);
-    layout.set_margin_top(6);
-    layout.set_margin_bottom(6);
+    layout.set_margin_top(8);
+    layout.set_margin_bottom(8);
 
-    // Font name label (uppercase, muted, 10px)
+    // Font name label (muted, 11px floor)
     let name_lbl = Label::new(Some(font_name));
     name_lbl.add_css_class("font-name-label");
     name_lbl.set_xalign(0.0);
@@ -232,6 +234,7 @@ fn font_row(font_name: &str, preview: &str) -> gtk::ListBoxRow {
     );
     let preview_lbl = Label::new(None);
     preview_lbl.set_markup(&markup);
+    preview_lbl.add_css_class("font-preview-label");
     preview_lbl.set_xalign(0.0);
     preview_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
     layout.append(&preview_lbl);

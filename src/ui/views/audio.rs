@@ -135,9 +135,33 @@ pub struct AudioView {
     pub input_devices: ListBox,
     pub output_scale: gtk::Scale,
     pub input_scale: gtk::Scale,
+    /// Device list and volume row of each section; hidden with no device.
+    output_controls: GtkBox,
+    input_controls: GtkBox,
+    /// Shown in place of the controls when the section has no device.
+    output_empty: GtkBox,
+    input_empty: GtkBox,
     /// Set while we push real volumes into the scales so their value-changed
     /// handlers don't fire `wpctl set-volume` back at the device.
     suppress_volume_cb: Rc<Cell<bool>>,
+}
+
+impl AudioView {
+    /// Whether either section has a device to move through or activate.
+    /// `get_visible`, not `is_visible`: the latter also needs every parent
+    /// shown, so it is false while the Audio page is not on screen yet.
+    pub fn has_devices(&self) -> bool {
+        self.output_controls.get_visible() || self.input_controls.get_visible()
+    }
+
+    /// Calls `f` whenever a section gains or loses its controls, so whatever
+    /// depends on [`Self::has_devices`] (the footer hints) can follow.
+    pub fn connect_devices_changed(&self, f: impl Fn() + Clone + 'static) {
+        for controls in [&self.output_controls, &self.input_controls] {
+            let f = f.clone();
+            controls.connect_visible_notify(move |_| f());
+        }
+    }
 }
 
 pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
@@ -153,7 +177,15 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     output_devices.add_css_class("results-list");
     output_devices.set_activate_on_single_click(true);
     // Populated from the real device list in set_audio_snapshot.
-    root.append(&output_devices);
+    let output_controls = GtkBox::new(Orientation::Vertical, 0);
+    output_controls.append(&output_devices);
+    root.append(&output_controls);
+    let output_empty = crate::ui::empty_state::empty_state(
+        "audio-speakers-symbolic",
+        "No output device",
+        "Connect speakers or headphones",
+    );
+    root.append(&output_empty);
 
     let output_name = Label::new(Some("Built-in speakers"));
     output_name.add_css_class("result-subtitle");
@@ -166,9 +198,10 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     vol_row.set_margin_top(4);
     vol_row.set_margin_bottom(8);
 
-    let mute_output = Button::with_label("🔊");
+    let mute_output = Button::from_icon_name(mute_icon(MuteKind::Output, false));
     mute_output.add_css_class("action-bar-btn");
     mute_output.set_tooltip_text(Some("Toggle mute"));
+    crate::ui::a11y::name(&mute_output, "Toggle mute", None);
     mute_output.set_valign(gtk::Align::Center);
 
     let sink_drag = Rc::new(VolumeDrag::new(
@@ -198,7 +231,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     vol_row.append(&mute_output);
     vol_row.append(&output_bar_scale);
     vol_row.append(&output_volume);
-    root.append(&vol_row);
+    output_controls.append(&vol_row);
 
     // ── Input section ────────────────────────────────────────────────────────
     root.append(&super::section_header("Input"));
@@ -207,7 +240,15 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     input_devices.add_css_class("results-list");
     input_devices.set_activate_on_single_click(true);
     // Populated from the real device list in set_audio_snapshot.
-    root.append(&input_devices);
+    let input_controls = GtkBox::new(Orientation::Vertical, 0);
+    input_controls.append(&input_devices);
+    root.append(&input_controls);
+    let input_empty = crate::ui::empty_state::empty_state(
+        "audio-input-microphone-symbolic",
+        "No input device",
+        "Connect a microphone",
+    );
+    root.append(&input_empty);
 
     let input_name = Label::new(Some("Built-in microphone"));
     input_name.add_css_class("result-subtitle");
@@ -218,9 +259,10 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     in_vol_row.set_margin_end(14);
     in_vol_row.set_margin_top(4);
 
-    let mute_input = Button::with_label("🎙");
+    let mute_input = Button::from_icon_name(mute_icon(MuteKind::Input, false));
     mute_input.add_css_class("action-bar-btn");
     mute_input.set_tooltip_text(Some("Toggle microphone mute"));
+    crate::ui::a11y::name(&mute_input, "Toggle microphone mute", None);
     mute_input.set_valign(gtk::Align::Center);
 
     let source_drag = Rc::new(VolumeDrag::new(
@@ -250,7 +292,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     in_vol_row.append(&mute_input);
     in_vol_row.append(&input_bar_scale);
     in_vol_row.append(&input_volume);
-    root.append(&in_vol_row);
+    input_controls.append(&in_vol_row);
 
     // ── App streams ─────────────────────────────────────────────────────────
     // PipeWire per-application streams are intentionally not shown (they clutter
@@ -279,6 +321,10 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
         input_devices,
         output_scale: output_bar_scale,
         input_scale: input_bar_scale,
+        output_controls,
+        input_controls,
+        output_empty,
+        input_empty,
         suppress_volume_cb,
     };
     {
@@ -325,9 +371,28 @@ pub fn set_audio_snapshot(view: &AudioView, snapshot: &AudioSnapshot) {
     populate_audio_device_list(view, &view.output_devices, &snapshot.output_devices);
     populate_audio_device_list(view, &view.input_devices, &snapshot.input_devices);
 
+    // No device: one empty state instead of a list, a slider and a "--".
+    let show_output =
+        section_has_controls(snapshot.output_devices.len(), snapshot.output.is_some());
+    let show_input = section_has_controls(snapshot.input_devices.len(), snapshot.input.is_some());
+    view.output_controls.set_visible(show_output);
+    view.output_empty.set_visible(!show_output);
+    view.input_controls.set_visible(show_input);
+    view.input_empty.set_visible(!show_input);
+
     // A slider without a device does nothing: show it as such.
     view.output_scale.set_sensitive(snapshot.output.is_some());
     view.input_scale.set_sensitive(snapshot.input.is_some());
+    view.mute_output.set_sensitive(snapshot.output.is_some());
+    view.mute_input.set_sensitive(snapshot.input.is_some());
+    view.mute_output.set_icon_name(mute_icon(
+        MuteKind::Output,
+        snapshot.output.as_ref().is_some_and(|d| d.muted),
+    ));
+    view.mute_input.set_icon_name(mute_icon(
+        MuteKind::Input,
+        snapshot.input.as_ref().is_some_and(|d| d.muted),
+    ));
 
     // Reflect real volumes on the sliders without re-triggering set-volume.
     view.suppress_volume_cb.set(true);
@@ -471,12 +536,8 @@ fn populate_audio_device_list(_view: &AudioView, list: &ListBox, devices: &[Audi
         list.remove(&child);
     }
 
+    // With no devices the whole section shows an empty state instead.
     if devices.is_empty() {
-        // A message, not a device: it must not look selected or clickable.
-        let row = super::secondary_action_row("audio-card-symbolic", "No devices found");
-        row.set_selectable(false);
-        row.set_activatable(false);
-        list.append(&row);
         return;
     }
 
@@ -495,6 +556,28 @@ fn populate_audio_device_list(_view: &AudioView, list: &ListBox, devices: &[Audi
         }
         list.append(&row);
     }
+}
+
+#[derive(Clone, Copy)]
+enum MuteKind {
+    Output,
+    Input,
+}
+
+/// Symbolic icon of a mute button for the device's current state.
+fn mute_icon(kind: MuteKind, muted: bool) -> &'static str {
+    match (kind, muted) {
+        (MuteKind::Output, false) => "audio-volume-high-symbolic",
+        (MuteKind::Output, true) => "audio-volume-muted-symbolic",
+        (MuteKind::Input, false) => "microphone-sensitivity-high-symbolic",
+        (MuteKind::Input, true) => "microphone-sensitivity-muted-symbolic",
+    }
+}
+
+/// Whether a section shows its list and slider (a device exists) or the
+/// empty state (nothing to list and no default to control).
+fn section_has_controls(device_count: usize, has_default: bool) -> bool {
+    device_count > 0 || has_default
 }
 
 fn audio_device_row(name: &str, active: bool) -> gtk::ListBoxRow {
@@ -673,6 +756,33 @@ mod tests {
             })
         };
         (apply, applied)
+    }
+
+    #[test]
+    fn mute_buttons_use_symbolic_icons_for_each_state() {
+        assert_eq!(
+            mute_icon(MuteKind::Output, false),
+            "audio-volume-high-symbolic"
+        );
+        assert_eq!(
+            mute_icon(MuteKind::Output, true),
+            "audio-volume-muted-symbolic"
+        );
+        assert_eq!(
+            mute_icon(MuteKind::Input, false),
+            "microphone-sensitivity-high-symbolic"
+        );
+        assert_eq!(
+            mute_icon(MuteKind::Input, true),
+            "microphone-sensitivity-muted-symbolic"
+        );
+    }
+
+    #[test]
+    fn a_section_without_devices_shows_the_empty_state() {
+        assert!(!section_has_controls(0, false));
+        assert!(section_has_controls(2, false));
+        assert!(section_has_controls(0, true));
     }
 
     #[test]

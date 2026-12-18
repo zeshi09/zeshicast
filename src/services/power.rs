@@ -92,7 +92,7 @@ pub(crate) fn battery_from_upower(
         _ => None,
     };
     if let Some(remaining) = remaining {
-        status.push_str(" · ");
+        status.push_str(", ");
         status.push_str(&remaining);
     }
     Some(UpowerBattery {
@@ -280,12 +280,12 @@ mod tests {
             battery_from_upower(true, 41.6, 2, 5_400, 0),
             Some(UpowerBattery {
                 percent: 42,
-                status: "Discharging · 1 h 30 min left".to_string()
+                status: "Discharging, 1 h 30 min left".to_string()
             })
         );
         assert_eq!(
             battery_from_upower(true, 80.0, 1, 0, 1_500).unwrap().status,
-            "Charging · 25 min to full"
+            "Charging, 25 min to full"
         );
         assert_eq!(
             battery_from_upower(true, 100.0, 4, 0, 0).unwrap().status,
@@ -335,7 +335,7 @@ mod tests {
         .unwrap();
         let read = dbus::battery_from_properties(&glib::VariantDict::new(Some(&battery))).unwrap();
         assert_eq!(read.percent, 55);
-        assert_eq!(read.status, "Charging · 10 min to full");
+        assert_eq!(read.status, "Charging, 10 min to full");
 
         let partial = glib::Variant::parse(None, "{'Percentage': <55.0>}").unwrap();
         assert_eq!(

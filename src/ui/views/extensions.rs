@@ -28,13 +28,13 @@ pub fn extension_browser_view(
     let commands = commands.as_slice();
 
     let active_count = commands.iter().filter(|c| c.enabled).count();
-    let header_text = format!(
-        "Extensions  ·  {} of {} active",
-        active_count,
-        commands.len()
-    );
-    let header = super::panel_title(&header_text);
-    root.append(&header);
+    // The back chip already names the view; only the count is new, and it
+    // sits at the right edge instead of in a dot-joined title.
+    let summary = Label::new(Some(&active_summary(active_count, commands.len())));
+    summary.add_css_class("result-subtitle");
+    summary.set_halign(gtk::Align::End);
+    summary.set_visible(!commands.is_empty());
+    root.append(&summary);
 
     let list = super::results_list();
     let mut row_extensions = Vec::new();
@@ -46,6 +46,7 @@ pub fn extension_browser_view(
             list.append(&extension_section_header(
                 &group,
                 &command.extension_detail(),
+                crate::ui::GUTTER,
             ));
             row_extensions.push(None);
         }
@@ -59,7 +60,15 @@ pub fn extension_browser_view(
     }
 
     let scroller = super::scrollable_list(&list);
+    scroller.set_visible(!commands.is_empty());
     root.append(&scroller);
+    let empty = crate::ui::empty_state::empty_state(
+        "application-x-addon-symbolic",
+        "No extensions installed",
+        EXTENSIONS_HINT,
+    );
+    empty.set_visible(commands.is_empty());
+    root.append(&empty);
 
     // Q5.4: what extensions asked to do. Re-read whenever the view is shown,
     // so a run that just happened is already there.
@@ -77,6 +86,19 @@ pub fn extension_browser_view(
         root,
         list,
         row_extensions: Rc::new(row_extensions),
+    }
+}
+
+/// Where extensions live; shown when none is installed.
+const EXTENSIONS_HINT: &str =
+    "Put one folder per extension, with an extension.toml, in ~/.config/zeshicast/extensions";
+
+/// "3 of 5 active"; empty when there is nothing to count.
+fn active_summary(active: usize, total: usize) -> String {
+    if total == 0 {
+        String::new()
+    } else {
+        format!("{active} of {total} active")
     }
 }
 
@@ -121,10 +143,7 @@ pub fn show_extension_detail_panel(parent: &gtk::ApplicationWindow, detail: &Ext
     } else {
         detail.manifest.join(", ")
     };
-    let summary = Label::new(Some(&format!(
-        "{} · manifest allows: {manifest}",
-        detail.id
-    )));
+    let summary = Label::new(Some(&format!("{}\nManifest allows: {manifest}", detail.id)));
     summary.add_css_class("result-subtitle");
     summary.set_xalign(0.0);
     summary.set_wrap(true);
@@ -139,19 +158,20 @@ pub fn show_extension_detail_panel(parent: &gtk::ApplicationWindow, detail: &Ext
             text.push_str(reason);
         }
         list.append(&extension_section_header(
-            &format!("{} · {}", item.kind, item.name),
+            &format!("{}: {}", item.kind, item.name),
             &text,
+            0,
         ));
     }
-    list.append(&extension_section_header("Permission log", ""));
+    list.append(&extension_section_header("Permission log", "", 0));
     let rows = crate::audit::recent(Some(&detail.id), 20);
     if rows.is_empty() {
-        list.append(&extension_section_header("No requests yet", ""));
+        list.append(&extension_section_header("No requests yet", "", 0));
     }
     for row in &rows {
         let (title, subtitle) =
             crate::audit::describe(row, &crate::config::format_time_ago(row.at));
-        list.append(&extension_section_header(&title, &subtitle));
+        list.append(&extension_section_header(&title, &subtitle, 0));
     }
     root.append(&super::scrollable_list(&list));
     panel.set_child(Some(&root));
@@ -184,13 +204,18 @@ fn fill_audit_list(list: &ListBox) {
         list.append(&extension_section_header(
             "No requests yet",
             "Extension commands, scripts and binaries are logged when they ask to run",
+            crate::ui::GUTTER,
         ));
         return;
     }
     for row in &rows {
         let (title, subtitle) =
             crate::audit::describe(row, &crate::config::format_time_ago(row.at));
-        list.append(&extension_section_header(&title, &subtitle));
+        list.append(&extension_section_header(
+            &title,
+            &subtitle,
+            crate::ui::GUTTER,
+        ));
     }
 }
 
@@ -289,15 +314,17 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     row
 }
 
-fn extension_section_header(title: &str, detail: &str) -> gtk::ListBoxRow {
+/// `inset` is the row's own side margin: the gutter in a full-width list, 0
+/// inside the detail panel whose root already carries the gutter.
+fn extension_section_header(title: &str, detail: &str, inset: i32) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("action-section-row");
     row.set_selectable(false);
     row.set_activatable(false);
 
     let layout = GtkBox::new(Orientation::Vertical, 1);
-    layout.set_margin_start(10);
-    layout.set_margin_end(10);
+    layout.set_margin_start(inset);
+    layout.set_margin_end(inset);
     layout.set_margin_top(6);
     layout.set_margin_bottom(4);
 
@@ -313,4 +340,16 @@ fn extension_section_header(title: &str, detail: &str) -> gtk::ListBoxRow {
     layout.append(&detail_label);
     row.set_child(Some(&layout));
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_active_count_reads_without_a_dot_and_hides_when_empty() {
+        assert_eq!(active_summary(3, 5), "3 of 5 active");
+        assert_eq!(active_summary(0, 0), "");
+        assert!(!active_summary(1, 2).contains('·'));
+    }
 }

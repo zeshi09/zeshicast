@@ -566,6 +566,17 @@ pub fn change_volume(app: &Application, request: crate::services::audio::VolumeR
     );
 }
 
+/// One frame of the level bar's glide from `shown` toward `target`: an
+/// eased step, the target itself once close, or at once when animations are
+/// off (gtk-enable-animations).
+pub(crate) fn glide_toward(shown: f64, target: f64, elapsed_ms: f64, animate: bool) -> f64 {
+    if !animate || (target - shown).abs() <= 0.001 {
+        return target;
+    }
+    let step = (elapsed_ms / LEVEL_GLIDE_MS).clamp(0.0, 1.0);
+    shown + (target - shown) * step.max(0.18)
+}
+
 fn build_level_osd(app: &Application) -> LevelOsd {
     let window = Window::builder()
         .application(app)
@@ -644,12 +655,12 @@ fn build_level_osd(app: &Application) -> LevelOsd {
                 .replace(Some(now))
                 .map_or(16.0, |before| (now - before) as f64 / 1000.0);
             let (shown, target) = bar.get();
-            if (target - shown).abs() > 0.001 {
-                let step = (elapsed_ms / LEVEL_GLIDE_MS).clamp(0.0, 1.0);
-                bar.set((shown + (target - shown) * step.max(0.18), target));
-                area.queue_draw();
-            } else if shown != target {
-                bar.set((target, target));
+            // R7.11: with animations off the bar snaps to the level.
+            let animate =
+                gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+            let next = glide_toward(shown, target, elapsed_ms, animate);
+            if next != shown {
+                bar.set((next, target));
                 area.queue_draw();
             }
             glib::ControlFlow::Continue
@@ -1498,6 +1509,15 @@ mod tests {
             percent,
             muted,
         }
+    }
+
+    #[test]
+    fn the_level_bar_glides_and_snaps_when_animations_are_off() {
+        let step = glide_toward(0.0, 1.0, 16.0, true);
+        assert!(step > 0.0 && step < 1.0, "an eased step, not a jump");
+        assert_eq!(glide_toward(0.0, 1.0, 16.0, false), 1.0);
+        assert_eq!(glide_toward(0.9995, 1.0, 16.0, true), 1.0);
+        assert_eq!(glide_toward(0.4, 0.4, 16.0, true), 0.4);
     }
 
     #[test]

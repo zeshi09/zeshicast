@@ -661,7 +661,7 @@ fn view_return_key(ctx: &LauncherContext) -> glib::Propagation {
         }
         crate::ui::LauncherView::Notifications => {
             if let Some(row) = views.notifications_view.history.selected_row() {
-                crate::ui::dismiss_notification_row(&row);
+                crate::ui::activate_notification_row(&row);
             }
             glib::Propagation::Stop
         }
@@ -1022,7 +1022,7 @@ fn window_grid_key_position(
         gdk::Key::_4 => Some(WindowSnapPosition::LeftTwoThirds),
         gdk::Key::_5 => Some(WindowSnapPosition::RightTwoThirds),
         gdk::Key::u | gdk::Key::U => Some(WindowSnapPosition::TopLeftQuarter),
-        gdk::Key::i | gdk::Key::I => Some(WindowSnapPosition::TopRightQuarter),
+        gdk::Key::o | gdk::Key::O => Some(WindowSnapPosition::TopRightQuarter),
         gdk::Key::n | gdk::Key::N => Some(WindowSnapPosition::BottomLeftQuarter),
         gdk::Key::m | gdk::Key::M => Some(WindowSnapPosition::BottomRightQuarter),
         _ => None,
@@ -1291,12 +1291,19 @@ mod tests {
             (gdk::Key::_1, FirstThird),
             (gdk::Key::_5, RightTwoThirds),
             (gdk::Key::u, TopLeftQuarter),
+            (gdk::Key::O, TopRightQuarter),
             (gdk::Key::M, BottomRightQuarter),
         ];
         for (key, expected) in cases {
             assert_eq!(window_grid_key_position(key), Some(expected), "{key:?}");
         }
-        for key in [gdk::Key::a, gdk::Key::_6, gdk::Key::Return, gdk::Key::space] {
+        for key in [
+            gdk::Key::a,
+            gdk::Key::i,
+            gdk::Key::_6,
+            gdk::Key::Return,
+            gdk::Key::space,
+        ] {
             assert_eq!(window_grid_key_position(key), None, "{key:?}");
         }
     }
