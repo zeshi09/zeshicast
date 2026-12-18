@@ -187,6 +187,18 @@ being substituted.
 A placeholder sitting inside a `#` comment is likewise emitted literally, since
 no escaping can make a multi-line value safe there.
 
+The scanner follows structure, not just the outermost quotes (R1.6). `$( … )` and
+`$(( … ))` are scanned as fresh quoting segments, so a placeholder inside
+`"$(echo {{arg:env}})"` is escaped for the *inner* context (single-quoted), not
+for the enclosing double quotes. A `<<` inside `"…"` or `$(( … ))` is not a
+here-document operator. Placeholders inside backticks or arithmetic expansion are
+not substituted at all (the text is emitted literally), because an inner shell
+re-lexes backtick content and arithmetic expansion does not honour shell quotes;
+both cases log a warning.
+<!-- test: placeholders_inside_command_substitution_stay_quoted -->
+<!-- test: placeholders_inside_backticks_are_not_substituted -->
+<!-- test: shift_is_not_a_heredoc_inside_quotes_or_arithmetic -->
+
 The command template itself is still executable shell code. Review the whole
 template before installing a command, especially when it uses `{{clipboard}}` or
 preferences containing secrets.
@@ -303,6 +315,10 @@ the key lives.
   <!-- test: without_its_key_the_database_gives_nothing_back -->
   <!-- test: a_missing_or_wrong_key_fails_closed -->
   <!-- test: another_key_or_a_flipped_bit_does_not_decrypt -->
+- A keyring that is locked or unreachable is reported as unavailable, not as
+  a lost key, and is retried without pruning the history it protects.
+  <!-- test: an_unreachable_secret_service_is_unavailable_not_lost -->
+  <!-- test: image_cache_is_not_pruned_while_history_is_locked -->
 - The key file is created 0600 and tightened back if loosened.
   <!-- test: a_new_key_file_is_0600_and_found_again -->
   <!-- test: a_loosened_key_file_is_tightened -->
@@ -346,6 +362,17 @@ trusted storage.
 <!-- test: export_preferences_sanitizer_removes_secret_keys -->
 <!-- test: safe_export_excludes_clipboard_db -->
 <!-- test: export_does_not_follow_symlinks -->
+
+- The history filter applies to both paths: `--include-secrets` never implies
+  `--include-history`, and a key kept in the keyring enters the archive only
+  with `--include-secrets`.
+  <!-- test: a_secrets_export_without_history_carries_neither_history_nor_key -->
+- The archive file is created 0600, the staging directory only ever holds a
+  sanitized `preferences.toml`, the database is snapshotted with
+  `VACUUM INTO`, and older `.zeshicast-backup-*` siblings are rotated to the
+  newest three.
+  <!-- test: a_history_export_imports_with_a_readable_clipboard -->
+  <!-- test: old_import_backups_are_rotated -->
 
 ## Reporting Security Issues
 

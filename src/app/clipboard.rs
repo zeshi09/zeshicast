@@ -45,18 +45,32 @@ impl Zeshicast {
         extra: Option<(&str, &[u8])>,
     ) -> io::Result<bool> {
         let retention = self.clipboard_retention();
-        storage::clipboard_insert_entry(&self.config_dir, &text, extra, retention)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        // R4.2: the GUI queues the write (row, sealing, pruning) and shows
+        // the entry at once; the CLI and tests wait for it. M4: not while
+        // the key store is unavailable, though: the queued write would fail
+        // after the entry is already shown, and the retry that reloads the
+        // history would then drop it. Waiting brings the failure back here.
+        let queue =
+            self.storage_error.is_none() && storage::history_writes_queued(&self.config_dir);
+        let stored = if queue {
+            storage::clipboard_insert_entry_in_background(&self.config_dir, &text, extra, retention)
+        } else {
+            storage::clipboard_insert_entry(&self.config_dir, &text, extra, retention)
+        };
+        stored.map_err(|e| io::Error::other(e.to_string()))?;
         self.clipboard_timestamps
             .entry(text.clone())
             .or_insert_with(crate::config::unix_now);
         self.clipboard_history.retain(|e| e != &text);
         self.clipboard_history.insert(0, text);
         self.clipboard_history.truncate(retention);
-        // Pruning is housekeeping after a successful store: a failure there
-        // must not turn a stored entry into an error (remaining M-13).
-        if let Err(error) = prune_clipboard_image_cache(&self.clipboard_history) {
-            log::warn!("clipboard entry stored, but pruning the image cache failed: {error}");
+        // Pruning is housekeeping after a successful store: it runs in the
+        // background, and a failure there must not turn a stored entry into an
+        // error (remaining M-13).
+        if self.storage_error.is_none() {
+            crate::services::clipboard_store::prune_clipboard_image_cache_in_background(
+                image_entries(&self.clipboard_history),
+            );
         }
         Ok(true)
     }
@@ -70,7 +84,9 @@ impl Zeshicast {
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.clipboard_history.retain(|e| e != value);
         self.clipboard_timestamps.remove(value);
-        prune_clipboard_image_cache(&self.clipboard_history)?;
+        if self.storage_error.is_none() {
+            prune_clipboard_image_cache(&self.clipboard_history)?;
+        }
         Ok(())
     }
 
@@ -119,10 +135,61 @@ impl Zeshicast {
     }
 
     pub(crate) fn enforce_clipboard_retention(&mut self) -> io::Result<()> {
+        // R1.11: while the history is locked, an in-memory slice of it is
+        // empty for lack of the key, not because it was cleared: pruning
+        // rows and images against it would delete what the key still
+        // protects. The retention value itself is saved already.
+        if self.storage_error.is_some() {
+            return Ok(());
+        }
         let retention = self.clipboard_retention();
         storage::clipboard_prune(&self.config_dir, retention)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.clipboard_history.truncate(retention);
         prune_clipboard_image_cache(&self.clipboard_history)
+    }
+}
+
+/// The entries that can name a cached image: all the pruner needs to keep
+/// its PNGs (L5), instead of a copy of the whole history on every copy. A
+/// prefix check only, no file access, since it runs on the GTK main thread;
+/// the pruner validates the paths itself.
+fn image_entries(history: &[String]) -> Vec<String> {
+    history
+        .iter()
+        .filter(|entry| entry.starts_with(CLIPBOARD_IMAGE_PREFIX))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_app;
+
+    #[test]
+    fn only_image_entries_go_to_the_pruner() {
+        let image = format!("{CLIPBOARD_IMAGE_PREFIX}/cache/shot.png");
+        let history = vec!["text".to_string(), image.clone(), "more".to_string()];
+        assert_eq!(image_entries(&history), vec![image]);
+    }
+
+    /// M4: while the key store is unavailable a copy is written at once,
+    /// not queued: a failing write comes back as an error and the entry is
+    /// not shown, so a later retry cannot make it vanish.
+    #[test]
+    fn a_copy_while_storage_is_unavailable_is_not_queued() {
+        let parent = tempfile::tempdir().unwrap();
+        // A file where the config dir should be: every write fails.
+        let config_dir = parent.path().join("not-a-dir");
+        std::fs::write(&config_dir, b"").unwrap();
+        storage::queue_history_writes(&config_dir);
+        let mut app = test_app(config_dir, HashMap::new());
+        app.storage_error = Some("the database key is unavailable: locked".to_string());
+        app.storage_error_retryable = true;
+
+        assert!(app.add_clipboard_text("while locked").is_err());
+        assert!(app.clipboard_history.is_empty());
+        assert!(app.clipboard_timestamps.is_empty());
     }
 }

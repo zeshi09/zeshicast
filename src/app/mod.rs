@@ -6,12 +6,12 @@ use std::time::SystemTime;
 
 use crate::action::{
     Action, ActionFormCommand, ActionKind, ActionRisk, ExecutionDecision, ExecutionPolicy,
-    ExecutionRequest, ExecutionTicket, ProcessCommand, SecondaryAction, SecondaryActionKind,
-    ShellCommand, execute,
+    ExecutionRequest, ExecutionTicket, Outcome, ProcessCommand, SecondaryAction,
+    SecondaryActionKind, ShellCommand, execute,
 };
 use crate::config::{
-    append_alias, home_dir, load_aliases, load_frequencies, load_lines,
-    load_preferences_with_backup, normalize_alias, write_lines, write_preferences,
+    home_dir, load_aliases, load_frequencies, load_lines, load_preferences_with_backup,
+    normalize_alias, save_aliases, write_lines, write_preferences,
 };
 use crate::extensions::{ExtensionManifest, load_extension_manifests};
 use crate::placeholders::{PlaceholderContext, expand_placeholders, expand_placeholders_shell};
@@ -36,45 +36,47 @@ pub use self::extensions::ExtensionDetail;
 mod preferences;
 mod snippets;
 
-#[cfg(feature = "gui")]
-pub use self::launch::PasteOutcome;
 #[cfg(test)]
 use self::launch::enter_pastes_value;
-/// Reached by path from outside `app` (see `search/snapshot.rs`).
-pub(crate) use self::preferences::preference_enabled_value;
+#[cfg(feature = "gui")]
+pub use self::launch::{PasteOutcome, SecondaryOutcome};
+pub use self::preferences::PreferenceEffect;
+/// Re-exported for the preferences UI, which validates before committing.
+#[cfg(feature = "gui")]
+pub(crate) use self::preferences::validated_preference_value;
 use self::preferences::{load_calc_history, preference_script_dirs};
+pub(crate) use crate::config::preference_enabled_value;
 
-#[derive(Debug, Clone)]
-pub struct CalcHistoryEntry {
-    pub expr: String,
-    pub result: String,
-}
+pub(crate) use crate::search::calculator::CalcHistoryEntry;
 
 #[derive(Debug, Clone)]
 pub struct Zeshicast {
-    pub(crate) apps: Vec<AppEntry>,
+    pub(crate) apps: Arc<Vec<AppEntry>>,
     pub(crate) quicklinks: Vec<NamedValue>,
-    pub(crate) snippets: Vec<NamedValue>,
-    pub(crate) commands: Vec<CommandEntry>,
-    pub(crate) scripts: Vec<ScriptEntry>,
+    pub(crate) snippets: Arc<Vec<NamedValue>>,
+    pub(crate) commands: Arc<Vec<CommandEntry>>,
+    pub(crate) scripts: Arc<Vec<ScriptEntry>>,
     pub(crate) clipboard_history: Vec<String>,
     pub(crate) clipboard_timestamps: HashMap<String, i64>,
     pub(crate) calc_history: Vec<CalcHistoryEntry>,
-    pub(crate) preferences: HashMap<String, String>,
+    pub(crate) preferences: Arc<HashMap<String, String>>,
     /// `false` when `preferences.toml` could not be parsed at startup: the file
     /// is never overwritten until the user fixes it (M-10).
     pub(crate) preferences_writable: bool,
     pub(crate) aliases: HashMap<String, String>,
     pub(crate) pins: HashSet<String>,
     pub(crate) recent: Vec<String>,
-    pub(crate) frequencies: HashMap<String, u32>,
-    pub(crate) extensions: Vec<ExtensionManifest>,
+    pub(crate) frequencies: Arc<HashMap<String, u32>>,
+    pub(crate) extensions: Arc<Vec<ExtensionManifest>>,
     /// Shared with every search snapshot; replaced whole when the index
     /// changes, so a snapshot never copies 10k entries (Q6.1).
     pub(crate) files: Arc<Vec<FileEntry>>,
     /// Set when clipboard history or snippets could not be decrypted
     /// (Q6.3); the UI shows it once, the CLI prints it.
     pub(crate) storage_error: Option<String>,
+    /// R1.11: the error was a key store that cannot answer yet (locked or
+    /// unreachable keyring, I/O), so reading again later may succeed.
+    pub(crate) storage_error_retryable: bool,
     pub(crate) config_dir: PathBuf,
 }
 
@@ -89,12 +91,24 @@ pub struct SnippetSummary {
 }
 
 fn migrate_legacy_storage_if_needed(config_dir: &Path) {
+    // R1.10: guarded by a marker, not by "the table is empty": after Clear
+    // history or deleting the last snippet an empty table must not resurrect
+    // the legacy text files.
+    if storage::legacy_migrated(config_dir) {
+        return;
+    }
+    let mut failed = false;
+
     if !storage::clipboard_has_data(config_dir) {
         let legacy = load_clipboard_history(&config_dir.join("clipboard.txt"));
-        if !legacy.is_empty()
-            && let Err(error) = storage::migrate_clipboard(config_dir, &legacy)
-        {
-            log::warn!("could not migrate the legacy clipboard history: {error}");
+        if !legacy.is_empty() {
+            match storage::migrate_clipboard(config_dir, &legacy) {
+                Ok(()) => retire_legacy_file(config_dir, "clipboard.txt"),
+                Err(error) => {
+                    failed = true;
+                    log::warn!("could not migrate the legacy clipboard history: {error}");
+                }
+            }
         }
     }
     if !storage::usage_has_data(config_dir) {
@@ -103,10 +117,17 @@ fn migrate_legacy_storage_if_needed(config_dir: &Path) {
             .map(|l| l.to_lowercase())
             .collect::<Vec<_>>();
         let freq_legacy = load_frequencies(&config_dir.join("frequencies.txt"));
-        if !recent_legacy.is_empty()
-            && let Err(error) = storage::migrate_usage(config_dir, &recent_legacy, &freq_legacy)
-        {
-            log::warn!("could not migrate the legacy usage history: {error}");
+        if !recent_legacy.is_empty() {
+            match storage::migrate_usage(config_dir, &recent_legacy, &freq_legacy) {
+                Ok(()) => {
+                    retire_legacy_file(config_dir, "recent.txt");
+                    retire_legacy_file(config_dir, "frequencies.txt");
+                }
+                Err(error) => {
+                    failed = true;
+                    log::warn!("could not migrate the legacy usage history: {error}");
+                }
+            }
         }
     }
     if !storage::snippet_has_data(config_dir) {
@@ -116,10 +137,44 @@ fn migrate_legacy_storage_if_needed(config_dir: &Path) {
                 .into_iter()
                 .map(|item| (item.name, item.value, item.tags))
                 .collect();
-            if let Err(error) = storage::migrate_snippets(config_dir, &entries) {
-                log::warn!("could not migrate the legacy snippets: {error}");
+            match storage::migrate_snippets(config_dir, &entries) {
+                Ok(()) => retire_legacy_file(config_dir, "snippets.txt"),
+                Err(error) => {
+                    failed = true;
+                    log::warn!("could not migrate the legacy snippets: {error}");
+                }
             }
         }
+    }
+    if !failed && let Err(error) = storage::mark_legacy_migrated(config_dir) {
+        log::warn!("could not record the legacy migration: {error}");
+    }
+}
+
+/// R1.10: a legacy file that was imported stops being a source (`*.migrated`).
+/// These files were written world-readable (0644); tell the owner so they can
+/// delete the leftover by hand.
+fn retire_legacy_file(config_dir: &Path, name: &str) {
+    let source = config_dir.join(name);
+    if !source.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(&source) {
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                log::warn!(
+                    "legacy {} was readable by other users ({mode:o}); it was migrated and renamed to {name}.migrated — remove it by hand",
+                    source.display()
+                );
+            }
+        }
+    }
+    let target = config_dir.join(format!("{name}.migrated"));
+    if let Err(error) = std::fs::rename(&source, &target) {
+        log::warn!("could not rename {}: {error}", source.display());
     }
 }
 
@@ -130,6 +185,8 @@ struct LoadedClipboardAndUsage {
     frequencies: HashMap<String, u32>,
     /// Why the clipboard history could not be read (Q6.3: key lost).
     error: Option<String>,
+    /// Whether the failure was a key store that cannot answer yet.
+    retryable: bool,
 }
 
 fn load_clipboard_and_usage(
@@ -137,10 +194,13 @@ fn load_clipboard_and_usage(
     preferences: &HashMap<String, String>,
 ) -> LoadedClipboardAndUsage {
     let clipboard_retention = clipboard_retention_value(preferences);
-    let (clip_rows, error) =
+    let (clip_rows, error, retryable) =
         match storage::clipboard_load_with_limit(config_dir, clipboard_retention) {
-            Ok(rows) => (rows, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
+            Ok(rows) => (rows, None, false),
+            Err(error) => {
+                let retryable = storage::error_is_key_unavailable(&error);
+                (Vec::new(), Some(error.to_string()), retryable)
+            }
         };
     let history: Vec<String> = clip_rows.iter().map(|(t, _)| t.clone()).collect();
     let timestamps: HashMap<String, i64> = clip_rows.into_iter().collect();
@@ -161,6 +221,57 @@ fn load_clipboard_and_usage(
         recent,
         frequencies,
         error,
+        retryable,
+    }
+}
+
+/// Snippets as loaded for a start: the plaintext file only while no legacy
+/// migration happened, and the key error (with whether retrying can help)
+/// kept separate from the rows.
+struct LoadedSnippets {
+    snippets: Vec<NamedValue>,
+    error: Option<String>,
+    retryable: bool,
+}
+
+fn load_snippets(config_dir: &Path) -> LoadedSnippets {
+    if !storage::snippet_has_data(config_dir) {
+        let snippets = if storage::legacy_migrated(config_dir) {
+            Vec::new()
+        } else {
+            load_named_values(&config_dir.join("snippets.txt"))
+        };
+        return LoadedSnippets {
+            snippets,
+            error: None,
+            retryable: false,
+        };
+    }
+    match storage::snippets_load(config_dir) {
+        Ok(records) => {
+            for record in &records {
+                snippets::warn_bad_date_formats(&record.title, &record.content);
+            }
+            LoadedSnippets {
+                snippets: records
+                    .into_iter()
+                    .map(|record| NamedValue {
+                        name: record.title,
+                        value: record.content,
+                        tags: record.tags,
+                        id: Some(record.id),
+                        prefix: record.prefix,
+                    })
+                    .collect(),
+                error: None,
+                retryable: false,
+            }
+        }
+        Err(error) => LoadedSnippets {
+            snippets: Vec::new(),
+            retryable: storage::error_is_key_unavailable(&error),
+            error: Some(error.to_string()),
+        },
     }
 }
 
@@ -255,9 +366,17 @@ impl Zeshicast {
     /// can present its window without blocking on a `$HOME` walk. Pair with
     /// [`build_file_index`](Self::build_file_index) +
     /// [`set_file_index`](Self::set_file_index) to fill it in on a worker thread.
+    ///
+    /// R4.2: this is the GUI's model, so clipboard copies and `usage` rows
+    /// are queued to the storage worker from here on instead of waited for
+    /// on the GTK main thread (`--cmd` lookups load it too, but write
+    /// nothing). A process without the daemon queues too: the GTK shutdown
+    /// hook flushes the queue before it exits (M1).
     #[cfg(feature = "gui")]
     pub(crate) fn load_deferred_files() -> Self {
-        Self::load_inner(false)
+        let app = Self::load_inner(false);
+        storage::queue_history_writes(&app.config_dir);
+        app
     }
 
     /// Load the stored file index (or build it), publish it, then keep it
@@ -311,25 +430,16 @@ impl Zeshicast {
         });
         let calc_history = load_calc_history(&config_dir.join("calc_history.json"));
 
+        let loaded_snippets = load_snippets(&config_dir);
+        let snippets = loaded_snippets.snippets;
+        let mut storage_error_retryable = storage_data.retryable;
         let mut storage_error = storage_data.error.clone();
-        let snippets = if storage::snippet_has_data(&config_dir) {
-            match storage::snippets_load(&config_dir) {
-                Ok(records) => records
-                    .into_iter()
-                    .map(|record| NamedValue {
-                        name: record.title,
-                        value: record.content,
-                        tags: record.tags,
-                    })
-                    .collect(),
-                Err(error) => {
-                    storage_error.get_or_insert(error.to_string());
-                    Vec::new()
-                }
+        if let Some(error) = loaded_snippets.error {
+            if storage_error.is_none() {
+                storage_error_retryable = loaded_snippets.retryable;
             }
-        } else {
-            load_named_values(&config_dir.join("snippets.txt"))
-        };
+            storage_error.get_or_insert(error);
+        }
         if let Some(error) = &storage_error {
             log::error!("{error}");
         }
@@ -337,15 +447,15 @@ impl Zeshicast {
         let apps = crate::trace::timed("apps load", || load_apps(&home));
 
         let mut app = Self {
-            apps,
+            apps: Arc::new(apps),
             quicklinks: load_named_values(&config_dir.join("quicklinks.txt")),
-            snippets,
-            commands,
-            scripts,
+            snippets: Arc::new(snippets),
+            commands: Arc::new(commands),
+            scripts: Arc::new(scripts),
             clipboard_history: storage_data.history,
             clipboard_timestamps: storage_data.timestamps,
             calc_history,
-            preferences,
+            preferences: Arc::new(preferences),
             preferences_writable,
             aliases: load_aliases(&config_dir.join("aliases.txt")),
             pins: load_lines(&config_dir.join("pins.txt"))
@@ -353,10 +463,11 @@ impl Zeshicast {
                 .map(|line| line.to_lowercase())
                 .collect(),
             recent: storage_data.recent,
-            frequencies: storage_data.frequencies,
-            extensions,
+            frequencies: Arc::new(storage_data.frequencies),
+            extensions: Arc::new(extensions),
             files: Arc::new(Vec::new()),
             storage_error,
+            storage_error_retryable,
             config_dir,
         };
         if index_files {
@@ -379,8 +490,77 @@ impl Zeshicast {
         self.storage_error.as_deref()
     }
 
+    /// R1.11: whether the storage error is one that can clear on its own
+    /// (the key store was locked or unreachable) and so is worth retrying.
+    pub fn storage_is_retryable(&self) -> bool {
+        self.storage_error.is_some() && self.storage_error_retryable
+    }
+
+    /// R1.11: reads the history and snippets again after a retryable
+    /// failure; when the key store answers, they are swapped in and the
+    /// error is cleared. Returns whether the data became readable.
+    pub fn retry_storage_if_unavailable(&mut self) -> bool {
+        if !self.storage_is_retryable() {
+            return false;
+        }
+        // M4: the key store is asked afresh, not answered from a failure
+        // remembered within the last seconds: the user may just have
+        // unlocked the keyring and opened the palette to see the history.
+        crate::services::db_key::forget_unavailable(&self.config_dir);
+        let storage_data = load_clipboard_and_usage(&self.config_dir, &self.preferences);
+        let loaded_snippets = load_snippets(&self.config_dir);
+        let mut error = storage_data.error.clone();
+        let mut retryable = storage_data.retryable;
+        if let Some(snippet_error) = loaded_snippets.error {
+            if error.is_none() {
+                retryable = loaded_snippets.retryable;
+            }
+            error.get_or_insert(snippet_error);
+        }
+        if storage_data.error.is_none() {
+            self.clipboard_history = storage_data.history;
+            self.clipboard_timestamps = storage_data.timestamps;
+        }
+        if error.is_none() {
+            self.snippets = Arc::new(loaded_snippets.snippets);
+        } else {
+            log::warn!(
+                "storage is still unavailable: {}",
+                error.as_deref().unwrap_or("")
+            );
+        }
+        self.storage_error = error;
+        self.storage_error_retryable = retryable;
+        self.storage_error.is_none()
+    }
+
     pub fn reload(&mut self) {
         *self = Self::load();
+        self.publish_capture_settings();
+    }
+
+    /// Writes a preference and then runs the side effects it asked for. This
+    /// is the orchestrator: `app::preferences` only validates and persists,
+    /// so neither module has to call into the other (D1.2).
+    pub fn update_preference(
+        &mut self,
+        key: String,
+        value: String,
+    ) -> io::Result<PreferenceEffect> {
+        let effect = self.set_preference(key, value)?;
+        self.apply_preference_effect(effect)?;
+        Ok(effect)
+    }
+
+    fn apply_preference_effect(&mut self, effect: PreferenceEffect) -> io::Result<()> {
+        if effect.refresh_notification_bodies {
+            // Private mode also keeps notification bodies off the disk (Q6.5).
+            crate::services::notifications::set_keep_bodies(!self.clipboard_private_mode());
+        }
+        if effect.prune_clipboard {
+            self.enforce_clipboard_retention()?;
+        }
+        Ok(())
     }
 
     /// Snapshot of the inputs `search` reads (M-1).
@@ -394,12 +574,17 @@ impl Zeshicast {
             snippets: self.snippets.clone(),
             commands: self.commands.clone(),
             scripts: self.scripts.clone(),
-            clipboard_history: self.clipboard_history.clone(),
+            clipboard_history: crate::search::clipboard::ClipboardSnapshot::shared(
+                &self.clipboard_history,
+            ),
             preferences: self.preferences.clone(),
             aliases: self.aliases.clone(),
             pins: self.pins.clone(),
             recent: self.recent.clone(),
             frequencies: self.frequencies.clone(),
+            // R4.2: built per keystroke on the main thread: the worker's key,
+            // never a key file read or a keyring call.
+            usage_cipher: storage::usage_cipher(&self.config_dir),
             extensions: self.extensions.clone(),
             files: self.files.clone(),
             calc_history: self.calc_history.clone(),
@@ -514,43 +699,46 @@ impl Zeshicast {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::action::ActionForm;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_cache_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        // A fresh parent per call keeps `name` unique without reading the clock;
+        // the child itself does not exist yet, as before.
+        tempfile::Builder::new()
+            .prefix("zeshicast-")
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("zeshicast-{name}-{}-{nanos}", std::process::id()))
+            .keep()
+            .join(name)
     }
 
     fn image_entry(path: &Path) -> String {
         format!("{CLIPBOARD_IMAGE_PREFIX}{}", path.display())
     }
 
-    pub(super) fn test_app(config_dir: PathBuf, preferences: HashMap<String, String>) -> Zeshicast {
+    pub(crate) fn test_app(config_dir: PathBuf, preferences: HashMap<String, String>) -> Zeshicast {
         Zeshicast {
-            apps: Vec::new(),
+            apps: Arc::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
-            scripts: Vec::new(),
+            snippets: Arc::default(),
+            commands: Arc::default(),
+            scripts: Arc::default(),
             clipboard_history: Vec::new(),
             clipboard_timestamps: HashMap::new(),
             calc_history: Vec::new(),
-            preferences,
+            preferences: Arc::new(preferences),
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: Arc::default(),
+            extensions: Arc::default(),
             files: Arc::new(Vec::new()),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir,
         }
     }
@@ -568,9 +756,32 @@ mod tests {
     }
 
     #[test]
+    fn search_data_shares_its_snapshots_until_something_changes() {
+        let mut app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
+        app.commands = vec![command("Docker PS")].into();
+        let first = app.search_data();
+        let second = app.search_data();
+        assert!(Arc::ptr_eq(&first.commands, &second.commands));
+        assert!(Arc::ptr_eq(&first.apps, &second.apps));
+        assert!(Arc::ptr_eq(&first.preferences, &second.preferences));
+        assert!(Arc::ptr_eq(&first.frequencies, &second.frequencies));
+        assert!(Arc::ptr_eq(&first.snippets, &second.snippets));
+
+        // A mutation copies on write: the old snapshot is untouched.
+        Arc::make_mut(&mut app.preferences).insert("k".to_string(), "v".to_string());
+        Arc::make_mut(&mut app.frequencies).insert("docker ps".to_string(), 1);
+        let third = app.search_data();
+        assert!(!Arc::ptr_eq(&first.preferences, &third.preferences));
+        assert!(!Arc::ptr_eq(&first.frequencies, &third.frequencies));
+        assert!(first.preferences.is_empty());
+        assert_eq!(third.preferences.get("k").map(String::as_str), Some("v"));
+        assert!(Arc::ptr_eq(&first.commands, &third.commands));
+    }
+
+    #[test]
     fn command_ids_resolve_to_the_action_search_would_run() {
         let mut app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
-        app.commands = vec![command("Docker PS"), command("Docker Images")];
+        app.commands = vec![command("Docker PS"), command("Docker Images")].into();
 
         let ids: Vec<String> = app
             .command_refs()
@@ -595,7 +806,7 @@ mod tests {
     #[test]
     fn a_command_id_cannot_bypass_the_capability_ceiling() {
         let mut app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
-        app.commands = vec![command_with("Docker PS", "")];
+        app.commands = vec![command_with("Docker PS", "")].into();
 
         // Without the `shell` permission the row is blocked; resolving it by
         // id hands back that same blocked row, not a runnable one.
@@ -606,7 +817,7 @@ mod tests {
     #[test]
     fn unknown_and_ambiguous_command_ids_are_errors() {
         let mut app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
-        app.commands = vec![command("Docker PS"), command("docker-ps")];
+        app.commands = vec![command("Docker PS"), command("docker-ps")].into();
 
         let unknown = app.resolve_command("command/nope").expect_err("unknown id");
         assert!(unknown.contains("--cmd list"), "{unknown}");
@@ -625,7 +836,7 @@ mod tests {
         };
 
         let mut app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
-        app.commands = vec![command("Docker PS")];
+        app.commands = vec![command("Docker PS")].into();
         let (_, row) = app.resolve_command("command/docker-ps").expect("resolves");
         assert!(offers(&app, &row));
         assert_eq!(
@@ -635,7 +846,7 @@ mod tests {
         assert!(!offers(&app, &copy_row("Clipboard")));
 
         // Two entries share the slug: `--cmd run` would refuse, so no binding.
-        app.commands = vec![command("Docker PS"), command("docker-ps")];
+        app.commands = vec![command("Docker PS"), command("docker-ps")].into();
         assert!(!offers(&app, &row));
     }
 
@@ -754,10 +965,12 @@ mod tests {
             test_cache_dir("search-borrow-preferences"),
             HashMap::from([("deploy_token".to_string(), "secret-token".to_string())]),
         );
-        app.snippets.push(NamedValue {
+        Arc::make_mut(&mut app.snippets).push(NamedValue {
             name: "show deploy token".to_string(),
             value: "token={{pref:deploy_token}}".to_string(),
             tags: Vec::new(),
+            id: None,
+            prefix: String::new(),
         });
 
         let actions = app.search("show deploy token");
@@ -903,6 +1116,78 @@ mod tests {
     }
 
     #[test]
+    fn set_preference_does_not_prune() {
+        // R1.1: writing the retention preference must not touch the history;
+        // only the orchestrator runs the prune the effect asks for.
+        let config_dir = test_cache_dir("prefs-no-prune");
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        app.clipboard_history = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        let effect = app
+            .set_preference("clipboard_retention".to_string(), "1".to_string())
+            .unwrap();
+        assert!(effect.prune_clipboard);
+        assert_eq!(
+            app.clipboard_history.len(),
+            3,
+            "set_preference alone must not prune"
+        );
+
+        app.update_preference("clipboard_retention".to_string(), "2".to_string())
+            .unwrap();
+        assert_eq!(app.clipboard_history.len(), 2);
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn lowering_retention_prunes_only_on_commit() {
+        let config_dir = test_cache_dir("prefs-retention-commit");
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        app.clipboard_history = (0..10).map(|i| format!("entry {i}")).collect();
+
+        // Raising the limit (100 -> 500 passes through nothing that shrinks,
+        // and the typed value is validated whole) keeps every entry.
+        let raised = app
+            .set_preference("clipboard_retention".to_string(), "500".to_string())
+            .unwrap();
+        assert!(!raised.prune_clipboard);
+        assert_eq!(app.clipboard_history.len(), 10);
+
+        let lowered = app
+            .set_preference("clipboard_retention".to_string(), "3".to_string())
+            .unwrap();
+        assert!(lowered.prune_clipboard);
+        assert_eq!(
+            app.clipboard_history.len(),
+            10,
+            "pruning waits for the orchestrator"
+        );
+        app.apply_preference_effect(lowered).unwrap();
+        assert_eq!(app.clipboard_history.len(), 3);
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn a_non_numeric_retention_is_rejected() {
+        let config_dir = test_cache_dir("prefs-retention-nan");
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        app.clipboard_history = vec!["a".to_string()];
+
+        for bad in ["abc", "5x", "0", "1001", "-1"] {
+            let error = app
+                .set_preference("clipboard_retention".to_string(), bad.to_string())
+                .expect_err("invalid retention must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}: {error}");
+            assert!(
+                !app.preferences.contains_key("clipboard_retention"),
+                "{bad} must not be stored"
+            );
+        }
+        assert_eq!(app.clipboard_history.len(), 1);
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
     fn private_mode_keeps_rich_copies_out_too() {
         let dir = test_cache_dir("private-rich");
         let mut app = test_app(
@@ -916,7 +1201,7 @@ mod tests {
         assert!(app.clipboard_history.is_empty());
         assert_eq!(app.clipboard_format("Report"), None);
 
-        app.preferences.remove("clipboard_private_mode");
+        Arc::make_mut(&mut app.preferences).remove("clipboard_private_mode");
         app.add_clipboard_entry(
             "/tmp/a.pdf",
             Some(("text/uri-list", b"file:///tmp/a.pdf".as_slice())),
@@ -938,7 +1223,7 @@ mod tests {
             &ignored
         ));
         let mut app = app;
-        app.preferences
+        Arc::make_mut(&mut app.preferences)
             .insert("clipboard_ignore_apps".to_string(), String::new());
         assert!(
             app.clipboard_ignored_apps().is_empty(),
@@ -969,6 +1254,20 @@ mod tests {
         let log = crate::audit::take_test_log();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].extension, "ext.private");
+    }
+
+    #[test]
+    fn run_in_terminal_is_offered_for_apps() {
+        let app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
+        let offered = |category: &str| {
+            let action = copy_row(category);
+            app.available_secondary_actions(&action)
+                .iter()
+                .any(|secondary| secondary.kind == SecondaryActionKind::RunInTerminal)
+        };
+        assert!(offered("App"));
+        assert!(offered("Script"));
+        assert!(!offered("Clipboard"));
     }
 
     #[test]
@@ -1088,6 +1387,151 @@ mod tests {
         Action::new("Clipboard", value, ActionKind::Copy(value.to_string()), 1)
     }
 
+    /// R1.7: the clipboard text a history paste records never lands in the
+    /// `usage` table verbatim; deleting the entry removes its usage row; and
+    /// clearing the history leaves none. Checked on the database file.
+    #[test]
+    fn clipboard_usage_does_not_store_the_text_and_clear_removes_it() {
+        let config_dir = test_cache_dir("clipboard-usage-hmac");
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        let secret = "token-ghp_R1.7-SECRETCLIPTEXT";
+        assert!(app.add_clipboard_text(secret).unwrap());
+        let action = clipboard_action(secret);
+        app.record_recent(&action).unwrap();
+
+        let db = std::fs::read(config_dir.join("zeshicast.db")).unwrap_or_default();
+        assert!(
+            !db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "the clipboard text is not in the database file"
+        );
+        let recent = storage::usage_recent(&config_dir, 50);
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].starts_with("clipboard:"));
+        assert_ne!(recent[0], format!("clipboard:{secret}"));
+        assert_eq!(recent[0], app.usage_identity_for(&action));
+
+        app.delete_clipboard_value(secret).unwrap();
+        assert!(storage::usage_recent(&config_dir, 50).is_empty());
+
+        app.add_clipboard_text(secret).unwrap();
+        app.record_recent(&action).unwrap();
+        assert_eq!(storage::usage_recent(&config_dir, 50).len(), 1);
+        app.clear_clipboard_history().unwrap();
+        assert!(storage::usage_recent(&config_dir, 50).is_empty());
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    /// R1.11: while the history is locked (key store unavailable), lowering
+    /// retention must not prune rows or cached images against an empty
+    /// in-memory history.
+    #[test]
+    fn image_cache_is_not_pruned_while_history_is_locked() {
+        let cache = test_cache_dir("locked-image-cache");
+        fs::create_dir_all(&cache).unwrap();
+        let image = cache.join("shot.png");
+        fs::write(&image, b"png").unwrap();
+        let mut app = test_app(test_cache_dir("locked-image-cache-config"), HashMap::new());
+        app.clipboard_history = vec![image_entry(&image), "second".to_string()];
+        app.storage_error = Some("the database key is unavailable: locked".to_string());
+        app.storage_error_retryable = true;
+
+        with_clipboard_cache_dir(&cache, || {
+            app.update_preference("clipboard_retention".to_string(), "1".to_string())
+                .unwrap();
+        });
+
+        assert!(image.exists(), "the locked history kept its image");
+        assert_eq!(app.clipboard_history.len(), 2);
+        assert!(app.storage_is_retryable());
+        let _ = fs::remove_dir_all(cache);
+    }
+
+    /// R1.11: once the key store answers again, a retry swaps the loaded
+    /// history in and clears the error.
+    #[test]
+    fn retry_after_the_key_store_answers_loads_the_history() {
+        let config_dir = test_cache_dir("retry-storage");
+        storage::clipboard_insert_entry(&config_dir, "after unlock", None, 10).unwrap();
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        app.storage_error = Some("the database key is unavailable: locked".to_string());
+        app.storage_error_retryable = true;
+
+        assert!(app.retry_storage_if_unavailable());
+
+        assert!(app.storage_error().is_none());
+        assert!(!app.storage_is_retryable());
+        assert_eq!(app.clipboard_history, vec!["after unlock".to_string()]);
+        // A clean app is not retried again.
+        assert!(!app.retry_storage_if_unavailable());
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    /// R1.7: private mode does not record clipboard usage at all.
+    #[test]
+    fn private_mode_does_not_record_clipboard_usage() {
+        let config_dir = test_cache_dir("clipboard-usage-private");
+        let mut app = test_app(
+            config_dir.clone(),
+            HashMap::from([("clipboard_private_mode".to_string(), "true".to_string())]),
+        );
+        app.record_recent(&clipboard_action("secret")).unwrap();
+        assert!(!config_dir.join("zeshicast.db").exists());
+        assert!(app.recent.is_empty());
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    /// R4.2: naming a result row's usage identity (per row, on the GTK main
+    /// thread) never reads the key: with a key on disk the storage worker has
+    /// not found yet, a private row gets the bare category. Recording it lets
+    /// the worker look the key up; from then on the keyed identity is known.
+    #[test]
+    fn the_usage_identity_does_not_look_the_key_up_on_the_calling_thread() {
+        let config_dir = test_cache_dir("usage-identity-no-io");
+        fs::create_dir_all(&config_dir).unwrap();
+        let key = [5_u8; crate::services::crypto::KEY_LEN];
+        fs::write(config_dir.join(crate::services::db_key::KEY_FILE), key).unwrap();
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        let action = clipboard_action("secret");
+
+        assert_eq!(app.usage_identity_for(&action), "clipboard");
+        assert_eq!(app.known_usage_identity(&action), None);
+
+        app.record_recent(&action).unwrap();
+        let keyed = crate::services::crypto::usage_identity(
+            "Clipboard",
+            "secret",
+            Some(&crate::services::crypto::Cipher::new(&key)),
+        )
+        .unwrap();
+        assert_eq!(storage::usage_recent(&config_dir, 10), vec![keyed.clone()]);
+        assert_eq!(app.recent, vec![keyed.clone()]);
+        assert_eq!(app.usage_identity_for(&action), keyed);
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    /// R4.2: in the GUI a copy and a recent action show at once and reach
+    /// the database through the worker queue, without the caller waiting.
+    #[test]
+    fn queued_history_writes_show_at_once_and_land_in_order() {
+        let config_dir = test_cache_dir("queued-history");
+        storage::queue_history_writes(&config_dir);
+        let mut app = test_app(config_dir.clone(), HashMap::new());
+        let launch = Action::new("App", "Firefox", ActionKind::Copy(String::new()), 1);
+
+        assert!(app.add_clipboard_text("copied").unwrap());
+        app.record_recent(&launch).unwrap();
+
+        assert_eq!(app.clipboard_history, vec!["copied".to_string()]);
+        assert_eq!(app.recent, vec![app.usage_identity_for(&launch)]);
+        // The blocking reads queue behind the writes.
+        assert_eq!(
+            storage::clipboard_load_with_limit(&config_dir, 10).unwrap()[0].0,
+            "copied"
+        );
+        assert_eq!(storage::usage_recent(&config_dir, 10), app.recent);
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
     #[test]
     fn risky_secondary_actions_require_confirmation() {
         let mut app = test_app(test_cache_dir("secondary-risky-config"), HashMap::new());
@@ -1153,5 +1597,95 @@ mod tests {
         assert_eq!(decision, ExecutionDecision::RunNow);
         assert!(!app.is_pinned(&action));
         let _ = fs::remove_dir_all(test_cache_dir("secondary-normal-config"));
+    }
+
+    /// R1.10: the legacy text files are imported once, renamed to
+    /// `*.migrated`, and never resurrected by an empty table after Clear
+    /// history or deleting the last snippet.
+    #[test]
+    fn legacy_files_are_not_resurrected_after_clearing() {
+        let dir = test_cache_dir("legacy-migration");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("clipboard.txt"), "old-clip").unwrap();
+        fs::write(dir.join("snippets.txt"), "Old = old snippet").unwrap();
+
+        migrate_legacy_storage_if_needed(&dir);
+        assert!(storage::legacy_migrated(&dir));
+        assert_eq!(
+            storage::clipboard_load_with_limit(&dir, 100)
+                .unwrap()
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>(),
+            vec!["old-clip"]
+        );
+        assert_eq!(
+            storage::snippets_load(&dir)
+                .unwrap()
+                .into_iter()
+                .map(|snippet| snippet.title)
+                .collect::<Vec<_>>(),
+            vec!["Old"]
+        );
+        assert!(dir.join("clipboard.txt.migrated").exists());
+        assert!(dir.join("snippets.txt.migrated").exists());
+        assert!(!dir.join("clipboard.txt").exists());
+        assert!(!dir.join("snippets.txt").exists());
+
+        storage::clipboard_clear(&dir).unwrap();
+        for snippet in storage::snippets_load(&dir).unwrap() {
+            storage::snippet_delete(&dir, snippet.id).unwrap();
+        }
+        // A second start sees empty tables and the renamed files: nothing
+        // comes back.
+        migrate_legacy_storage_if_needed(&dir);
+        assert!(!storage::clipboard_has_data(&dir));
+        assert!(!storage::snippet_has_data(&dir));
+
+        // Even a copy of the old file put back by hand is ignored: the
+        // marker, not the table, decides.
+        fs::write(dir.join("clipboard.txt"), "old-clip").unwrap();
+        migrate_legacy_storage_if_needed(&dir);
+        assert!(!storage::clipboard_has_data(&dir));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// R4.8 micro-bench: a keystroke with a full clipboard history. Run with
+    /// `cargo test --release bench_keystroke_with_big_clipboard -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing only"]
+    fn bench_keystroke_with_big_clipboard() {
+        let mut app = test_app(test_cache_dir("bench-clipboard"), HashMap::new());
+        app.clipboard_history = (0..1000)
+            .map(|n| {
+                let mut text = format!("entry {n} ");
+                while text.len() < 20_000 {
+                    text.push_str("The quick Brown fox jumps over the lazy dog. ");
+                }
+                text
+            })
+            .collect();
+        let mut timings = Vec::new();
+        for query in ["zebra", "zebra q", "zebra qu", "zebra qui", "zebra quic"] {
+            for _ in 0..8 {
+                let started = std::time::Instant::now();
+                let results = app.search_data().search(query);
+                timings.push(started.elapsed());
+                std::hint::black_box(results);
+            }
+        }
+        let t = std::time::Instant::now();
+        let data = app.search_data();
+        println!("search_data alone: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        std::hint::black_box(data.search("zebra quic"));
+        println!("search on prepared data: {:?}", t.elapsed());
+        timings.sort();
+        println!(
+            "keystroke, 1000 x 20 KB clipboard: p50 {:?}, p95 {:?}, max {:?}",
+            timings[timings.len() / 2],
+            timings[timings.len() * 95 / 100],
+            timings[timings.len() - 1],
+        );
     }
 }

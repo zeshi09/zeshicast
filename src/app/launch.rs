@@ -23,15 +23,42 @@ impl Zeshicast {
         if !matches!(decision, ExecutionDecision::RunNow) {
             return decision;
         }
+        self.after_action_ran(action);
+        decision
+    }
+
+    /// R3.1: like [`Self::run_action`], reporting what execution did as an
+    /// [`Outcome`] the UI can show.
+    pub fn run_action_outcome(&mut self, action: &Action) -> Outcome {
+        self.run_action_outcome_with_policy(action, ExecutionPolicy::interactive())
+    }
+
+    /// R3.1: confirmed counterpart of [`Self::run_action_outcome`].
+    pub fn run_action_confirmed_outcome(&mut self, action: &Action) -> Outcome {
+        self.run_action_outcome_with_policy(action, ExecutionPolicy::confirmed())
+    }
+
+    fn run_action_outcome_with_policy(
+        &mut self,
+        action: &Action,
+        policy: ExecutionPolicy,
+    ) -> Outcome {
+        let outcome = action.run_with_policy_outcome(policy);
+        if matches!(outcome, Outcome::Ok(_)) {
+            self.after_action_ran(action);
+        }
+        outcome
+    }
+
+    fn after_action_ran(&mut self, action: &Action) {
         if action.category == "Calculator"
             && let Some((expr, result)) = action.title.split_once(" = ")
         {
             self.record_calc(expr.trim(), result.trim());
         }
         if let Err(error) = self.record_recent(action) {
-            eprintln!("failed to record recent action: {error}");
+            log::warn!("failed to record recent action: {error}");
         }
-        decision
     }
 
     /// Whether Enter on `action` should paste it into the previous window
@@ -45,9 +72,11 @@ impl Zeshicast {
     /// the window that regains focus. Without `wtype` the value is still
     /// copied and the caller is told so it can explain the missing step.
     pub fn paste_action(&mut self, action: &Action) -> PasteOutcome {
-        action.copy_value();
-        let outcome = if is_wtype_available() {
-            paste_via_wtype();
+        // R3.1: a failed copy must not be reported as "Copied".
+        if let Outcome::Failed(reason) = action.copy_value() {
+            return PasteOutcome::Failed(reason);
+        }
+        let outcome = if is_wtype_available() && paste_via_wtype() {
             PasteOutcome::Pasted
         } else {
             PasteOutcome::CopiedOnly
@@ -61,8 +90,7 @@ impl Zeshicast {
     /// Send Ctrl+V for content the caller already put on the clipboard (a
     /// rich clipboard entry, Q6.4); [`Self::paste_action`] copies first.
     pub fn paste_offered(&mut self, action: &Action) -> PasteOutcome {
-        let outcome = if is_wtype_available() {
-            paste_via_wtype();
+        let outcome = if is_wtype_available() && paste_via_wtype() {
             PasteOutcome::Pasted
         } else {
             PasteOutcome::CopiedOnly
@@ -86,7 +114,7 @@ impl Zeshicast {
             ),
             SecondaryAction::new(
                 SecondaryActionKind::CopyValue,
-                "Copy Value",
+                "Copy value",
                 "edit-copy-symbolic",
                 S::Primary,
             ),
@@ -97,7 +125,7 @@ impl Zeshicast {
             // says why, instead of silently missing from the panel.
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::Paste,
-                "Paste to Active Window",
+                "Paste to active window",
                 "edit-paste-symbolic",
                 S::Primary,
             ));
@@ -108,7 +136,7 @@ impl Zeshicast {
         if action.category == "Clipboard" && self.clipboard_format(&action.value()).is_some() {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::PasteAsPlainText,
-                "Paste as Plain Text",
+                "Paste as plain text",
                 "edit-paste-symbolic",
                 S::Primary,
             ));
@@ -123,14 +151,10 @@ impl Zeshicast {
             ));
         }
 
-        let is_app_or_script = matches!(
-            action.category.as_str(),
-            "Application" | "Script" | "Command" | "System"
-        );
-        if is_app_or_script {
+        if offers_run_in_terminal(action) {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::RunInTerminal,
-                "Run in Terminal",
+                "Run in terminal",
                 "utilities-terminal-symbolic",
                 S::Primary,
             ));
@@ -139,7 +163,7 @@ impl Zeshicast {
         if self.command_ref_for(action).is_some() {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::CopyHotkeyBinding,
-                "Copy Hotkey Binding",
+                "Copy hotkey binding",
                 "input-keyboard-symbolic",
                 S::Manage,
             ));
@@ -148,7 +172,7 @@ impl Zeshicast {
         if action.parent_dir().is_some() {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::OpenParent,
-                "Open Containing Folder",
+                "Open containing folder",
                 "folder-open-symbolic",
                 S::Primary,
             ));
@@ -157,13 +181,13 @@ impl Zeshicast {
         if action.category == "Clipboard" {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::DeleteClipboardItem,
-                "Delete Clipboard Item",
+                "Delete clipboard item",
                 "edit-delete-symbolic",
                 S::Clipboard,
             ));
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::ClearClipboardHistory,
-                "Clear Clipboard History",
+                "Clear clipboard history",
                 "edit-clear-symbolic",
                 S::Danger,
             ));
@@ -196,7 +220,15 @@ impl Zeshicast {
         action: &Action,
         secondary: SecondaryActionKind,
     ) -> io::Result<ExecutionDecision> {
-        self.run_secondary_action_with_confirmation(action, secondary, false)
+        Ok(
+            match self.run_secondary_action_outcome(action, secondary)? {
+                SecondaryOutcome::NeedsConfirmation(risk) => {
+                    ExecutionDecision::NeedsConfirmation(risk)
+                }
+                SecondaryOutcome::Ran(Outcome::Denied(reason)) => ExecutionDecision::Denied(reason),
+                SecondaryOutcome::Ran(_) => ExecutionDecision::RunNow,
+            },
+        )
     }
 
     /// Runs a secondary action after the caller has obtained user
@@ -206,67 +238,104 @@ impl Zeshicast {
         action: &Action,
         secondary: SecondaryActionKind,
     ) -> io::Result<ExecutionDecision> {
-        self.run_secondary_action_with_confirmation(action, secondary, true)
+        Ok(
+            match self.run_secondary_action_confirmed_outcome(action, secondary)? {
+                SecondaryOutcome::NeedsConfirmation(risk) => {
+                    ExecutionDecision::NeedsConfirmation(risk)
+                }
+                SecondaryOutcome::Ran(Outcome::Denied(reason)) => ExecutionDecision::Denied(reason),
+                SecondaryOutcome::Ran(_) => ExecutionDecision::RunNow,
+            },
+        )
     }
 
-    fn run_secondary_action_with_confirmation(
+    /// R3.1: what a secondary action actually did, for the UI to report.
+    pub fn run_secondary_action_outcome(
+        &mut self,
+        action: &Action,
+        secondary: SecondaryActionKind,
+    ) -> io::Result<SecondaryOutcome> {
+        self.run_secondary_action_outcome_with_confirmation(action, secondary, false)
+    }
+
+    /// R3.1: confirmed counterpart of [`Self::run_secondary_action_outcome`].
+    pub fn run_secondary_action_confirmed_outcome(
+        &mut self,
+        action: &Action,
+        secondary: SecondaryActionKind,
+    ) -> io::Result<SecondaryOutcome> {
+        self.run_secondary_action_outcome_with_confirmation(action, secondary, true)
+    }
+
+    fn run_secondary_action_outcome_with_confirmation(
         &mut self,
         action: &Action,
         secondary: SecondaryActionKind,
         confirmed: bool,
-    ) -> io::Result<ExecutionDecision> {
+    ) -> io::Result<SecondaryOutcome> {
         let risk = crate::action::secondary_action_risk(action, secondary);
         if risk.requires_confirmation() && !confirmed {
-            return Ok(ExecutionDecision::NeedsConfirmation(risk));
+            return Ok(SecondaryOutcome::NeedsConfirmation(risk));
         }
-        match secondary {
+        let outcome = match secondary {
             SecondaryActionKind::Run => {
                 let policy = if confirmed {
                     ExecutionPolicy::confirmed()
                 } else {
                     ExecutionPolicy::interactive()
                 };
-                Ok(self.run_action_with_policy(action, policy))
+                self.run_action_outcome_with_policy(action, policy)
             }
-            SecondaryActionKind::CopyValue => {
-                action.copy_value();
-                Ok(ExecutionDecision::RunNow)
-            }
+            SecondaryActionKind::CopyValue => action.copy_value(),
             SecondaryActionKind::CopyHotkeyBinding => {
                 let entry = self.command_ref_for(action).ok_or_else(|| {
                     io::Error::other(format!("`{}` has no unique command id", action.title))
                 })?;
                 let compositor = crate::search::windows::detected_compositor();
-                crate::action::copy_text(&crate::deeplink::hotkey_binding(compositor, &entry.id));
-                Ok(ExecutionDecision::RunNow)
+                if crate::action::copy_text(&crate::deeplink::hotkey_binding(compositor, &entry.id))
+                {
+                    Outcome::Ok("Copied hotkey binding".to_string())
+                } else {
+                    Outcome::Failed(
+                        "Could not copy to the clipboard — install wl-clipboard or xclip"
+                            .to_string(),
+                    )
+                }
             }
             SecondaryActionKind::Paste | SecondaryActionKind::PasteAsPlainText => {
-                self.paste_action(action);
-                Ok(ExecutionDecision::RunNow)
+                match self.paste_action(action) {
+                    PasteOutcome::Pasted => Outcome::Ok("Pasted".to_string()),
+                    PasteOutcome::CopiedOnly => {
+                        Outcome::Ok("Copied — install wtype to paste automatically".to_string())
+                    }
+                    PasteOutcome::Failed(reason) => Outcome::Failed(reason),
+                }
             }
             SecondaryActionKind::TypeText => {
-                type_text_via_wtype(&action.value());
-                Ok(ExecutionDecision::RunNow)
+                if type_text_via_wtype(&action.value()) {
+                    Outcome::Ok("Typed".to_string())
+                } else {
+                    Outcome::Failed("Could not type the text — install wtype".to_string())
+                }
             }
-            SecondaryActionKind::OpenParent => {
-                action.open_parent_dir();
-                Ok(ExecutionDecision::RunNow)
-            }
+            SecondaryActionKind::OpenParent => action.open_parent_dir().unwrap_or_else(|| {
+                Outcome::Denied("This item has no containing folder".to_string())
+            }),
             SecondaryActionKind::Pin => {
                 self.pin_action(action)?;
-                Ok(ExecutionDecision::RunNow)
+                Outcome::Ok("Pinned".to_string())
             }
             SecondaryActionKind::Unpin => {
                 self.unpin_action(action)?;
-                Ok(ExecutionDecision::RunNow)
+                Outcome::Ok("Unpinned".to_string())
             }
             SecondaryActionKind::DeleteClipboardItem => {
                 self.delete_clipboard_item(action)?;
-                Ok(ExecutionDecision::RunNow)
+                Outcome::Ok("Deleted from clipboard history".to_string())
             }
             SecondaryActionKind::ClearClipboardHistory => {
                 self.clear_clipboard_history()?;
-                Ok(ExecutionDecision::RunNow)
+                Outcome::Ok("Clipboard history cleared".to_string())
             }
             SecondaryActionKind::RunInTerminal => {
                 // The terminal runs the action's text through a login shell, so
@@ -277,11 +346,7 @@ impl Zeshicast {
                     .get_preferences()
                     .get("default_terminal")
                     .map(String::as_str);
-                let command = crate::services::terminal::terminal_process_command(
-                    &action.value(),
-                    pref,
-                    true,
-                );
+                let command = terminal_command_for(action, pref);
                 let ticket = ExecutionTicket {
                     policy: if confirmed {
                         ExecutionPolicy::confirmed()
@@ -292,9 +357,10 @@ impl Zeshicast {
                     risk: ActionRisk::Shell,
                     origin: action.origin.clone(),
                 };
-                Ok(execute(ExecutionRequest::Command(command), &ticket))
+                crate::action::execute_outcome(ExecutionRequest::Command(command), &ticket)
             }
-        }
+        };
+        Ok(SecondaryOutcome::Ran(outcome))
     }
 
     /// Submits a form under the interactive policy: the manifest capability
@@ -317,14 +383,78 @@ impl Zeshicast {
         self.run_form_action_with_policy(action, values, ExecutionPolicy::confirmed())
     }
 
+    /// R3.1: interactive form submission reporting what happened.
+    pub fn run_form_action_outcome(
+        &mut self,
+        action: &Action,
+        values: HashMap<String, String>,
+    ) -> Outcome {
+        self.run_form_action_outcome_with_policy(action, values, ExecutionPolicy::interactive())
+    }
+
+    /// R3.1: confirmed form submission reporting what happened.
+    pub fn run_form_action_confirmed_outcome(
+        &mut self,
+        action: &Action,
+        values: HashMap<String, String>,
+    ) -> Outcome {
+        self.run_form_action_outcome_with_policy(action, values, ExecutionPolicy::confirmed())
+    }
+
     fn run_form_action_with_policy(
         &mut self,
         action: &Action,
         values: HashMap<String, String>,
         policy: ExecutionPolicy,
     ) -> ExecutionDecision {
+        let (request, ticket) = match self.form_request(action, values, policy) {
+            Ok(pair) => pair,
+            Err(denied) => return denied,
+        };
+        let decision = execute(request, &ticket);
+        if matches!(decision, ExecutionDecision::RunNow)
+            && let Err(e) = self.record_recent(action)
+        {
+            log::warn!("failed to record recent action: {e}");
+        }
+        decision
+    }
+
+    fn run_form_action_outcome_with_policy(
+        &mut self,
+        action: &Action,
+        values: HashMap<String, String>,
+        policy: ExecutionPolicy,
+    ) -> Outcome {
+        let (request, ticket) = match self.form_request(action, values, policy) {
+            Ok(pair) => pair,
+            Err(ExecutionDecision::Denied(reason)) => return Outcome::Denied(reason),
+            Err(ExecutionDecision::NeedsConfirmation(risk)) => {
+                return Outcome::Denied(format!("{}: confirmation required", risk.label()));
+            }
+            Err(ExecutionDecision::RunNow) => {
+                return Outcome::Failed("the form could not be prepared".to_string());
+            }
+        };
+        let outcome = crate::action::execute_outcome(request, &ticket);
+        if matches!(outcome, Outcome::Ok(_))
+            && let Err(e) = self.record_recent(action)
+        {
+            log::warn!("failed to record recent action: {e}");
+        }
+        outcome
+    }
+
+    fn form_request(
+        &self,
+        action: &Action,
+        values: HashMap<String, String>,
+        policy: ExecutionPolicy,
+    ) -> Result<(ExecutionRequest, ExecutionTicket), ExecutionDecision> {
         let ActionKind::Form(form) = &action.kind else {
-            return ExecutionDecision::Denied("action is not a form".to_string());
+            return Err(ExecutionDecision::Denied(
+                "action is not a form".to_string(),
+            ));
         };
         let ticket = ExecutionTicket {
             policy,
@@ -360,34 +490,69 @@ impl Zeshicast {
                 ))
             }
         };
-        let decision = execute(request, &ticket);
-        if matches!(decision, ExecutionDecision::RunNow)
-            && let Err(e) = self.record_recent(action)
-        {
-            eprintln!("failed to record recent: {e}");
-        }
-        decision
+        Ok((request, ticket))
     }
 
     pub(crate) fn record_recent(&mut self, action: &Action) -> io::Result<()> {
-        let identity = action.identity().to_lowercase();
-        storage::usage_record(&self.config_dir, &identity)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        // R1.7: private mode keeps clipboard usage out of `usage` too.
+        if action.category == "Clipboard" && self.clipboard_private_mode() {
+            return Ok(());
+        }
+        // R4.2: no key lookup here. When the key is not known yet the worker
+        // derives the identity, where waiting on the keyring blocks nobody.
+        let event = storage::UsageEvent {
+            identity: self.known_usage_identity(action),
+            category: action.category.clone(),
+            value: action.value(),
+            fallback: action.identity().to_lowercase(),
+        };
+        let recorded = if storage::history_writes_queued(&self.config_dir) {
+            // The GUI: queued, so the GTK main thread never waits on SQLite.
+            let known = event.identity.clone();
+            storage::usage_record_event_in_background(&self.config_dir, event)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            known
+        } else {
+            Some(
+                storage::usage_record_event(&self.config_dir, event)
+                    .map_err(|e| io::Error::other(e.to_string()))?,
+            )
+        };
+        // An identity only the worker could name shows up in `recent` after
+        // the next load.
+        if let Some(identity) = recorded {
+            self.remember_recent(identity);
+        }
+        Ok(())
+    }
+
+    fn remember_recent(&mut self, identity: String) {
         self.recent.retain(|e| e != &identity);
         self.recent.insert(0, identity.clone());
         self.recent.truncate(50);
-        *self.frequencies.entry(identity).or_insert(0) += 1;
-        Ok(())
+        *Arc::make_mut(&mut self.frequencies)
+            .entry(identity)
+            .or_insert(0) += 1;
     }
 }
 
 /// Result of [`Zeshicast::paste_action`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteOutcome {
     /// Copied and Ctrl+V sent.
     Pasted,
     /// Copied only: `wtype` is not installed.
     CopiedOnly,
+    /// The copy itself failed (R3.1); nothing was pasted.
+    Failed(String),
+}
+
+/// Result of [`Zeshicast::run_secondary_action_outcome`]: either the risk gate
+/// still wants confirmation, or the action ran and reports what happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondaryOutcome {
+    NeedsConfirmation(crate::action::ActionRisk),
+    Ran(Outcome),
 }
 
 /// [`Zeshicast::enter_pastes`] over a preference map, for tests and callers
@@ -397,6 +562,77 @@ pub(crate) fn enter_pastes_value(preferences: &HashMap<String, String>, action: 
         .get("clipboard_enter_action")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"));
     pastes_by_preference
-        && matches!(action.category.as_str(), "Clipboard" | "Snippet")
+        && matches!(action.category.as_str(), "Clipboard" | "Snippet" | "Emoji")
         && matches!(action.kind, ActionKind::Copy(_))
+}
+
+/// Whether "Run in terminal" makes sense: for apps, scripts and commands, but
+/// not for a `Terminal=true` app, which already launches in a terminal
+/// (`foot --hold -e foot -e htop` would nest two).
+fn offers_run_in_terminal(action: &Action) -> bool {
+    // R2.7: applications carry the category "App" (src/search/apps.rs),
+    // not "Application"; the old name never matched.
+    matches!(
+        action.category.as_str(),
+        "App" | "Script" | "Command" | "System"
+    ) && !action.runs_in_terminal
+}
+
+/// The terminal launch for "Run in Terminal". An action that is already an argv
+/// is handed to the terminal as that argv; only one that is genuinely a shell
+/// line (a script, a `Shell` action) goes through `sh -c`, as one argument.
+fn terminal_command_for(action: &Action, preferred: Option<&str>) -> ProcessCommand {
+    let terminal = crate::services::terminal::detect_terminal(preferred)
+        .or_else(|| preferred.map(ToString::to_string))
+        .unwrap_or_else(|| "xterm".to_string());
+    terminal_command_with(action, &terminal)
+}
+
+fn terminal_command_with(action: &Action, terminal: &str) -> ProcessCommand {
+    let inner = match &action.kind {
+        ActionKind::Command(command) => command.clone(),
+        _ => ProcessCommand::new("sh", vec!["-c".to_string(), action.value()]),
+    };
+    inner.in_terminal(terminal, true)
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn a_terminal_app_does_not_offer_run_in_terminal() {
+        let command = ProcessCommand::new("htop", vec![]);
+        let mut action = Action::new("App", "htop", ActionKind::Command(command), 0);
+        assert!(offers_run_in_terminal(&action));
+        action.runs_in_terminal = true;
+        assert!(!offers_run_in_terminal(&action));
+    }
+
+    #[test]
+    fn an_argv_action_reaches_the_terminal_as_argv() {
+        let command = ProcessCommand::new("/opt/my tools/run", vec!["x;reboot.sh".to_string()]);
+        let action = Action::new("Command", "c", ActionKind::Command(command), 0);
+        let wrapped = terminal_command_with(&action, "foot");
+        assert_eq!(wrapped.program, "foot");
+        assert_eq!(
+            wrapped.args,
+            vec!["--hold", "-e", "/opt/my tools/run", "x;reboot.sh"]
+        );
+    }
+
+    #[test]
+    fn a_shell_action_stays_one_sh_c_argument() {
+        let action = Action::new(
+            "Script",
+            "s",
+            ActionKind::Shell(ShellCommand::new("echo hi; rm -rf /tmp/x")),
+            0,
+        );
+        let wrapped = terminal_command_with(&action, "foot");
+        assert_eq!(
+            wrapped.args,
+            vec!["--hold", "-e", "sh", "-c", "echo hi; rm -rf /tmp/x"]
+        );
+    }
 }

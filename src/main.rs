@@ -310,7 +310,7 @@ fn run_action_menu(app: &mut Zeshicast, action: &Action) {
     for (index, secondary) in secondary_actions.iter().enumerate() {
         println!("{:>2}. {}", index + 1, secondary.title);
     }
-    println!("{:>2}. Set Alias", secondary_actions.len() + 1);
+    println!("{:>2}. Set alias", secondary_actions.len() + 1);
     print!("Action: ");
     flush_stdout();
 
@@ -396,7 +396,7 @@ Queries:
   proc firefox              Search processes and build kill actions
   audio vol                 Audio actions: volume up/down, mute, mic mute, brightness
   media next                MPRIS playback controls over D-Bus
-  notify dnd                Notification history and DND (built-in D-Bus server)
+  notify dnd                Notification history and Do not disturb (built-in D-Bus server)
   net wifi                  Network actions: toggle wifi, network settings
   bt headphones             Bluetooth: adapter power, connect/disconnect paired devices (BlueZ)
   profile performance       Switch the power profile (power-profiles-daemon)

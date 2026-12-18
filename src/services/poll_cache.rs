@@ -8,7 +8,7 @@
 //! main thread reads cheaply (a mutex clone, no subprocesses). The cache starts
 //! empty so launcher construction never waits for these tools.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -219,21 +219,42 @@ fn wait(timeout: Duration) {
     *woken = false;
 }
 
-/// Bumped every time a value in the cache changes; the UI redraws when it
-/// moves instead of on a fixed second (L2).
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Relaxed)
+static LISTENERS: OnceLock<Mutex<Vec<ChangeListener>>> = OnceLock::new();
+
+/// Registers a callback that runs after any cached value changes (R4.7).
+/// Runs on the poller thread, so keep it cheap and thread-safe; the UI uses
+/// it to wake the main loop instead of polling on a timer.
+pub fn on_change(listener: impl Fn() + Send + Sync + 'static) {
+    LISTENERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Arc::new(listener));
+}
+
+fn notify_listeners() {
+    let Some(listeners) = LISTENERS.get() else {
+        return;
+    };
+    let listeners: Vec<ChangeListener> =
+        listeners.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for listener in listeners {
+        listener();
+    }
 }
 
 /// Store one value as soon as it is read, so the cheap ones reach the
 /// screen without waiting for the slow ones in the same tick.
 fn publish(cache: &Mutex<Cache>, update: impl FnOnce(&mut Cache)) {
-    if let Ok(mut cache) = cache.lock() {
+    {
+        let Ok(mut cache) = cache.lock() else {
+            return;
+        };
         update(&mut cache);
-        GENERATION.fetch_add(1, Ordering::Relaxed);
     }
+    notify_listeners();
 }
 
 /// Start the background poller. Idempotent — subsequent calls are no-ops.
@@ -502,14 +523,19 @@ mod tests {
     fn showing_the_palette_wakes_a_sleeping_poller() {
         let _turn = ACTIVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_active(false);
-        let waiter = std::thread::spawn(|| {
-            let start = std::time::Instant::now();
-            wait(Duration::from_secs(5));
-            start.elapsed()
+        // The wake flag is sticky, so it does not matter whether the poller
+        // reaches `wait` before or after `set_active`; only a lost wakeup
+        // would leave it sleeping for the full minute.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait(Duration::from_secs(60));
+            let _ = done_tx.send(());
         });
-        std::thread::sleep(Duration::from_millis(50));
         set_active(true);
-        let slept = waiter.join().unwrap();
-        assert!(slept < Duration::from_secs(1), "woke after {slept:?}");
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the poller stayed asleep after set_active(true)"
+        );
+        waiter.join().unwrap();
     }
 }

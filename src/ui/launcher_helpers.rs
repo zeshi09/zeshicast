@@ -1,11 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::app::Zeshicast;
-use crate::services::local_ai::{ChatMessage, StreamChunk, chat_local_ai_streaming};
-use gtk::glib;
+use crate::services::local_ai::{ChatMessage, StreamChunk, chat_local_ai_streaming_with};
 use gtk::prelude::*;
 
 pub(super) fn ask_ai_from_view(
@@ -59,77 +57,93 @@ pub(super) fn ask_ai_from_view(
 
     let messages = ai_chat_view.history.borrow().clone();
     let config = local_ai_config(launcher);
-    let (tx, rx) = mpsc::sync_channel::<StreamChunk>(64);
-    let cancel_flag = chat_local_ai_streaming(config, messages, tx);
-
-    // Hand the new flag to the stop button's single, persistent handler.
-    *ai_chat_view.cancel.borrow_mut() = Some(cancel_flag.clone());
 
     let ai_chat_view = ai_chat_view.clone();
     let assistant_lbl = assistant_lbl.clone();
     let accumulated = Rc::new(RefCell::new(String::new()));
-    glib::timeout_add_local(Duration::from_millis(30), move || {
-        loop {
-            match rx.try_recv() {
-                Ok(StreamChunk::Token(token)) => {
-                    accumulated.borrow_mut().push_str(&token);
+    let finished = Rc::new(Cell::new(false));
+
+    let ui_view = ai_chat_view.clone();
+    let ui_lbl = assistant_lbl.clone();
+    let ui_accumulated = Rc::clone(&accumulated);
+    let ui_finished = Rc::clone(&finished);
+    let (pusher, _job) = crate::ui::worker::push_events_with_end(
+        move |chunk: StreamChunk| {
+            if ui_finished.get() {
+                return;
+            }
+            match chunk {
+                StreamChunk::Token(token) => {
+                    ui_accumulated.borrow_mut().push_str(&token);
                     // Show streaming cursor at end of text
-                    assistant_lbl.set_text(&format!("{}▋", *accumulated.borrow()));
-                    ai_chat_view.output.set_text(&accumulated.borrow());
+                    ui_lbl.set_text(&format!("{}▋", *ui_accumulated.borrow()));
+                    ui_view.output.set_text(&ui_accumulated.borrow());
                 }
-                Ok(StreamChunk::Done) => {
-                    let text = accumulated.borrow().clone();
-                    assistant_lbl.set_markup(&super::markdown::to_pango_markup(&text));
-                    ai_chat_view.output.set_text(&text);
-                    ai_chat_view
+                StreamChunk::Done => {
+                    let text = ui_accumulated.borrow().clone();
+                    ui_lbl.set_markup(&super::markdown::to_pango_markup(&text));
+                    ui_view.output.set_text(&text);
+                    ui_view
                         .history
                         .borrow_mut()
                         .push(ChatMessage::assistant(text));
-                    finish_ai_view(&ai_chat_view);
-                    return glib::ControlFlow::Break;
+                    finish_ai_view(&ui_view);
+                    ui_finished.set(true);
                 }
-                Ok(StreamChunk::Cancelled) => {
-                    let text = accumulated.borrow().clone();
-                    assistant_lbl.set_markup(&super::markdown::to_pango_markup(&text));
-                    ai_chat_view.output.set_text(&text);
+                StreamChunk::Cancelled => {
+                    let text = ui_accumulated.borrow().clone();
+                    ui_lbl.set_markup(&super::markdown::to_pango_markup(&text));
+                    ui_view.output.set_text(&text);
                     if !text.is_empty() {
-                        ai_chat_view
+                        ui_view
                             .history
                             .borrow_mut()
                             .push(ChatMessage::assistant(text));
                     }
-                    ai_chat_view.status.set_text("Cancelled");
-                    finish_ai_view(&ai_chat_view);
-                    return glib::ControlFlow::Break;
+                    ui_view.status.set_text("Cancelled");
+                    finish_ai_view(&ui_view);
+                    ui_finished.set(true);
                 }
-                Ok(StreamChunk::Error(e)) => {
-                    assistant_lbl.set_text(&e);
-                    ai_chat_view.output.set_text(&e);
+                StreamChunk::Error(e) => {
+                    ui_lbl.set_text(&e);
+                    ui_view.output.set_text(&e);
                     // The error bubble is on screen, so it belongs in the history
                     // too: popping the user's prompt instead (what this used to
                     // do) dropped the question while leaving it visible, and the
                     // next request then went to the model without it.
-                    ai_chat_view.history.borrow_mut().push(error_reply(&e));
-                    finish_ai_view(&ai_chat_view);
-                    return glib::ControlFlow::Break;
-                }
-                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let text = accumulated.borrow().clone();
-                    assistant_lbl.set_markup(&super::markdown::to_pango_markup(&text));
-                    ai_chat_view.output.set_text(&text);
-                    if !text.is_empty() {
-                        ai_chat_view
-                            .history
-                            .borrow_mut()
-                            .push(ChatMessage::assistant(text));
-                    }
-                    finish_ai_view(&ai_chat_view);
-                    return glib::ControlFlow::Break;
+                    ui_view.history.borrow_mut().push(error_reply(&e));
+                    finish_ai_view(&ui_view);
+                    ui_finished.set(true);
                 }
             }
-        }
-    });
+        },
+        {
+            let view = ai_chat_view.clone();
+            let lbl = assistant_lbl.clone();
+            let accumulated = Rc::clone(&accumulated);
+            let finished = Rc::clone(&finished);
+            move || {
+                if finished.get() {
+                    return;
+                }
+                let text = accumulated.borrow().clone();
+                lbl.set_markup(&super::markdown::to_pango_markup(&text));
+                view.output.set_text(&text);
+                if !text.is_empty() {
+                    view.history.borrow_mut().push(ChatMessage::assistant(text));
+                }
+                finish_ai_view(&view);
+            }
+        },
+    );
+
+    // The worker drops every Pusher when the stream ends; the mailbox closes
+    // and on_end flushes whatever arrived.
+    let cancel_flag =
+        chat_local_ai_streaming_with(config, messages, move |chunk| pusher.send(chunk));
+
+    // Hand the new flag to the stop button's single, persistent handler.
+    *ai_chat_view.cancel.borrow_mut() = Some(cancel_flag.clone());
 }
 
 fn finish_ai_view(view: &crate::ui::AiChatView) {

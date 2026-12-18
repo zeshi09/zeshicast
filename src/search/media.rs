@@ -53,25 +53,25 @@ pub(crate) fn search_media_actions(query: &str) -> Vec<Action> {
 fn media_action_entries() -> Vec<MediaActionEntry> {
     vec![
         MediaActionEntry {
-            title: "Play/Pause",
+            title: "Play/pause",
             subtitle: "Toggle playback on the active MPRIS player",
             control: MediaControl::PlayPause,
             icon_name: "media-playback-start-symbolic",
         },
         MediaActionEntry {
-            title: "Next Track",
+            title: "Next track",
             subtitle: "Skip to the next MPRIS track",
             control: MediaControl::Next,
             icon_name: "media-skip-forward-symbolic",
         },
         MediaActionEntry {
-            title: "Previous Track",
+            title: "Previous track",
             subtitle: "Return to the previous MPRIS track",
             control: MediaControl::Previous,
             icon_name: "media-skip-backward-symbolic",
         },
         MediaActionEntry {
-            title: "Stop Playback",
+            title: "Stop playback",
             subtitle: "Stop the active MPRIS player",
             control: MediaControl::Stop,
             icon_name: "media-playback-stop-symbolic",

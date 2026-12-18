@@ -59,8 +59,33 @@ pub struct DashboardView {
     pub toggle_mute: Button,
     pub lock: Button,
     pub suspend: Button,
-    pub cards: Vec<GtkBox>,
-    pub focused_card: Rc<Cell<usize>>,
+    /// R2.10: arrow-key navigation over cards and switchable stat chips.
+    pub nav: Rc<RefCell<DashboardNav>>,
+}
+
+/// One tile the dashboard arrow keys can land on: a metric/control card or a
+/// visible stat chip. Row and column place it in the 2-D grid.
+pub struct DashboardTarget {
+    widget: gtk::Widget,
+    selected_class: &'static str,
+    row: usize,
+    col: usize,
+    activate: Rc<dyn Fn()>,
+}
+
+/// R2.10 nav model: the targets and the one currently highlighted.
+#[derive(Default)]
+pub struct DashboardNav {
+    targets: Vec<DashboardTarget>,
+    selected: usize,
+}
+
+impl DashboardNav {
+    fn active_indices(&self) -> Vec<usize> {
+        (0..self.targets.len())
+            .filter(|&index| self.targets[index].widget.is_visible())
+            .collect()
+    }
 }
 
 pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
@@ -92,27 +117,11 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     clock_block.append(&date);
     root.append(&clock_block);
 
-    // The clock; the colon stays put (a blinking one was decoration).
-    {
-        let clock_c = clock.clone();
-        let date_c = date.clone();
-        let tick = move || {
-            let now = Local::now();
-            clock_c.set_markup(&format!(
-                "{}<span alpha='65%'>:</span>{}",
-                now.format("%H"),
-                now.format("%M")
-            ));
-            date_c.set_text(&now.format("%A, %B %-d").to_string());
-        };
-        tick();
-        glib::timeout_add_seconds_local(1, move || {
-            if !crate::ui::hidden() {
-                tick();
-            }
-            glib::ControlFlow::Continue
-        });
-    }
+    // The clock; the colon stays put (a blinking one was decoration). The
+    // 1 s tick lives only while the dashboard is mapped on screen (R4.7):
+    // a hidden palette or another view must not wake the main loop.
+    let clock_tick = clock_ticker(&clock, &date);
+    clock_tick();
 
     // ── Stat chips row ───────────────────────────────────────────────────────
     let stats_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -121,12 +130,7 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     let uptime = dashboard_stat_chip();
     let battery = dashboard_stat_chip();
     battery.set_visible(false);
-    let power_profile = Button::new();
-    power_profile.add_css_class("stat-chip");
-    power_profile.add_css_class("stat-chip-button");
-    power_profile.set_valign(gtk::Align::Center);
-    power_profile.set_child(Some(&dashboard_stat_chip_label()));
-    power_profile.set_visible(false);
+    let power_profile = power_profile_chip();
     let processes = dashboard_stat_chip();
     let workspace = dashboard_stat_chip();
     workspace.set_visible(false);
@@ -138,13 +142,6 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     root.append(&stats_row);
 
     // ── Metric 2×2 grid ──────────────────────────────────────────────────────
-    let metric_grid = Grid::new();
-    metric_grid.set_column_spacing(7);
-    metric_grid.set_row_spacing(7);
-    metric_grid.set_column_homogeneous(true);
-    metric_grid.set_hexpand(true);
-    metric_grid.set_margin_bottom(8);
-
     let (load_card, load, load_sub, load_bar) =
         super::metric_card("CPU", "utilities-system-monitor-symbolic");
     let (memory_card, memory, memory_sub, memory_bar) =
@@ -152,32 +149,7 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     let (disk_card, disk, disk_sub, disk_bar) =
         super::metric_card("Disk", "drive-harddisk-symbolic");
 
-    let thermal_card = GtkBox::new(Orientation::Vertical, 6);
-    thermal_card.add_css_class("metric-card");
-    thermal_card.set_hexpand(true);
-    // No icon in the header — matches the CPU/Memory/Disk metric cards.
-    let thermal_title = Label::new(Some("Temp"));
-    thermal_title.add_css_class("metric-label");
-    thermal_title.set_hexpand(true);
-    thermal_title.set_xalign(0.0);
-    thermal_card.append(&thermal_title);
-
-    let thermal_value_row = GtkBox::new(Orientation::Horizontal, 3);
-    thermal_value_row.set_valign(gtk::Align::Baseline);
-    let thermal = Label::new(Some("—"));
-    thermal.add_css_class("metric-value");
-    thermal.set_xalign(0.0);
-    thermal_value_row.append(&thermal);
-    let thermal_unit = Label::new(Some("°C"));
-    thermal_unit.add_css_class("metric-unit");
-    thermal_unit.set_valign(gtk::Align::End);
-    thermal_unit.set_margin_bottom(2);
-    thermal_value_row.append(&thermal_unit);
-    thermal_card.append(&thermal_value_row);
-
-    let thermal_bar = ProgressBar::new();
-    thermal_bar.add_css_class("dashboard-metric-bar");
-    thermal_card.append(&thermal_bar);
+    let (thermal_card, thermal, thermal_bar) = thermal_card();
 
     // Sparklines are kept for data continuity but not shown on dashboard cards
     // (the mockup shows a single thin progress bar per metric).
@@ -185,11 +157,12 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     let memory_graph = metric_graph();
     let disk_graph = metric_graph();
 
-    metric_grid.attach(&load_card, 0, 0, 1, 1);
-    metric_grid.attach(&memory_card, 1, 0, 1, 1);
-    metric_grid.attach(&disk_card, 0, 1, 1, 1);
-    metric_grid.attach(&thermal_card, 1, 1, 1, 1);
-    root.append(&metric_grid);
+    root.append(&metric_grid([
+        &load_card,
+        &memory_card,
+        &disk_card,
+        &thermal_card,
+    ]));
 
     // ── 3-column control cards ───────────────────────────────────────────────
     let control_row = GtkBox::new(Orientation::Horizontal, 7);
@@ -208,98 +181,48 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     // Each card shows only a muted sub-line under the value (mockup style).
     // The action buttons are kept (hidden) for keyboard/IPC use and are
     // triggered by clicking anywhere on the card.
-    let network_sub = Label::new(None);
-    network_sub.add_css_class("result-subtitle");
-    network_sub.set_xalign(0.0);
-    network_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    network_row.append(&network_sub);
+    let network_sub = card_sub_label(&network_row);
 
-    let open_network = dashboard_button("Open");
-    let toggle_wifi = dashboard_button("Wi-Fi");
-    open_network.set_visible(false);
-    toggle_wifi.set_visible(false);
+    let open_network = hidden_dashboard_button("Open");
+    let toggle_wifi = hidden_dashboard_button("Wi-Fi");
     network_row.append(&open_network);
     network_row.append(&toggle_wifi);
 
-    let audio_sub = Label::new(None);
-    audio_sub.add_css_class("result-subtitle");
-    audio_sub.set_xalign(0.0);
-    audio_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    audio_row.append(&audio_sub);
+    let audio_sub = card_sub_label(&audio_row);
 
-    let open_audio = dashboard_button("Mixer");
-    let toggle_mute = dashboard_button("Mute");
-    open_audio.set_visible(false);
-    toggle_mute.set_visible(false);
+    let open_audio = hidden_dashboard_button("Mixer");
+    let toggle_mute = hidden_dashboard_button("Mute");
     audio_row.append(&open_audio);
     audio_row.append(&toggle_mute);
 
-    let media_sub = Label::new(None);
-    media_sub.add_css_class("result-subtitle");
-    media_sub.set_xalign(0.0);
-    media_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    media_row.append(&media_sub);
+    let media_sub = card_sub_label(&media_row);
 
-    let open_media = dashboard_button("Open");
-    open_media.set_visible(false);
+    let open_media = hidden_dashboard_button("Open");
     media_row.append(&open_media);
 
     let open_notifications = dashboard_button("Notify");
-    let toggle_dnd = dashboard_button("DND");
+    let toggle_dnd = dashboard_button("Do not disturb");
     notify_row.append(&open_notifications);
     notify_row.append(&toggle_dnd);
 
     // Quick action buttons — kept for IPC/keyboard bindings but not shown in UI
-    let open_ai = dashboard_button("AI Chat");
-    let open_system = dashboard_button("System Monitor");
-    let lock = dashboard_button("Lock");
-    let suspend = dashboard_button("Suspend");
-    let toggle_bluetooth = dashboard_button("Bluetooth");
-    open_ai.set_visible(false);
-    open_system.set_visible(false);
-    lock.set_visible(false);
-    suspend.set_visible(false);
-    toggle_bluetooth.set_visible(false);
+    let open_ai = hidden_dashboard_button("AI chat");
+    let open_system = hidden_dashboard_button("System monitor");
+    let lock = hidden_dashboard_button("Lock");
+    let suspend = hidden_dashboard_button("Suspend");
+    let toggle_bluetooth = hidden_dashboard_button("Bluetooth");
 
-    let focused_card = Rc::new(Cell::new(0));
-
-    // Navigable cards: 0: CPU/System, 1: Network, 2: Audio, 3: Media
-    for (idx, (card, btn)) in [
-        (&load_card, &open_system),
-        (&network_card, &open_network),
-        (&audio_card, &open_audio),
-        (&media_card, &open_media),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let gesture = gtk::GestureClick::new();
-        let btn = btn.clone();
-        let focused_card_c = Rc::clone(&focused_card);
-        gesture.connect_released(move |_, _, _, _| {
-            focused_card_c.set(idx);
-            btn.activate();
-        });
-        card.add_controller(gesture);
-    }
-
-    {
-        let gesture = gtk::GestureClick::new();
-        let btn = open_system.clone();
-        let focused_card_c = Rc::clone(&focused_card);
-        gesture.connect_released(move |_, _, _, _| {
-            focused_card_c.set(0);
-            btn.activate();
-        });
-        memory_card.add_controller(gesture);
-    }
-
-    let cards = vec![
-        load_card.clone(),
-        network_card.clone(),
-        audio_card.clone(),
-        media_card.clone(),
-    ];
+    // R2.10: 2-D arrow navigation over the chips and cards.
+    let nav = dashboard_nav(
+        &power_profile,
+        [&load_card, &memory_card, &disk_card, &thermal_card],
+        &open_system,
+        [
+            (&network_card, &open_network),
+            (&audio_card, &open_audio),
+            (&media_card, &open_media),
+        ],
+    );
 
     control_row.append(&network_card);
     control_row.append(&audio_card);
@@ -311,6 +234,8 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.set_vexpand(true);
     outer.append(&scroll);
+
+    tick_clock_while_mapped(&outer, clock_tick);
 
     let view = DashboardView {
         root: outer,
@@ -355,19 +280,259 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
         toggle_mute,
         lock,
         suspend,
-        cards,
-        focused_card,
+        nav,
     };
-    set_dashboard_snapshot(&view, snapshot);
-    set_dashboard_network_snapshot(&view, &NetworkSnapshot::default());
+    paint_initial_dashboard(&view, snapshot);
+    view
+}
+
+/// What the dashboard shows before the first poll answers.
+fn paint_initial_dashboard(view: &DashboardView, snapshot: &SystemSnapshot) {
+    set_dashboard_snapshot(view, snapshot);
+    set_dashboard_network_snapshot(view, &NetworkSnapshot::default());
     set_dashboard_battery_snapshot(
-        &view,
+        view,
         &crate::services::poll_cache::cached_battery_snapshot(),
     );
-    set_dashboard_audio_snapshot(&view, &AudioSnapshot::default());
-    set_dashboard_media_snapshot(&view, &MediaSnapshot::default());
-    set_dashboard_notification_snapshot(&view, &NotificationSnapshot::default());
-    view
+    set_dashboard_audio_snapshot(view, &AudioSnapshot::default());
+    set_dashboard_media_snapshot(view, &MediaSnapshot::default());
+    set_dashboard_notification_snapshot(view, &NotificationSnapshot::default());
+    reset_dashboard_focus(view);
+}
+
+/// Sets the big clock and the date to now.
+fn clock_ticker(clock: &Label, date: &Label) -> Rc<dyn Fn()> {
+    let clock_c = clock.clone();
+    let date_c = date.clone();
+    Rc::new(move || {
+        let now = Local::now();
+        clock_c.set_markup(&format!(
+            "{}<span alpha='65%'>:</span>{}",
+            now.format("%H"),
+            now.format("%M")
+        ));
+        date_c.set_text(&now.format("%A, %B %-d").to_string());
+    })
+}
+
+/// The 1 s clock tick lives only while `outer` is mapped (R4.7).
+fn tick_clock_while_mapped(outer: &GtkBox, clock_tick: Rc<dyn Fn()>) {
+    let timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
+    outer.connect_map({
+        let clock_tick = Rc::clone(&clock_tick);
+        let timer = Rc::clone(&timer);
+        move |_| {
+            clock_tick();
+            if timer.take().is_some() {
+                timer.set(None);
+                return;
+            }
+            let clock_tick = Rc::clone(&clock_tick);
+            let id = glib::timeout_add_seconds_local(1, move || {
+                if !crate::ui::hidden() {
+                    clock_tick();
+                }
+                glib::ControlFlow::Continue
+            });
+            timer.set(Some(id));
+        }
+    });
+    outer.connect_unmap(move |_| {
+        if let Some(id) = timer.take() {
+            id.remove();
+        }
+    });
+}
+
+/// The 2×2 grid of the CPU, memory, disk and temperature cards.
+fn metric_grid(cards: [&GtkBox; 4]) -> Grid {
+    let [load_card, memory_card, disk_card, thermal_card] = cards;
+    let metric_grid = Grid::new();
+    metric_grid.set_column_spacing(7);
+    metric_grid.set_row_spacing(7);
+    metric_grid.set_column_homogeneous(true);
+    metric_grid.set_hexpand(true);
+    metric_grid.set_margin_bottom(8);
+    metric_grid.attach(load_card, 0, 0, 1, 1);
+    metric_grid.attach(memory_card, 1, 0, 1, 1);
+    metric_grid.attach(disk_card, 0, 1, 1, 1);
+    metric_grid.attach(thermal_card, 1, 1, 1, 1);
+    metric_grid
+}
+
+fn power_profile_chip() -> Button {
+    let power_profile = Button::new();
+    power_profile.add_css_class("stat-chip");
+    power_profile.add_css_class("stat-chip-button");
+    power_profile.set_valign(gtk::Align::Center);
+    power_profile.set_child(Some(&dashboard_stat_chip_label()));
+    power_profile.set_visible(false);
+    power_profile
+}
+
+/// The temperature card: like the metric cards, with a °C unit.
+fn thermal_card() -> (GtkBox, Label, ProgressBar) {
+    let thermal_card = GtkBox::new(Orientation::Vertical, 6);
+    thermal_card.add_css_class("metric-card");
+    thermal_card.set_hexpand(true);
+    // No icon in the header — matches the CPU/Memory/Disk metric cards.
+    let thermal_title = Label::new(Some("Temp"));
+    thermal_title.add_css_class("metric-label");
+    thermal_title.set_hexpand(true);
+    thermal_title.set_xalign(0.0);
+    thermal_card.append(&thermal_title);
+
+    let thermal_value_row = GtkBox::new(Orientation::Horizontal, 3);
+    thermal_value_row.set_valign(gtk::Align::Baseline);
+    let thermal = Label::new(Some("—"));
+    thermal.add_css_class("metric-value");
+    thermal.set_xalign(0.0);
+    thermal_value_row.append(&thermal);
+    let thermal_unit = Label::new(Some("°C"));
+    thermal_unit.add_css_class("metric-unit");
+    thermal_unit.set_valign(gtk::Align::End);
+    thermal_unit.set_margin_bottom(2);
+    thermal_value_row.append(&thermal_unit);
+    thermal_card.append(&thermal_value_row);
+
+    let thermal_bar = ProgressBar::new();
+    thermal_bar.add_css_class("dashboard-metric-bar");
+    thermal_card.append(&thermal_bar);
+    (thermal_card, thermal, thermal_bar)
+}
+
+/// The muted line under a control card's value.
+fn card_sub_label(row: &GtkBox) -> Label {
+    let label = Label::new(None);
+    label.add_css_class("result-subtitle");
+    label.set_xalign(0.0);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    row.append(&label);
+    label
+}
+
+/// A card's action button: kept for keyboard and IPC use, not shown.
+fn hidden_dashboard_button(label: &str) -> Button {
+    let button = dashboard_button(label);
+    button.set_visible(false);
+    button
+}
+
+/// One card the arrow keys can land on: grid row and column, the card, its
+/// accessible name and description, and the hidden button it activates.
+type DashboardCard<'a> = (usize, usize, &'a GtkBox, &'a str, &'a str, &'a Button);
+
+/// R2.10: the arrow-key model over the power-profile chip and the cards,
+/// with a click on any of them selecting it. The metric cards open the
+/// system monitor; each control card opens its own view.
+fn dashboard_nav(
+    power_profile: &Button,
+    metric_cards: [&GtkBox; 4],
+    open_system: &Button,
+    control_cards: [(&GtkBox, &Button); 3],
+) -> Rc<RefCell<DashboardNav>> {
+    let [load_card, memory_card, disk_card, thermal_card] = metric_cards;
+    let [
+        (network_card, open_network),
+        (audio_card, open_audio),
+        (media_card, open_media),
+    ] = control_cards;
+    let cards: [DashboardCard<'_>; 7] = [
+        (
+            1usize,
+            0usize,
+            load_card,
+            "CPU",
+            "Open system monitor",
+            open_system,
+        ),
+        (
+            1,
+            1,
+            memory_card,
+            "Memory",
+            "Open system monitor",
+            open_system,
+        ),
+        (2, 0, disk_card, "Disk", "Open system monitor", open_system),
+        (
+            2,
+            1,
+            thermal_card,
+            "Temperature",
+            "Open system monitor",
+            open_system,
+        ),
+        (
+            3,
+            0,
+            network_card,
+            "Network",
+            "Open network settings",
+            open_network,
+        ),
+        (
+            3,
+            1,
+            audio_card,
+            "Audio",
+            "Open the audio mixer",
+            open_audio,
+        ),
+        (3, 2, media_card, "Media", "Open media controls", open_media),
+    ];
+    // R2.10: 2-D arrow navigation. Row 0 is the switchable stat chips, rows
+    // 1-2 the 2x2 metric grid, row 3 the control cards. Cards activate their
+    // hidden action button; the power-profile chip activates on its own click.
+    let nav = Rc::new(RefCell::new(DashboardNav::default()));
+    let mut targets: Vec<DashboardTarget> = Vec::new();
+
+    // R3.8: cards take real keyboard focus (not only the selected CSS class)
+    // and have an accessible name, so a screen reader says what is selected.
+    crate::ui::a11y::name(power_profile, "Power profile", None);
+    targets.push(DashboardTarget {
+        widget: power_profile.clone().upcast(),
+        selected_class: "chip-selected",
+        row: 0,
+        col: 0,
+        activate: {
+            let button = power_profile.clone();
+            Rc::new(move || button.emit_clicked())
+        },
+    });
+    for (row, col, card, title, description, button) in cards {
+        card.set_focusable(true);
+        card.set_accessible_role(gtk::AccessibleRole::Button);
+        crate::ui::a11y::name(card, title, Some(description));
+        targets.push(DashboardTarget {
+            widget: card.clone().upcast(),
+            selected_class: "card-selected",
+            row,
+            col,
+            activate: {
+                let button = button.clone();
+                Rc::new(move || button.emit_clicked())
+            },
+        });
+    }
+    *nav.borrow_mut() = DashboardNav {
+        targets,
+        selected: 0,
+    };
+    for (index, target) in nav.borrow().targets.iter().enumerate() {
+        let gesture = gtk::GestureClick::new();
+        let nav_c = Rc::clone(&nav);
+        let activate = Rc::clone(&target.activate);
+        let is_chip = target.row == 0;
+        gesture.connect_released(move |_, _, _, _| {
+            select_dashboard_target(&nav_c, index);
+            if !is_chip {
+                activate();
+            }
+        });
+        target.widget.add_controller(gesture);
+    }
+    nav
 }
 
 pub fn set_dashboard_snapshot(view: &DashboardView, snapshot: &SystemSnapshot) {
@@ -552,7 +717,7 @@ pub fn set_dashboard_audio_snapshot(view: &DashboardView, snapshot: &AudioSnapsh
             format!("{}%", output.volume_percent)
         };
         view.audio.set_text(&status);
-        let name = output.name.as_deref().unwrap_or("Built-in Output");
+        let name = output.name.as_deref().unwrap_or("Built-in output");
         // Char-safe truncation (byte slicing panics on multi-byte UTF-8).
         let short_name = if name.chars().count() > 22 {
             name.chars().take(20).collect::<String>()
@@ -602,8 +767,14 @@ pub fn set_dashboard_notification_snapshot(view: &DashboardView, snapshot: &Noti
         .unwrap_or("unknown history".to_string());
     let dnd = snapshot
         .dnd
-        .map(|enabled| if enabled { "DND on" } else { "DND off" })
-        .unwrap_or("DND unknown");
+        .map(|enabled| {
+            if enabled {
+                "Do not disturb on"
+            } else {
+                "Do not disturb off"
+            }
+        })
+        .unwrap_or("Do not disturb unknown");
     view.notifications
         .set_text(&format!("{backend}  {count}  {dnd}"));
 }
@@ -673,56 +844,154 @@ pub(crate) fn format_duration(seconds: u64) -> String {
     }
 }
 
-pub fn set_dashboard_card_focus(view: &DashboardView, index: usize) {
-    if view.cards.is_empty() {
+fn select_dashboard_target(nav: &Rc<RefCell<DashboardNav>>, index: usize) {
+    let mut nav = nav.borrow_mut();
+    if index >= nav.targets.len() {
         return;
     }
-    let index = index % view.cards.len();
-    view.focused_card.set(index);
-    for (i, card) in view.cards.iter().enumerate() {
-        if i == index {
-            card.add_css_class("card-selected");
+    nav.selected = index;
+    let selected = nav.selected;
+    for (i, target) in nav.targets.iter().enumerate() {
+        if i == selected {
+            target.widget.add_css_class(target.selected_class);
+            crate::ui::a11y::set_selected(&target.widget, true);
+            target.widget.grab_focus();
         } else {
-            card.remove_css_class("card-selected");
+            target.widget.remove_css_class(target.selected_class);
+            crate::ui::a11y::set_selected(&target.widget, false);
         }
     }
 }
 
-pub fn cycle_dashboard_card(view: &DashboardView, delta: i32) {
-    if view.cards.is_empty() {
+/// R2.10: highlight the first visible target (called when the dashboard opens).
+pub fn reset_dashboard_focus(view: &DashboardView) {
+    let first = view.nav.borrow().active_indices().first().copied();
+    if let Some(first) = first {
+        select_dashboard_target(&view.nav, first);
+    }
+}
+
+/// R2.10: move the dashboard highlight one step in the 2-D grid.
+pub fn dashboard_nav_move(view: &DashboardView, dx: i32, dy: i32) {
+    let (active, positions, current) = {
+        let nav = view.nav.borrow();
+        let active = nav.active_indices();
+        let positions: Vec<(usize, usize)> = active
+            .iter()
+            .map(|&index| (nav.targets[index].row, nav.targets[index].col))
+            .collect();
+        let current = active
+            .iter()
+            .position(|&index| index == nav.selected)
+            .unwrap_or(0);
+        (active, positions, current)
+    };
+    if active.is_empty() {
         return;
     }
-    let count = view.cards.len();
-    let current = view.focused_card.get();
-    let next = if delta >= 0 {
-        (current + delta as usize) % count
-    } else {
-        (current + count - ((-delta) as usize % count)) % count
-    };
-    set_dashboard_card_focus(view, next);
+    let next = dashboard_grid_step(&positions, current, dx, dy);
+    select_dashboard_target(&view.nav, active[next]);
+}
+
+/// One step across the dashboard grid: Left/Right stay in the row and clamp
+/// at its ends; Up/Down move to the nearest existing row and keep the column
+/// where possible. There is no wrap-around.
+pub(crate) fn dashboard_grid_step(
+    positions: &[(usize, usize)],
+    current: usize,
+    dx: i32,
+    dy: i32,
+) -> usize {
+    if positions.is_empty() {
+        return current;
+    }
+    let current = current.min(positions.len() - 1);
+    let (row, col) = positions[current];
+    if dx != 0 {
+        let candidate = positions
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(r, c))| r == row && if dx > 0 { c > col } else { c < col })
+            .min_by_key(|&(_, &(_, c))| if dx > 0 { c } else { usize::MAX - c })
+            .map(|(index, _)| index);
+        return candidate.unwrap_or(current);
+    }
+    if dy != 0 {
+        let mut rows: Vec<usize> = positions.iter().map(|&(r, _)| r).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let next_row = if dy > 0 {
+            rows.iter().copied().find(|&r| r > row)
+        } else {
+            rows.iter().rev().copied().find(|&r| r < row)
+        };
+        let Some(next_row) = next_row else {
+            return current;
+        };
+        let candidate = positions
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(r, _))| r == next_row)
+            .min_by_key(|&(_, &(_, c))| (c.abs_diff(col), c))
+            .map(|(index, _)| index);
+        return candidate.unwrap_or(current);
+    }
+    current
 }
 
 pub fn activate_focused_dashboard_card(view: &DashboardView) {
-    match view.focused_card.get() {
-        0 => {
-            view.open_system.emit_clicked();
-        }
-        1 => {
-            view.open_network.emit_clicked();
-        }
-        2 => {
-            view.open_audio.emit_clicked();
-        }
-        3 => {
-            view.open_media.emit_clicked();
-        }
-        _ => {}
+    let activate = {
+        let nav = view.nav.borrow();
+        nav.targets
+            .get(nav.selected)
+            .filter(|target| target.widget.is_visible())
+            .map(|target| Rc::clone(&target.activate))
+    };
+    if let Some(activate) = activate {
+        activate();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dashboard_positions() -> Vec<(usize, usize)> {
+        vec![
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (3, 1),
+            (3, 2),
+        ]
+    }
+
+    #[test]
+    fn dashboard_grid_moves_in_two_dimensions_without_wrapping() {
+        let positions = dashboard_positions();
+        assert_eq!(dashboard_grid_step(&positions, 1, 1, 0), 2);
+        assert_eq!(dashboard_grid_step(&positions, 2, 1, 0), 2);
+        assert_eq!(dashboard_grid_step(&positions, 1, 0, 1), 3);
+        assert_eq!(dashboard_grid_step(&positions, 3, 0, 1), 5);
+        assert_eq!(dashboard_grid_step(&positions, 3, 1, 0), 4);
+        assert_eq!(dashboard_grid_step(&positions, 4, 0, 1), 6);
+        assert_eq!(dashboard_grid_step(&positions, 7, 1, 0), 7);
+        assert_eq!(dashboard_grid_step(&positions, 7, 0, 1), 7);
+        assert_eq!(dashboard_grid_step(&positions, 7, 0, -1), 4);
+        assert_eq!(dashboard_grid_step(&positions, 6, 0, -1), 4);
+        assert_eq!(dashboard_grid_step(&positions, 0, 0, 1), 1);
+    }
+
+    #[test]
+    fn dashboard_grid_step_skips_hidden_targets() {
+        let positions = vec![(1, 0), (1, 1), (2, 0), (2, 1)];
+        assert_eq!(dashboard_grid_step(&positions, 0, 0, -1), 0);
+        assert_eq!(dashboard_grid_step(&positions, 1, 0, 1), 3);
+        assert_eq!(dashboard_grid_step(&positions, 3, 0, -1), 1);
+    }
 
     #[test]
     fn format_duration_formats_days_hours_and_minutes() {

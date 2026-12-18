@@ -75,6 +75,33 @@ pub(crate) fn is_ignored_app(app_id: &str, ignored_apps: &[String]) -> bool {
     })
 }
 
+/// What the `wl-paste` watcher thread reads. The model publishes these on
+/// every preference write and reload, so a changed ignore list or image
+/// setting applies without a restart whichever path saved it.
+static IMAGE_CAPTURE_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IGNORED_APPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn publish_capture_settings(images_allowed: bool, ignored: Vec<String>) {
+    IMAGE_CAPTURE_ALLOWED.store(images_allowed, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut current) = IGNORED_APPS.lock() {
+        *current = ignored;
+    }
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn image_capture_allowed() -> bool {
+    IMAGE_CAPTURE_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn published_ignored_apps() -> Vec<String> {
+    IGNORED_APPS
+        .lock()
+        .map(|apps| apps.clone())
+        .unwrap_or_default()
+}
+
 /// The comma separated `clipboard_ignore_apps` preference.
 pub(crate) fn parse_ignored_apps(value: &str) -> Vec<String> {
     value

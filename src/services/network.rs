@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -30,6 +30,8 @@ pub struct WifiNetworkSnapshot {
     pub signal_percent: Option<u8>,
     pub security: Option<String>,
     pub active: bool,
+    /// A saved NetworkManager profile exists for this SSID (R3.4).
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,9 +41,10 @@ pub struct VpnConnectionSnapshot {
 }
 
 pub fn network_snapshot() -> NetworkSnapshot {
+    let saved = read_saved_wifi_ssids();
     NetworkSnapshot {
         interfaces: read_interfaces().unwrap_or_default(),
-        wifi_networks: read_wifi_networks().unwrap_or_default(),
+        wifi_networks: read_wifi_networks(&saved).unwrap_or_default(),
         vpn_connections: read_vpn_connections().unwrap_or_default(),
         dns_servers: read_dns_servers().unwrap_or_default(),
     }
@@ -170,7 +173,10 @@ fn read_interface_addresses() -> io::Result<HashMap<String, InterfaceAddresses>>
 }
 
 fn command_stdout(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = Command::new(program).args(args).output()?;
+    let output = crate::process::run_tool(
+        Command::new(program).args(args),
+        crate::process::TOOL_TIMEOUT,
+    )?;
     if !output.status.success() {
         return Err(io::Error::other("command failed"));
     }
@@ -208,10 +214,10 @@ fn parse_ip_addr_line(line: &str) -> Option<(String, String)> {
     Some((name, address))
 }
 
-fn read_wifi_networks() -> io::Result<Vec<WifiNetworkSnapshot>> {
+fn read_wifi_networks(saved: &HashSet<String>) -> io::Result<Vec<WifiNetworkSnapshot>> {
     #[cfg(feature = "desktop")]
     {
-        if let Some(networks) = nm_dbus::read_wifi_networks() {
+        if let Some(networks) = nm_dbus::read_wifi_networks(saved) {
             return Ok(networks);
         }
     }
@@ -226,10 +232,34 @@ fn read_wifi_networks() -> io::Result<Vec<WifiNetworkSnapshot>> {
             "list",
         ],
     )?;
-    Ok(parse_nmcli_wifi_list(&output))
+    Ok(parse_nmcli_wifi_list(&output, saved))
 }
 
-fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetworkSnapshot> {
+/// R3.4: the SSIDs that already have a NetworkManager Wi-Fi profile, so the UI
+/// can ask for a password only when there is none to reuse. Never reads
+/// secrets: the profile settings are only asked for their SSID.
+fn read_saved_wifi_ssids() -> HashSet<String> {
+    #[cfg(feature = "desktop")]
+    {
+        if let Some(ssids) = nm_dbus::read_saved_wifi_ssids() {
+            return ssids;
+        }
+    }
+    let mut ssids = HashSet::new();
+    if let Ok(output) = command_stdout("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) {
+        for line in output.lines() {
+            let mut parts = line.split(':');
+            let name = parts.next().unwrap_or_default().trim();
+            let kind = parts.next().unwrap_or_default().trim();
+            if kind == "802-11-wireless" && !name.is_empty() {
+                ssids.insert(name.to_string());
+            }
+        }
+    }
+    ssids
+}
+
+fn parse_nmcli_wifi_list(output: &str, saved: &HashSet<String>) -> Vec<WifiNetworkSnapshot> {
     // nmcli escapes literal ':' inside fields as "\:"; split on unescaped ':'.
     fn split_fields(line: &str) -> Vec<String> {
         let mut fields = Vec::new();
@@ -284,6 +314,7 @@ fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiNetworkSnapshot> {
             signal_percent,
             security,
             active,
+            saved: saved.contains(ssid),
         });
     }
 
@@ -310,6 +341,75 @@ fn read_vpn_connections() -> io::Result<Vec<VpnConnectionSnapshot>> {
         &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
     )?;
     Ok(parse_nmcli_active_vpn_connections(&output))
+}
+
+/// R3.4: runs nmcli and turns a failure into its last error line without the
+/// "Error: " prefix. Secrets never travel through argv (see `connect_wifi`).
+fn run_nmcli(args: &[&str]) -> Result<String, String> {
+    let output = crate::process::run_tool(
+        Command::new("nmcli").args(args),
+        crate::process::TOOL_TIMEOUT,
+    )
+    .map_err(|error| format!("Could not run nmcli: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(nmcli_failure_message(&stderr, output.status.code()))
+}
+
+fn nmcli_failure_message(stderr: &str, code: Option<i32>) -> String {
+    let reason = stderr
+        .lines()
+        .rev()
+        .map(|line| line.trim().trim_start_matches("Error:").trim())
+        .find(|line| !line.is_empty())
+        .map(str::to_string);
+    match reason {
+        Some(reason) => reason,
+        None => match code {
+            Some(code) => format!("nmcli exited with code {code}"),
+            None => "nmcli was stopped".to_string(),
+        },
+    }
+}
+
+/// R3.4: activates `ssid`. With a password it goes through NetworkManager's
+/// D-Bus API so the secret never appears in argv, in a file or in the log;
+/// without one it activates the saved profile, or connects to an open network.
+pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<(), String> {
+    if let Some(password) = password {
+        #[cfg(feature = "desktop")]
+        {
+            return nm_dbus::add_and_activate_wifi(ssid, password);
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = password;
+            return Err("Wi-Fi passwords need the desktop feature".to_string());
+        }
+    }
+    let saved = read_saved_wifi_ssids().contains(ssid);
+    run_nmcli(&wifi_connect_args(ssid, saved)).map(|_| ())
+}
+
+/// The nmcli arguments for a password-less activation: pass the saved profile,
+/// or join an open network. A password never travels here — it goes over
+/// NetworkManager's D-Bus API so it is not visible in /proc/*/cmdline.
+fn wifi_connect_args(ssid: &str, saved: bool) -> Vec<&str> {
+    if saved {
+        vec!["connection", "up", "id", ssid]
+    } else {
+        vec!["dev", "wifi", "connect", "--", ssid]
+    }
+}
+
+pub fn disconnect_wifi(ssid: &str) -> Result<(), String> {
+    run_nmcli(&["connection", "down", "id", ssid]).map(|_| ())
+}
+
+pub fn disconnect_interface(name: &str) -> Result<(), String> {
+    run_nmcli(&["device", "disconnect", name]).map(|_| ())
 }
 
 fn parse_nmcli_active_vpn_connections(output: &str) -> Vec<VpnConnectionSnapshot> {
@@ -364,7 +464,7 @@ pub fn parse_security_flags(flags: u32, wpa_flags: u32, rsn_flags: u32) -> Optio
 
 #[cfg(feature = "desktop")]
 mod nm_dbus {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use glib::variant::ToVariant;
 
@@ -378,9 +478,21 @@ mod nm_dbus {
     const WIRELESS_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wireless";
     const AP_IFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
     const ACTIVE_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+    const SETTINGS_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 
     fn system_bus() -> Option<gio::DBusConnection> {
         gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok()
+    }
+
+    /// Reads one entry out of an a{sv} dictionary variant.
+    fn dict_get(dict: &glib::Variant, key: &str) -> Option<glib::Variant> {
+        for i in 0..dict.n_children() {
+            let entry = dict.child_value(i);
+            if entry.child_value(0).str() == Some(key) {
+                return entry.child_value(1).as_variant();
+            }
+        }
+        None
     }
 
     fn get_prop(
@@ -481,7 +593,118 @@ mod nm_dbus {
         Some(vpns)
     }
 
-    pub fn read_wifi_networks() -> Option<Vec<WifiNetworkSnapshot>> {
+    fn wifi_device_path(conn: &gio::DBusConnection) -> Option<String> {
+        let devices = get_prop(conn, NM_DEST, NM_PATH, NM_IFACE, "Devices")?;
+        for i in 0..devices.n_children() {
+            let device = devices.child_value(i);
+            let Some(path) = device.str() else {
+                continue;
+            };
+            let dev_type = get_prop(conn, NM_DEST, path, DEVICE_IFACE, "DeviceType")
+                .and_then(|v| v.get::<u32>());
+            if dev_type == Some(2) {
+                return Some(path.to_string());
+            }
+        }
+        None
+    }
+
+    /// R3.4: creates and activates a Wi-Fi connection, passing the password in
+    /// the D-Bus secrets argument (never argv, never a file, never logged).
+    pub fn add_and_activate_wifi(ssid: &str, password: &str) -> Result<(), String> {
+        let conn = system_bus().ok_or_else(|| "NetworkManager is not reachable".to_string())?;
+        let device = wifi_device_path(&conn).ok_or_else(|| "No Wi-Fi device found".to_string())?;
+
+        let mut connection = HashMap::new();
+        connection.insert("id".to_string(), ssid.to_variant());
+        connection.insert("type".to_string(), "802-11-wireless".to_variant());
+        connection.insert(
+            "uuid".to_string(),
+            glib::uuid_string_random().to_string().to_variant(),
+        );
+        let mut wireless = HashMap::new();
+        wireless.insert("ssid".to_string(), ssid.as_bytes().to_vec().to_variant());
+        wireless.insert("mode".to_string(), "infrastructure".to_variant());
+        wireless.insert(
+            "security".to_string(),
+            "802-11-wireless-security".to_variant(),
+        );
+        let mut security = HashMap::new();
+        security.insert("key-mgmt".to_string(), "wpa-psk".to_variant());
+        security.insert("psk".to_string(), password.to_variant());
+        let mut settings: HashMap<String, HashMap<String, glib::Variant>> = HashMap::new();
+        settings.insert("connection".to_string(), connection);
+        settings.insert("802-11-wireless".to_string(), wireless);
+        settings.insert("802-11-wireless-security".to_string(), security);
+
+        let device_path = glib::variant::ObjectPath::try_from(device.as_str())
+            .map_err(|_| "NetworkManager returned an invalid device path".to_string())?;
+        let specific = glib::variant::ObjectPath::try_from("/")
+            .map_err(|_| "NetworkManager returned an invalid object path".to_string())?;
+        let params = (settings, device_path, specific).to_variant();
+        conn.call_sync(
+            Some(NM_DEST),
+            NM_PATH,
+            NM_IFACE,
+            "AddAndActivateConnection",
+            Some(&params),
+            None,
+            gio::DBusCallFlags::NONE,
+            30_000,
+            gio::Cancellable::NONE,
+        )
+        .map(|_| ())
+        .map_err(|error| error.message().to_string())
+    }
+
+    /// R3.4: SSIDs that already have a Wi-Fi profile. Only the profile list is
+    /// read; the settings (and so the secrets) are never fetched.
+    pub fn read_saved_wifi_ssids() -> Option<HashSet<String>> {
+        let conn = system_bus()?;
+        let reply = conn
+            .call_sync(
+                Some(NM_DEST),
+                NM_PATH,
+                NM_IFACE,
+                "GetConnections",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let paths = reply.child_value(0);
+        let mut ssids = HashSet::new();
+        for i in 0..paths.n_children() {
+            let path_variant = paths.child_value(i);
+            let Some(path) = path_variant.str() else {
+                continue;
+            };
+            let props = match get_all_props(&conn, NM_DEST, path, SETTINGS_CONN_IFACE) {
+                Some(p) => p,
+                None => continue,
+            };
+            let Some(settings) = props.get("connection").and_then(|v| v.as_variant()) else {
+                continue;
+            };
+            let is_wifi = dict_get(&settings, "type")
+                .and_then(|kind| kind.str().map(str::to_string))
+                .map(|kind| kind == "802-11-wireless")
+                .unwrap_or(false);
+            if !is_wifi {
+                continue;
+            }
+            // The profile id is normally the SSID (nmcli names them that way),
+            // which is what the menu matches on.
+            if let Some(ssid) = props.get("Id").and_then(|v| v.str()) {
+                ssids.insert(ssid.to_string());
+            }
+        }
+        Some(ssids)
+    }
+
+    pub fn read_wifi_networks(saved: &HashSet<String>) -> Option<Vec<WifiNetworkSnapshot>> {
         let conn = system_bus()?;
         let devices_variant = get_prop(&conn, NM_DEST, NM_PATH, NM_IFACE, "Devices")?;
         let mut networks = Vec::new();
@@ -576,10 +799,11 @@ mod nm_dbus {
                 }
 
                 networks.push(WifiNetworkSnapshot {
-                    ssid,
+                    ssid: ssid.clone(),
                     signal_percent,
                     security,
                     active,
+                    saved: saved.contains(&ssid),
                 });
             }
         }
@@ -629,8 +853,11 @@ mod tests {
 
     #[test]
     fn nmcli_wifi_parser_extracts_networks() {
-        let networks =
-            parse_nmcli_wifi_list("*:Home:87:WPA2\n :Cafe:42:\n :Home:55:WPA2\n ::10:WPA1\n");
+        let saved: HashSet<String> = ["Home".to_string()].into_iter().collect();
+        let networks = parse_nmcli_wifi_list(
+            "*:Home:87:WPA2\n :Cafe:42:\n :Home:55:WPA2\n ::10:WPA1\n",
+            &saved,
+        );
 
         assert_eq!(
             networks,
@@ -641,14 +868,58 @@ mod tests {
                     signal_percent: Some(87),
                     security: Some("WPA2".to_string()),
                     active: true,
+                    saved: true,
                 },
                 WifiNetworkSnapshot {
                     ssid: "Cafe".to_string(),
                     signal_percent: Some(42),
                     security: None,
                     active: false,
+                    saved: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn nmcli_failure_message_keeps_the_last_error_line() {
+        assert_eq!(
+            nmcli_failure_message(
+                "Error: Device '__nope__' not found.\nError: not all devices found.\n",
+                Some(10)
+            ),
+            "not all devices found."
+        );
+        assert_eq!(
+            nmcli_failure_message("Error: Secrets were required, but not provided.\n", Some(0)),
+            "Secrets were required, but not provided."
+        );
+        assert_eq!(nmcli_failure_message("", None), "nmcli was stopped");
+        assert_eq!(
+            nmcli_failure_message("", Some(4)),
+            "nmcli exited with code 4"
+        );
+    }
+
+    #[test]
+    fn wifi_connect_args_never_carry_a_password() {
+        // R3.4: passwords go through NetworkManager D-Bus, so the nmcli path
+        // must stay password-free for both branches.
+        for saved in [true, false] {
+            let args = wifi_connect_args("Home", saved);
+            assert!(
+                args.iter()
+                    .all(|arg| *arg != "password" && *arg != "passwd-file")
+            );
+            assert!(args.contains(&"Home"));
+        }
+        assert_eq!(
+            wifi_connect_args("Home", true),
+            vec!["connection", "up", "id", "Home"]
+        );
+        assert_eq!(
+            wifi_connect_args("Cafe", false),
+            vec!["dev", "wifi", "connect", "--", "Cafe"]
         );
     }
 
@@ -709,7 +980,8 @@ nameserver 2001:4860:4860::8888
     #[cfg(feature = "desktop")]
     fn nm_dbus_queries_without_panic() {
         let _ = nm_dbus::read_vpn_connections();
-        let _ = nm_dbus::read_wifi_networks();
+        let _ = nm_dbus::read_saved_wifi_ssids();
+        let _ = nm_dbus::read_wifi_networks(&HashSet::new());
     }
     #[test]
     fn primary_interface_prefers_the_one_that_is_up() {

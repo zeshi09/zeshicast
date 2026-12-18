@@ -8,33 +8,34 @@ pub const SUPPORTED_TERMINALS: &[&str] = &[
     "alacritty",
     "wezterm",
     "gnome-terminal",
+    "kgx",
+    "ptyxis",
     "konsole",
     "xterm",
 ];
 
 /// Detect the default or best available terminal emulator.
 pub fn detect_terminal(preferred: Option<&str>) -> Option<String> {
-    if let Some(pref) = preferred
-        && !pref.trim().is_empty()
-        && which(pref).is_some()
-    {
-        return Some(pref.to_string());
-    }
+    detect_terminal_with(preferred, env::var("TERMINAL").ok().as_deref(), |binary| {
+        which(binary).is_some()
+    })
+}
 
-    if let Ok(env_term) = env::var("TERMINAL")
-        && !env_term.trim().is_empty()
-        && which(&env_term).is_some()
-    {
-        return Some(env_term);
-    }
-
-    for &term in SUPPORTED_TERMINALS {
-        if which(term).is_some() {
-            return Some(term.to_string());
+/// [`detect_terminal`] with the environment and the PATH lookup injected.
+pub fn detect_terminal_with(
+    preferred: Option<&str>,
+    env_terminal: Option<&str>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    for candidate in [preferred, env_terminal].into_iter().flatten() {
+        if !candidate.trim().is_empty() && exists(candidate) {
+            return Some(candidate.to_string());
         }
     }
-
-    None
+    SUPPORTED_TERMINALS
+        .iter()
+        .find(|term| exists(term))
+        .map(|term| (*term).to_string())
 }
 
 /// Helper to check if a binary exists in $PATH.
@@ -58,121 +59,206 @@ pub fn which(binary: &str) -> Option<String> {
     None
 }
 
-/// Builds the interactive shell execution arguments for a given terminal.
-pub fn build_terminal_command(
-    terminal: &str,
-    shell_command: &str,
-    hold_open: bool,
-) -> (String, Vec<String>) {
-    let script = if hold_open {
-        format!(
-            "{}; printf '\\n\\x1b[90m[Process completed. Press Enter to exit]\\x1b[0m '; read -r _",
-            shell_command
-        )
-    } else {
-        shell_command.to_string()
-    };
+/// Runs its positional arguments, then waits for Enter so the window stays
+/// open on terminals without a hold flag.
+const HOLD_SCRIPT: &str = r#""$@"; s=$?; printf "\n[exit %s — press Enter]" "$s"; read -r _"#;
 
+/// Builds the terminal argv that runs `program args…` directly.
+///
+/// A pure builder: it returns `(terminal, args)` and knows nothing about how the
+/// caller wraps or executes it. The program and its arguments are appended as
+/// separate argv elements after the terminal's own "run this" flag, so a path
+/// with a space or an argument like `x;reboot.sh` stays exactly one argument and
+/// no shell sees it. Each terminal has its own template for that flag. `hold`
+/// keeps the window open after the program exits, for the terminals that have a
+/// flag for it; the others get a positional `sh -c` wrapper that waits for
+/// Enter (the program stays a separate argv element, `"$@"` expands it
+/// verbatim).
+pub fn terminal_argv(
+    terminal: &str,
+    program: &str,
+    args: &[String],
+    hold: bool,
+) -> (String, Vec<String>) {
     let term_name = Path::new(terminal)
         .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| terminal.into());
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| terminal.to_string());
 
-    let args: Vec<String> = match term_name.as_ref() {
-        "ghostty" => vec!["-e".into(), "bash".into(), "-c".into(), script],
-        "foot" => vec!["-e".into(), "bash".into(), "-c".into(), script],
-        "kitty" => vec!["--".into(), "bash".into(), "-c".into(), script],
-        "alacritty" => vec!["-e".into(), "bash".into(), "-c".into(), script],
-        "wezterm" => vec![
-            "start".into(),
-            "--".into(),
-            "bash".into(),
-            "-c".into(),
-            script,
-        ],
-        "gnome-terminal" => vec!["--".into(), "bash".into(), "-c".into(), script],
-        "konsole" => vec!["-e".into(), "bash".into(), "-c".into(), script],
-        _ => vec!["-e".into(), "bash".into(), "-c".into(), script],
-    };
+    let mut out: Vec<String> = Vec::new();
+    let mut native_hold = true;
+    let mut flag = |value: &str| out.push(value.to_string());
+    match term_name.as_str() {
+        "ghostty" => {
+            if hold {
+                flag("--wait-after-command=true");
+            }
+            flag("-e");
+        }
+        "foot" | "footclient" | "alacritty" | "konsole" => {
+            if hold {
+                flag("--hold");
+            }
+            flag("-e");
+        }
+        "xterm" => {
+            if hold {
+                flag("-hold");
+            }
+            flag("-e");
+        }
+        "kitty" => {
+            if hold {
+                flag("--hold");
+            }
+            flag("--");
+        }
+        "wezterm" => {
+            native_hold = false;
+            flag("start");
+            flag("--");
+        }
+        // These take the command after a bare `--`.
+        "gnome-terminal" | "kgx" | "ptyxis" => {
+            native_hold = false;
+            flag("--");
+        }
+        _ => {
+            native_hold = false;
+            flag("-e");
+        }
+    }
 
-    (terminal.to_string(), args)
-}
+    if hold && !native_hold {
+        out.extend(["sh", "-c", HOLD_SCRIPT, "zeshicast-hold"].map(String::from));
+    }
 
-/// Builds the terminal spawn for `shell_command` as a typed process command.
-///
-/// Deliberately does **not** spawn: the caller must route the command through
-/// the execution gateway (`crate::action::execute`) so the capability ceiling and the
-/// confirmation policy are enforced before anything starts.
-pub fn terminal_process_command(
-    shell_command: &str,
-    terminal_override: Option<&str>,
-    hold_open: bool,
-) -> crate::action::ProcessCommand {
-    let term = detect_terminal(terminal_override)
-        .or_else(|| terminal_override.map(ToString::to_string))
-        .unwrap_or_else(|| "xterm".to_string());
-    let (bin, args) = build_terminal_command(&term, shell_command, hold_open);
-    crate::action::ProcessCommand::new(bin, args)
+    out.push(program.to_string());
+    out.extend(args.iter().cloned());
+    (terminal.to_string(), out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn build_terminal_command_ghostty() {
-        let (bin, args) = build_terminal_command("ghostty", "htop", true);
-        assert_eq!(bin, "ghostty");
-        assert_eq!(args[0], "-e");
-        assert_eq!(args[1], "bash");
-        assert_eq!(args[2], "-c");
-        assert!(args[3].contains("htop"));
-        assert!(args[3].contains("Process completed"));
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
-    fn build_terminal_command_kitty() {
-        let (bin, args) = build_terminal_command("/usr/bin/kitty", "ls -la", false);
+    fn each_terminal_gets_its_own_template() {
+        let a = v(&["x"]);
+        let cases: &[(&str, &[&str])] = &[
+            ("foot", &["-e", "p", "x"]),
+            ("alacritty", &["-e", "p", "x"]),
+            ("konsole", &["-e", "p", "x"]),
+            ("xterm", &["-e", "p", "x"]),
+            ("ghostty", &["-e", "p", "x"]),
+            ("kitty", &["--", "p", "x"]),
+            ("wezterm", &["start", "--", "p", "x"]),
+            ("gnome-terminal", &["--", "p", "x"]),
+            ("kgx", &["--", "p", "x"]),
+            ("ptyxis", &["--", "p", "x"]),
+            ("unknown-term", &["-e", "p", "x"]),
+        ];
+        for (term, expected) in cases {
+            let (bin, args) = terminal_argv(term, "p", &a, false);
+            assert_eq!(&bin, term);
+            assert_eq!(args, v(expected), "{term}");
+        }
+    }
+
+    #[test]
+    fn terminals_without_a_hold_flag_get_the_positional_wrapper() {
+        let a = v(&["x;reboot.sh", "a b"]);
+        let wrapped = |lead: &[&str]| {
+            let mut e = v(lead);
+            e.extend(v(&["sh", "-c", HOLD_SCRIPT, "zeshicast-hold", "/my dir/p"]));
+            e.extend(a.clone());
+            e
+        };
+        for (term, lead) in [
+            ("wezterm", &["start", "--"][..]),
+            ("gnome-terminal", &["--"]),
+            ("kgx", &["--"]),
+            ("ptyxis", &["--"]),
+            ("mystery-term", &["-e"]),
+        ] {
+            let (_, args) = terminal_argv(term, "/my dir/p", &a, true);
+            assert_eq!(args, wrapped(lead), "{term}");
+            // Without hold the program is passed straight through.
+            let (_, plain) = terminal_argv(term, "p", &a, false);
+            assert_eq!(plain[plain.len() - 3], "p", "{term}");
+        }
+        // Terminals with a native flag are not wrapped.
+        assert!(
+            !terminal_argv("foot", "p", &a, true)
+                .1
+                .contains(&"sh".to_string())
+        );
+    }
+
+    #[test]
+    fn a_path_resolved_terminal_uses_its_basename_template() {
+        let (bin, args) = terminal_argv("/usr/bin/kitty", "htop", &[], false);
         assert_eq!(bin, "/usr/bin/kitty");
-        assert_eq!(args[0], "--");
-        assert_eq!(args[1], "bash");
-        assert_eq!(args[2], "-c");
-        assert_eq!(args[3], "ls -la");
+        assert_eq!(args, v(&["--", "htop"]));
     }
 
     #[test]
-    fn build_terminal_command_wezterm() {
-        let (bin, args) = build_terminal_command("wezterm", "cargo build", false);
-        assert_eq!(bin, "wezterm");
-        assert_eq!(args[0], "start");
-        assert_eq!(args[1], "--");
-        assert_eq!(args[2], "bash");
-        assert_eq!(args[3], "-c");
-        assert_eq!(args[4], "cargo build");
+    fn hold_flags_precede_the_program() {
+        assert_eq!(
+            terminal_argv("foot", "htop", &[], true).1,
+            v(&["--hold", "-e", "htop"])
+        );
+        assert_eq!(
+            terminal_argv("ghostty", "htop", &[], true).1,
+            v(&["--wait-after-command=true", "-e", "htop"])
+        );
+        assert_eq!(
+            terminal_argv("xterm", "htop", &[], true).1,
+            v(&["-hold", "-e", "htop"])
+        );
+    }
+
+    #[test]
+    fn awkward_arguments_stay_single_argv_elements() {
+        let (_, args) = terminal_argv(
+            "foot",
+            "/home/me/my tools/run it",
+            &v(&["x;reboot.sh", "a b"]),
+            false,
+        );
+        assert_eq!(
+            args,
+            v(&["-e", "/home/me/my tools/run it", "x;reboot.sh", "a b"])
+        );
+
+        let (_, args) = terminal_argv("foot", "sh", &v(&["-c", "a; b"]), false);
+        assert_eq!(args, v(&["-e", "sh", "-c", "a; b"]));
+    }
+
+    #[test]
+    fn detection_prefers_preference_then_env_then_known_terminals() {
+        let only = |names: &'static [&'static str]| move |b: &str| names.contains(&b);
+        assert_eq!(
+            detect_terminal_with(Some("kitty"), Some("foot"), only(&["kitty", "foot"])),
+            Some("kitty".to_string())
+        );
+        assert_eq!(
+            detect_terminal_with(Some("missing"), Some("foot"), only(&["kitty", "foot"])),
+            Some("foot".to_string())
+        );
+        assert_eq!(
+            detect_terminal_with(None, None, only(&["xterm", "kitty"])),
+            Some("kitty".to_string())
+        );
+        assert_eq!(detect_terminal_with(None, None, only(&[])), None);
     }
 
     #[test]
     fn which_finds_sh() {
         assert!(which("sh").is_some());
-    }
-
-    #[test]
-    fn the_action_string_stays_one_argument_for_the_terminal_shell() {
-        // The terminal needs a shell, so this one path really is `bash -c`. What
-        // matters is that the action arrives as a single argument: nothing of it
-        // is spliced into a larger line, and no quoting of ours can turn part of
-        // it into a second command.
-        let command = terminal_process_command("echo hi; rm -rf /tmp/x", Some("foot"), true);
-
-        assert_eq!(command.program, "foot");
-        assert_eq!(command.args[0], "-e");
-        assert_eq!(command.args[1], "bash");
-        assert_eq!(command.args[2], "-c");
-        assert!(
-            command.args[3].starts_with("echo hi; rm -rf /tmp/x"),
-            "the action must be the whole script, not a fragment of one: {}",
-            command.args[3]
-        );
-        assert_eq!(command.args.len(), 4, "no other argument may be added");
     }
 }

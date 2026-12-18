@@ -130,7 +130,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
 
     let copy = Button::with_label("Copy to clipboard");
     copy.add_css_class("ai-send-btn");
-    copy.add_css_class("ready");
+    copy.add_css_class("neutral");
     copy.set_hexpand(true);
     copy_row.append(&copy);
     right_panel.append(&copy_row);
@@ -171,7 +171,15 @@ pub fn set_clipboard_history_items(list: &ListBox, items: &[ClipboardSummary]) {
     }
 }
 
+thread_local! {
+    /// Image the detail pane is waiting for, so a slow decode of an entry that
+    /// is no longer selected cannot overwrite the current one.
+    static PREVIEW_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&ClipboardSummary>) {
+    PREVIEW_PATH.with(|current| *current.borrow_mut() = None);
     let Some(item) = item else {
         // An empty history is a state to explain, not a selection: no
         // selectable (and pre-selected) text, no kind badge, nothing to copy.
@@ -179,7 +187,7 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
         view.detail_image.set_visible(false);
         view.detail_preview.set_selectable(false);
         view.detail_preview
-            .set_text("Nothing copied yet. Text and images you copy appear here.");
+            .set_text("Nothing copied yet. Copied text and images appear here.");
         view.detail_kind.set_visible(false);
         view.detail_size.set_text("");
         view.detail_mime.set_text("");
@@ -203,17 +211,36 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
     if let Some(path) = crate::services::clipboard_store::validated_clipboard_image(&item.value) {
         view.detail_preview.set_visible(false);
         view.detail_image.set_visible(true);
-        match gtk::gdk::Texture::from_filename(&path) {
-            Ok(texture) => {
-                view.detail_image.set_paintable(Some(&texture));
-                view.detail_size
-                    .set_text(&format!("{}×{}", texture.width(), texture.height()));
-            }
-            Err(_) => {
-                view.detail_image.set_paintable(gtk::gdk::Paintable::NONE);
-                view.detail_size.set_text("missing");
-            }
-        }
+        // Decoded off the main thread; clear the old picture meanwhile and drop
+        // the result if the selection moved on before it arrived.
+        view.detail_image.set_paintable(gtk::gdk::Paintable::NONE);
+        view.detail_size.set_text("loading");
+        PREVIEW_PATH.with(|current| *current.borrow_mut() = Some(path.clone()));
+        let image = view.detail_image.clone();
+        let size = view.detail_size.clone();
+        let wanted = path.clone();
+        crate::ui::thumbnails::load_file_async(
+            path,
+            crate::ui::thumbnails::MAX_CLIPBOARD_IMAGE_BYTES,
+            true,
+            move |loaded| {
+                let still_selected = PREVIEW_PATH
+                    .with(|current| current.borrow().as_deref() == Some(wanted.as_path()));
+                if !still_selected {
+                    return;
+                }
+                match loaded {
+                    Some(loaded) => {
+                        image.set_paintable(Some(&loaded.texture));
+                        size.set_text(&format!(
+                            "{}×{}",
+                            loaded.source_size.0, loaded.source_size.1
+                        ));
+                    }
+                    None => size.set_text("missing"),
+                }
+            },
+        );
         return;
     }
 

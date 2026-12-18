@@ -20,6 +20,24 @@ pub(crate) struct AppEntry {
     icon_name: String,
     /// Where this entry was read from, for the `%k` field code.
     desktop_path: Option<String>,
+    /// `Terminal=true`: the app needs a terminal to run in.
+    terminal: bool,
+}
+
+/// What the host contributes to deciding whether a `.desktop` entry is listed.
+/// Injected so the rules are testable without the host's PATH and desktop.
+pub(crate) struct HostEnv<'a> {
+    /// `XDG_CURRENT_DESKTOP`, already split on `:`.
+    pub(crate) current_desktops: Vec<String>,
+    /// Whether a `TryExec` value names an executable file.
+    pub(crate) is_executable: &'a dyn Fn(&str) -> bool,
+}
+
+/// One `.desktop` file in precedence order (earlier wins) with its id.
+pub(crate) struct DesktopSource {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) content: String,
 }
 
 pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
@@ -46,49 +64,182 @@ pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
         dirs.push(flatpak_system);
     }
 
-    let mut seen = HashSet::new();
-    let mut apps = Vec::new();
-
+    let mut sources = Vec::new();
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
-                continue;
-            }
-            if let Some(app) = parse_desktop_file(&path) {
-                let key = app.name.to_lowercase();
-                if seen.insert(key) {
-                    apps.push(app);
-                }
-            }
-        }
+        collect_desktop_files(&dir, &dir, &mut sources);
     }
 
+    let current_desktops = env::var("XDG_CURRENT_DESKTOP")
+        .map(|value| split_list(&value, ':'))
+        .unwrap_or_default();
+    resolve_apps(
+        sources,
+        &HostEnv {
+            current_desktops,
+            is_executable: &executable_on_path,
+        },
+    )
+}
+
+/// Reads every `.desktop` file under `dir`, recursively, in directory order.
+/// The desktop-file id is the path relative to `root` with `/` turned into `-`.
+fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<DesktopSource>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    // A stable order keeps which duplicate wins within one directory the same
+    // from run to run.
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_desktop_files(root, &path, out);
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        out.push(DesktopSource {
+            id: desktop_file_id(relative),
+            path: path.display().to_string(),
+            content,
+        });
+    }
+}
+
+/// Desktop-file id: the path under `applications/` with `/` replaced by `-`.
+fn desktop_file_id(relative: &Path) -> String {
+    relative.to_string_lossy().replace('/', "-")
+}
+
+/// Applies the specification's listing rules to files given in precedence
+/// order. The first file with an id decides it, listed or not: a user's
+/// `Hidden=true` or `NoDisplay=true` copy masks the system entry of that id.
+pub(crate) fn resolve_apps(sources: Vec<DesktopSource>, host: &HostEnv<'_>) -> Vec<AppEntry> {
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for source in sources {
+        if !seen.insert(source.id) {
+            continue;
+        }
+        let Some(raw) = parse_desktop_raw(&source.content) else {
+            continue;
+        };
+        if !raw.is_listed(host) {
+            continue;
+        }
+        if let Some(mut app) = raw.into_entry() {
+            app.desktop_path = Some(source.path);
+            apps.push(app);
+        }
+    }
     apps
 }
 
-fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
-    let mut entry = parse_desktop_content(&fs::read_to_string(path).ok()?)?;
-    entry.desktop_path = Some(path.display().to_string());
-    Some(entry)
+fn executable_on_path(binary: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |path: &Path| {
+        fs::metadata(path)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if binary.contains('/') {
+        return is_exec(Path::new(binary));
+    }
+    env::var_os("PATH")
+        .map(|path| env::split_paths(&path).any(|dir| is_exec(&dir.join(binary))))
+        .unwrap_or(false)
 }
 
-pub(crate) fn parse_desktop_content(content: &str) -> Option<AppEntry> {
-    let mut name = None;
-    let mut exec = None;
-    let mut exec_raw = None;
-    let mut comment = None;
-    let mut icon = None;
-    let mut no_display = false;
-    let mut hidden = false;
+fn split_list(value: &str, separator: char) -> Vec<String> {
+    value
+        .split(separator)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The `[Desktop Entry]` keys that decide listing and launching.
+#[derive(Debug, Default)]
+struct RawDesktop {
+    name: Option<String>,
+    exec: Option<String>,
+    comment: Option<String>,
+    icon: Option<String>,
+    no_display: bool,
+    hidden: bool,
+    terminal: bool,
+    try_exec: Option<String>,
+    only_show_in: Vec<String>,
+    not_show_in: Vec<String>,
+}
+
+impl RawDesktop {
+    fn is_listed(&self, host: &HostEnv<'_>) -> bool {
+        if self.no_display || self.hidden {
+            return false;
+        }
+        let on_desktop = |list: &[String]| {
+            list.iter()
+                .any(|name| host.current_desktops.iter().any(|current| current == name))
+        };
+        if !self.only_show_in.is_empty() && !on_desktop(&self.only_show_in) {
+            return false;
+        }
+        if on_desktop(&self.not_show_in) {
+            return false;
+        }
+        match self.try_exec.as_deref() {
+            Some(binary) if !binary.is_empty() => (host.is_executable)(binary),
+            _ => true,
+        }
+    }
+
+    fn into_entry(self) -> Option<AppEntry> {
+        let exec_raw = self.exec?;
+        let exec = clean_desktop_exec(&exec_raw);
+        let icon_name = self
+            .icon
+            .unwrap_or_else(|| "application-x-executable-symbolic".to_string());
+        let exec_name = exec
+            .split_whitespace()
+            .next()
+            .map(|bin| {
+                Path::new(bin)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(bin)
+                    .to_string()
+            })
+            .unwrap_or_default();
+
+        Some(AppEntry {
+            name: self.name?,
+            exec,
+            exec_raw,
+            exec_name,
+            comment: self.comment,
+            icon_name,
+            desktop_path: None,
+            terminal: self.terminal,
+        })
+    }
+}
+
+fn parse_desktop_raw(content: &str) -> Option<RawDesktop> {
+    let mut raw = RawDesktop::default();
     // Only the `[Desktop Entry]` group describes the app itself. Later
     // `[Desktop Action …]` groups carry their own Name=/Exec= which must not
     // overwrite the app's (otherwise e.g. LibreWolf becomes "Profile Manager").
     let mut in_desktop_entry = false;
+    let mut found_group = false;
 
     for line in content.lines().map(str::trim) {
         if line.starts_with('#') || line.is_empty() {
@@ -96,53 +247,44 @@ pub(crate) fn parse_desktop_content(content: &str) -> Option<AppEntry> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             in_desktop_entry = line == "[Desktop Entry]";
+            found_group |= in_desktop_entry;
             continue;
         }
         if !in_desktop_entry {
             continue;
         }
-        if let Some(value) = line.strip_prefix("Name=") {
-            name = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("Exec=") {
-            exec = Some(clean_desktop_exec(value));
-            exec_raw = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("Comment=") {
-            comment = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("Icon=") {
-            icon = Some(value.to_string());
-        } else if line == "NoDisplay=true" {
-            no_display = true;
-        } else if line == "Hidden=true" {
-            hidden = true;
+        // Whitespace around `=` is tolerated even though the specification
+        // does not write it: real files have `Name = Foo`.
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key {
+            "Name" => raw.name = Some(value.to_string()),
+            "Exec" => raw.exec = Some(value.to_string()),
+            "Comment" => raw.comment = Some(value.to_string()),
+            "Icon" => raw.icon = Some(value.to_string()),
+            "NoDisplay" => raw.no_display = value == "true",
+            "Hidden" => raw.hidden = value == "true",
+            "Terminal" => raw.terminal = value == "true",
+            "TryExec" => raw.try_exec = Some(value.to_string()),
+            "OnlyShowIn" => raw.only_show_in = split_list(value, ';'),
+            "NotShowIn" => raw.not_show_in = split_list(value, ';'),
+            _ => {}
         }
     }
+    found_group.then_some(raw)
+}
 
-    if no_display || hidden {
+#[cfg(test)]
+/// A single entry parsed on its own, ignoring host-dependent rules
+/// (`TryExec`, `OnlyShowIn`/`NotShowIn`); `Hidden`/`NoDisplay` still hide it.
+pub(crate) fn parse_desktop_content(content: &str) -> Option<AppEntry> {
+    let raw = parse_desktop_raw(content)?;
+    if raw.no_display || raw.hidden {
         return None;
     }
-
-    let icon_name = icon.unwrap_or_else(|| "application-x-executable-symbolic".to_string());
-    let exec_name = exec
-        .as_deref()
-        .and_then(|e| e.split_whitespace().next())
-        .map(|bin| {
-            Path::new(bin)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(bin)
-                .to_string()
-        })
-        .unwrap_or_default();
-
-    Some(AppEntry {
-        name: name?,
-        exec: exec?,
-        exec_raw: exec_raw?,
-        exec_name,
-        comment,
-        icon_name,
-        desktop_path: None,
-    })
+    raw.into_entry()
 }
 
 /// Program and arguments from a `.desktop` `Exec` value (P4.2).
@@ -280,7 +422,35 @@ pub(crate) fn clean_desktop_exec(exec: &str) -> String {
         .join(" ")
 }
 
-pub(crate) fn search_apps(apps: &[AppEntry], query: &str) -> Vec<Action> {
+/// The terminal for `Terminal=true` apps, found on first use: scanning PATH is
+/// wasted work on the many searches that match no such app.
+pub(crate) struct TerminalPick<'a> {
+    preferred: Option<&'a str>,
+    resolved: std::cell::OnceCell<String>,
+}
+
+impl<'a> TerminalPick<'a> {
+    pub(crate) fn new(preferred: Option<&'a str>) -> Self {
+        Self {
+            preferred,
+            resolved: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> &str {
+        self.resolved.get_or_init(|| {
+            crate::services::terminal::detect_terminal(self.preferred)
+                .or_else(|| self.preferred.map(ToString::to_string))
+                .unwrap_or_else(|| "xterm".to_string())
+        })
+    }
+}
+
+pub(crate) fn search_apps(
+    apps: &[AppEntry],
+    query: &str,
+    terminal: &TerminalPick<'_>,
+) -> Vec<Action> {
     apps.iter()
         .filter_map(|app| {
             let haystack = {
@@ -299,12 +469,12 @@ pub(crate) fn search_apps(apps: &[AppEntry], query: &str) -> Vec<Action> {
             // turned an exact name into a mere prefix (361 instead of 500),
             // so a file with the same name outranked the app (Q6.2).
             let score = fuzzy_score(&haystack, query).max(fuzzy_score(&app.name, query))?;
-            Some(app_action(app, score + 100))
+            Some(app_action(app, score + 100, terminal))
         })
         .collect()
 }
 
-pub(crate) fn app_action(app: &AppEntry, score: i32) -> Action {
+pub(crate) fn app_action(app: &AppEntry, score: i32, terminal: &TerminalPick<'_>) -> Action {
     // P4.2: the app's own argv, not its `Exec` line handed to a shell. `sh -c`
     // made every quoted argument and every `%`-code a place where a `.desktop`
     // file's contents could become a second command.
@@ -314,18 +484,46 @@ pub(crate) fn app_action(app: &AppEntry, score: i32) -> Action {
         Some(app.icon_name.as_str()),
         app.desktop_path.as_deref(),
     ) {
-        Some((program, args)) => ActionKind::Command(ProcessCommand::new(program, args)),
+        Some((program, args)) => {
+            let command = ProcessCommand::new(program, args);
+            ActionKind::Command(if app.terminal {
+                command.in_terminal(terminal.get(), false)
+            } else {
+                command
+            })
+        }
         None => ActionKind::None,
     };
 
-    Action::new("App", &app.name, kind, score)
-        .with_subtitle(
-            app.comment
-                .as_deref()
-                .filter(|comment| !comment.trim().is_empty())
-                .unwrap_or(&app.exec),
-        )
-        .with_icon(&app.icon_name)
+    let detail = app
+        .comment
+        .as_deref()
+        .filter(|comment| !comment.trim().is_empty())
+        .unwrap_or(&app.exec);
+    // Pins, aliases and the fallback usage key are `App:<title>`, and stored
+    // ones must keep matching, so the identity is left alone; the packaging
+    // marker in the subtitle is what tells a Flatpak copy from the native one.
+    let subtitle = match packaging_label(app.desktop_path.as_deref()) {
+        Some(label) => format!("{label} · {detail}"),
+        None => detail.to_string(),
+    };
+    let mut action = Action::new("App", &app.name, kind, score)
+        .with_subtitle(subtitle)
+        .with_icon(&app.icon_name);
+    action.runs_in_terminal = app.terminal;
+    action
+}
+
+/// "Flatpak" or "Snap" when the `.desktop` file comes from that packaging.
+fn packaging_label(desktop_path: Option<&str>) -> Option<&'static str> {
+    let path = desktop_path?;
+    if path.contains("/flatpak/exports/") {
+        Some("Flatpak")
+    } else if path.contains("/snapd/desktop/") {
+        Some("Snap")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +564,7 @@ mod tests {
             comment: None,
             icon_name: "icon".to_string(),
             desktop_path: Some("/usr/share/applications/app.desktop".to_string()),
+            terminal: false,
         }
     }
 
@@ -456,7 +655,7 @@ mod tests {
     fn an_app_action_carries_argv_instead_of_a_shell_line() {
         // The regression: this used to be `ActionKind::Launch(exec)`, which ran
         // the whole `Exec` value through `sh -c`.
-        let action = app_action(&app("App", "app --flag %U"), 100);
+        let action = app_action(&app("App", "app --flag %U"), 100, &TerminalPick::new(None));
 
         match action.kind {
             ActionKind::Command(command) => {
@@ -471,7 +670,202 @@ mod tests {
     fn an_exec_without_a_program_does_not_become_a_shell_command() {
         // `Exec=%U` names no program at all: there is nothing to run, and
         // inventing a shell line here is exactly what this change removed.
-        let action = app_action(&app("App", "%U"), 100);
+        let action = app_action(&app("App", "%U"), 100, &TerminalPick::new(None));
         assert!(matches!(action.kind, ActionKind::None));
+    }
+
+    fn src(id: &str, content: &str) -> DesktopSource {
+        DesktopSource {
+            id: id.to_string(),
+            path: format!("/apps/{id}"),
+            content: content.to_string(),
+        }
+    }
+
+    fn entry(name: &str, extra: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name}\n{extra}")
+    }
+
+    fn resolve(sources: Vec<DesktopSource>, desktops: &[&str], on_path: &[&str]) -> Vec<String> {
+        let on_path: Vec<String> = on_path.iter().map(|s| (*s).to_string()).collect();
+        let is_executable = move |bin: &str| on_path.iter().any(|p| p == bin);
+        let host = HostEnv {
+            current_desktops: desktops.iter().map(|s| (*s).to_string()).collect(),
+            is_executable: &is_executable,
+        };
+        resolve_apps(sources, &host)
+            .into_iter()
+            .map(|app| app.name)
+            .collect()
+    }
+
+    #[test]
+    fn desktop_file_ids_replace_slashes() {
+        assert_eq!(
+            desktop_file_id(Path::new("kde/org.kde.app.desktop")),
+            "kde-org.kde.app.desktop"
+        );
+        assert_eq!(desktop_file_id(Path::new("a.desktop")), "a.desktop");
+    }
+
+    #[test]
+    fn the_first_file_with_an_id_wins() {
+        let names = resolve(
+            vec![
+                src("a.desktop", &entry("User A", "")),
+                src("a.desktop", &entry("System A", "")),
+                src("b.desktop", &entry("Same Name", "")),
+                src("c.desktop", &entry("Same Name", "")),
+            ],
+            &[],
+            &[],
+        );
+        // Same id dedupes; different ids with equal names are different apps.
+        assert_eq!(names, vec!["User A", "Same Name", "Same Name"]);
+    }
+
+    #[test]
+    fn a_masking_override_hides_the_system_entry() {
+        for mask in ["Hidden=true\n", "NoDisplay=true\n"] {
+            let names = resolve(
+                vec![
+                    src("x.desktop", &entry("User X", mask)),
+                    src("x.desktop", &entry("System X", "")),
+                    src("y.desktop", &entry("Y", "")),
+                ],
+                &[],
+                &[],
+            );
+            assert_eq!(names, vec!["Y"], "{mask}");
+        }
+    }
+
+    #[test]
+    fn try_exec_must_be_found() {
+        let files = || {
+            vec![
+                src("a.desktop", &entry("Has", "TryExec=present\n")),
+                src("b.desktop", &entry("Lacks", "TryExec=absent\n")),
+                src("c.desktop", &entry("None", "")),
+            ]
+        };
+        assert_eq!(resolve(files(), &[], &["present"]), vec!["Has", "None"]);
+    }
+
+    #[test]
+    fn only_show_in_and_not_show_in_follow_the_current_desktop() {
+        let files = || {
+            vec![
+                src("a.desktop", &entry("OnlyGnome", "OnlyShowIn=GNOME;KDE;\n")),
+                src("b.desktop", &entry("NotNiri", "NotShowIn=niri;\n")),
+                src("c.desktop", &entry("Plain", "")),
+            ]
+        };
+        assert_eq!(resolve(files(), &["niri"], &[]), vec!["Plain"]);
+        // XDG_CURRENT_DESKTOP is a list: any match counts.
+        assert_eq!(
+            resolve(files(), &["ubuntu", "GNOME"], &[]),
+            vec!["OnlyGnome", "NotNiri", "Plain"]
+        );
+        assert_eq!(resolve(files(), &["sway"], &[]), vec!["NotNiri", "Plain"]);
+    }
+
+    #[test]
+    fn spaces_around_equals_are_tolerated_and_localized_keys_ignored() {
+        let app = parse_desktop_content(
+            "[Desktop Entry]\nName = Foo\nName[ru] = Фу\nExec = foo --bar\nIcon = foo-icon\n",
+        )
+        .expect("parses");
+        assert_eq!(app.name, "Foo");
+        assert_eq!(app.exec_raw, "foo --bar");
+        assert_eq!(app.icon_name, "foo-icon");
+    }
+
+    #[test]
+    fn same_named_flatpak_and_native_apps_are_told_apart_by_subtitle() {
+        let pick = TerminalPick::new(Some("foot"));
+        let mut native = app("Firefox", "firefox");
+        native.desktop_path = Some("/usr/share/applications/firefox.desktop".to_string());
+        let mut flatpak = app("Firefox", "flatpak run org.mozilla.firefox");
+        flatpak.desktop_path = Some(
+            "/var/lib/flatpak/exports/share/applications/org.mozilla.firefox.desktop".to_string(),
+        );
+        let native = app_action(&native, 1, &pick);
+        let flatpak = app_action(&flatpak, 1, &pick);
+        assert!(flatpak.subtitle.starts_with("Flatpak · "));
+        assert!(!native.subtitle.contains("Flatpak"));
+        assert_ne!(native.subtitle, flatpak.subtitle);
+    }
+
+    #[test]
+    fn a_terminal_app_is_marked_as_running_in_a_terminal() {
+        let pick = TerminalPick::new(Some("foot"));
+        assert!(app_action(&terminal_app("htop"), 1, &pick).runs_in_terminal);
+        assert!(!app_action(&app("Firefox", "firefox"), 1, &pick).runs_in_terminal);
+    }
+
+    #[test]
+    fn terminal_true_is_parsed() {
+        let app = parse_desktop_content(&entry("htop", "Terminal=true\n")).unwrap();
+        assert!(app.terminal);
+        let app = parse_desktop_content(&entry("gui", "Terminal=false\n")).unwrap();
+        assert!(!app.terminal);
+    }
+
+    fn terminal_app(exec: &str) -> AppEntry {
+        AppEntry {
+            terminal: true,
+            ..app("htop", exec)
+        }
+    }
+
+    fn command_of(action: Action) -> ProcessCommand {
+        match action.kind {
+            ActionKind::Command(command) => command,
+            other => panic!("expected a command, got {other:?}"),
+        }
+    }
+
+    fn pick(terminal: &str) -> TerminalPick<'_> {
+        TerminalPick::new(Some(terminal))
+    }
+
+    #[test]
+    fn a_terminal_app_launches_through_the_terminal() {
+        // `foot` may not be installed on the host; `kitty` resolution falls
+        // back to the preferred name, so the template is still checked.
+        let pick = TerminalPick {
+            preferred: None,
+            resolved: std::cell::OnceCell::from("foot".to_string()),
+        };
+        let command = command_of(app_action(&terminal_app("htop"), 1, &pick));
+        assert_eq!(command.program, "foot");
+        assert_eq!(command.args, vec!["-e", "htop"]);
+    }
+
+    #[test]
+    fn terminal_launch_keeps_awkward_exec_arguments_intact() {
+        let pick = TerminalPick {
+            preferred: None,
+            resolved: std::cell::OnceCell::from("foot".to_string()),
+        };
+        let command = command_of(app_action(
+            &terminal_app("\"/opt/my tools/run it\" x;reboot.sh"),
+            1,
+            &pick,
+        ));
+        assert_eq!(
+            command.args,
+            vec!["-e", "/opt/my tools/run it", "x;reboot.sh"]
+        );
+
+        let command = command_of(app_action(&terminal_app("sh -c \"a; b\""), 1, &pick));
+        assert_eq!(command.args, vec!["-e", "sh", "-c", "a; b"]);
+    }
+
+    #[test]
+    fn a_gui_app_is_not_wrapped() {
+        let command = command_of(app_action(&app("App", "app"), 1, &pick("foot")));
+        assert_eq!(command.program, "app");
     }
 }

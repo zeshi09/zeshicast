@@ -113,26 +113,48 @@ impl BrightnessRequest {
     }
 }
 
-/// Apply `request` to the preferred backlight; the new state on success.
+/// The `SetBrightness(subsystem, name, value)` arguments for logind.
 #[cfg(feature = "desktop")]
-pub fn apply(request: BrightnessRequest) -> Result<Backlight, String> {
+fn set_brightness_args(backlight: &Backlight, value: u32) -> glib::Variant {
     use glib::variant::ToVariant;
+    ("backlight", backlight.name.as_str(), value).to_variant()
+}
+
+/// Apply `request` to the preferred backlight and hand the new state (or the
+/// reason it failed) to `on_done`, without blocking the main loop on logind.
+/// Must run on the thread that drives the default main context (the GTK
+/// main thread); `on_done` runs there too. The app is held until logind
+/// answered (M2), so a process without a daemon does not end with the call
+/// still in flight.
+#[cfg(feature = "desktop")]
+pub fn apply(
+    request: BrightnessRequest,
+    on_done: impl FnOnce(Result<Backlight, String>) + 'static,
+) {
+    super::app_hold::spawn_held(gio::Application::default(), async move {
+        on_done(apply_async(request).await)
+    });
+}
+
+#[cfg(feature = "desktop")]
+async fn apply_async(request: BrightnessRequest) -> Result<Backlight, String> {
     let root = Path::new("/sys/class/backlight");
     let backlight = find_backlight(root).ok_or("no backlight in /sys/class/backlight")?;
     let value = request.target(&backlight);
-    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
+    let bus = gio::bus_get_future(gio::BusType::System)
+        .await
         .map_err(|error| format!("no system bus: {error}"))?;
-    bus.call_sync(
+    bus.call_future(
         Some("org.freedesktop.login1"),
         "/org/freedesktop/login1/session/auto",
         "org.freedesktop.login1.Session",
         "SetBrightness",
-        Some(&("backlight", backlight.name.as_str(), value).to_variant()),
+        Some(&set_brightness_args(&backlight, value)),
         None,
         gio::DBusCallFlags::NONE,
         1000,
-        gio::Cancellable::NONE,
     )
+    .await
     .map_err(|error| format!("logind refused the brightness: {error}"))?;
     Ok(Backlight {
         brightness: value,
@@ -203,6 +225,21 @@ mod tests {
             find_backlight(none.path()),
             None,
             "max 0 is not a backlight"
+        );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn logind_gets_subsystem_name_and_raw_value() {
+        let panel = Backlight {
+            name: "intel_backlight".to_string(),
+            path: PathBuf::new(),
+            brightness: 1,
+            max: 100,
+        };
+        assert_eq!(
+            set_brightness_args(&panel, 42).get::<(String, String, u32)>(),
+            Some(("backlight".into(), "intel_backlight".into(), 42))
         );
     }
 

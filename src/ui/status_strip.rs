@@ -94,8 +94,14 @@ impl StatusStrip {
         strip
     }
 
-    pub fn widget(&self) -> &GtkBox {
-        &self.root
+    /// Append the strip to `parent`, keeping the root box private.
+    pub fn attach_to(&self, parent: &impl IsA<GtkBox>) {
+        parent.as_ref().append(&self.root);
+    }
+
+    /// Show or hide the whole strip (the `show_status_strip` preference).
+    pub fn set_shown(&self, shown: bool) {
+        self.root.set_visible(shown);
     }
 
     pub fn set_items(&self, items: &[String]) {
@@ -133,14 +139,26 @@ impl StatusStrip {
     }
 
     /// The time is right in the first frame after showing (L1): redraw on
-    /// map, then on each minute boundary rather than on a free-running
-    /// second that skips while hidden.
+    /// map, then on each minute boundary while mapped. Unmapping cancels the
+    /// pending tick (R4.7), so a hidden palette does not wake the main loop.
     fn start_clock(&self) {
+        let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         {
             let strip = self.clone();
-            self.root.connect_map(move |_| strip.refresh());
+            let timer = Rc::clone(&timer);
+            self.root.connect_map(move |_| {
+                strip.refresh();
+                schedule_minute_tick(strip.clone(), Rc::clone(&timer));
+            });
         }
-        schedule_minute_tick(self.clone());
+        {
+            let timer = Rc::clone(&timer);
+            self.root.connect_unmap(move |_| {
+                if let Some(id) = timer.borrow_mut().take() {
+                    id.remove();
+                }
+            });
+        }
     }
 
     pub fn set_network_snapshot(&self, snapshot: &NetworkSnapshot) {
@@ -317,14 +335,17 @@ fn ms_until_next_minute(now: chrono::DateTime<Local>) -> u64 {
     60_000 - into_minute + 50
 }
 
-fn schedule_minute_tick(strip: StatusStrip) {
+fn schedule_minute_tick(strip: StatusStrip, timer: Rc<RefCell<Option<glib::SourceId>>>) {
     let delay = ms_until_next_minute(Local::now());
-    glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+    let pending = Rc::clone(&timer);
+    let id = glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+        pending.borrow_mut().take();
         if !crate::ui::hidden() {
             strip.refresh();
         }
-        schedule_minute_tick(strip);
+        schedule_minute_tick(strip, Rc::clone(&pending));
     });
+    *timer.borrow_mut() = Some(id);
 }
 
 #[cfg(test)]

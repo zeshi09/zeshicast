@@ -1,6 +1,257 @@
-use crate::services::network::{NetworkInterfaceSnapshot, NetworkSnapshot};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::services::network::{NetworkInterfaceSnapshot, NetworkSnapshot, WifiNetworkSnapshot};
+use gtk::gdk;
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{Box as GtkBox, Button, Label, ListBox, Orientation};
+use gtk::{
+    ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey, Label, ListBox,
+    Orientation,
+};
+
+/// R3.4: an in-flight Wi-Fi operation, shown as "Connecting…" / "Disconnecting…"
+/// on the row and used by wifi_intent to decide what Enter does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiPendingKind {
+    Connecting,
+    Disconnecting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiPending {
+    pub ssid: String,
+    pub kind: WifiPendingKind,
+}
+
+/// What activating a Wi-Fi row should do, decided from the snapshot model
+/// (active, saved, security) and the pending operation — never from a CSS
+/// class (R3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WifiIntent {
+    Connecting { ssid: String },
+    Disconnecting { ssid: String },
+    ConfirmDisconnect { ssid: String },
+    ConnectSaved { ssid: String },
+    AskPassword { ssid: String },
+    ConnectOpen { ssid: String },
+}
+
+pub fn wifi_intent(network: &WifiNetworkSnapshot, pending: Option<&WifiPending>) -> WifiIntent {
+    if let Some(pending) = pending
+        && pending.ssid == network.ssid
+    {
+        let ssid = network.ssid.clone();
+        return match pending.kind {
+            WifiPendingKind::Connecting => WifiIntent::Connecting { ssid },
+            WifiPendingKind::Disconnecting => WifiIntent::Disconnecting { ssid },
+        };
+    }
+    let ssid = network.ssid.clone();
+    if network.active {
+        WifiIntent::ConfirmDisconnect { ssid }
+    } else if network.saved {
+        WifiIntent::ConnectSaved { ssid }
+    } else if network.security.is_some() {
+        WifiIntent::AskPassword { ssid }
+    } else {
+        WifiIntent::ConnectOpen { ssid }
+    }
+}
+
+thread_local! {
+    static PENDING: RefCell<Option<WifiPending>> = const { RefCell::new(None) };
+    /// The network list currently on screen, so a finished operation can
+    /// repaint its row without waiting for the poller.
+    static NETWORK_LIST: RefCell<Option<glib::WeakRef<ListBox>>> = const { RefCell::new(None) };
+}
+
+pub fn wifi_pending() -> Option<WifiPending> {
+    PENDING.with(|pending| pending.borrow().clone())
+}
+
+fn set_wifi_pending(pending: Option<WifiPending>) {
+    PENDING.with(|slot| *slot.borrow_mut() = pending);
+    repaint_network_list();
+}
+
+fn repaint_network_list() {
+    let list = NETWORK_LIST.with(|slot| slot.borrow().as_ref().and_then(glib::WeakRef::upgrade));
+    let Some(list) = list else {
+        return;
+    };
+    // A state change repaints the same rows; keep the user's selection where it
+    // was instead of jumping back to the first row.
+    let selected = list.selected_row().map(|row| row.widget_name());
+    let snapshot = crate::services::poll_cache::cached_network_snapshot();
+    set_network_snapshot(&list, &snapshot);
+    if let Some(name) = selected {
+        let mut index = 0;
+        while let Some(row) = list.row_at_index(index) {
+            if row.widget_name() == name {
+                list.select_row(Some(&row));
+                break;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// R3.4: connects in the background and reports through a toast. The password
+/// is moved into the worker and never logged or passed in argv.
+pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
+    let ssid = ssid.to_string();
+    set_wifi_pending(Some(WifiPending {
+        ssid: ssid.clone(),
+        kind: WifiPendingKind::Connecting,
+    }));
+    let password = password.map(str::to_string);
+    let worker_ssid = ssid.clone();
+    std::thread::spawn(move || {
+        let result = crate::services::network::connect_wifi(&worker_ssid, password.as_deref());
+        glib::idle_add_once(move || {
+            set_wifi_pending(None);
+            match result {
+                Ok(()) => {
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Success,
+                        &format!("✓ Connected to {ssid}"),
+                    );
+                    crate::services::poll_cache::mark_dirty(
+                        crate::services::poll_cache::Dirty::Network,
+                    );
+                }
+                Err(reason) => {
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Error,
+                        &format!("Could not connect to {ssid}: {reason}"),
+                    );
+                }
+            }
+        });
+    });
+}
+
+pub fn start_wifi_disconnect(ssid: &str) {
+    let ssid = ssid.to_string();
+    set_wifi_pending(Some(WifiPending {
+        ssid: ssid.clone(),
+        kind: WifiPendingKind::Disconnecting,
+    }));
+    let worker_ssid = ssid.clone();
+    std::thread::spawn(move || {
+        let result = crate::services::network::disconnect_wifi(&worker_ssid);
+        glib::idle_add_once(move || {
+            set_wifi_pending(None);
+            match result {
+                Ok(()) => {
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Success,
+                        &format!("✓ Disconnected from {ssid}"),
+                    );
+                    crate::services::poll_cache::mark_dirty(
+                        crate::services::poll_cache::Dirty::Network,
+                    );
+                }
+                Err(reason) => {
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Error,
+                        &format!("Could not disconnect from {ssid}: {reason}"),
+                    );
+                }
+            }
+        });
+    });
+}
+
+/// R3.4: form panel for a secured network without a saved profile. The entry
+/// is a password field; the value is only passed on to on_submit.
+pub fn show_wifi_password_panel<F>(parent: &ApplicationWindow, ssid: &str, on_submit: F)
+where
+    F: Fn(String) + 'static,
+{
+    let title = format!("Connect to {ssid}");
+    let Some(panel) = crate::ui::action_panel(parent, &title, 420, 180) else {
+        return;
+    };
+    let root = crate::ui::panel_root(10, 12);
+    root.append(&crate::ui::panel_title(&title));
+
+    let entry = Entry::builder()
+        .placeholder_text("Password")
+        .visibility(false)
+        .input_purpose(gtk::InputPurpose::Password)
+        .hexpand(true)
+        .build();
+    entry.add_css_class("search-entry");
+    root.append(&entry);
+
+    let error = crate::ui::panels::panel_error_label();
+    root.append(&error);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = Button::with_label("Cancel");
+    let connect = Button::with_label("Connect");
+    connect.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&connect);
+    root.append(&buttons);
+    panel.set_child(Some(&root));
+
+    let on_submit: Rc<dyn Fn(String)> = Rc::new(on_submit);
+    let submit: Rc<dyn Fn()> = {
+        let panel = panel.clone();
+        let entry = entry.clone();
+        let error = error.clone();
+        let on_submit = Rc::clone(&on_submit);
+        Rc::new(move || {
+            let value = entry.text().to_string();
+            if value.is_empty() {
+                crate::ui::panels::show_panel_error(&error, "Enter the password");
+                return;
+            }
+            on_submit(value);
+            panel.close();
+        })
+    };
+    {
+        let submit = Rc::clone(&submit);
+        connect.connect_clicked(move |_| submit());
+    }
+    {
+        let submit = Rc::clone(&submit);
+        entry.connect_activate(move |_| submit());
+    }
+    {
+        let panel = panel.clone();
+        cancel.connect_clicked(move |_| panel.close());
+    }
+    {
+        let panel_keys = panel.clone();
+        let submit = Rc::clone(&submit);
+        let key_controller = EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        key_controller.connect_key_pressed(move |_, key, _, _| match key {
+            gdk::Key::Escape => {
+                panel_keys.close();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                submit();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        panel.add_controller(key_controller);
+    }
+    entry.grab_focus();
+    panel.present();
+}
 
 #[derive(Clone)]
 pub struct NetworkView {
@@ -45,6 +296,8 @@ pub fn network_view(snapshot: &NetworkSnapshot) -> NetworkView {
 }
 
 pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
+    NETWORK_LIST.with(|slot| *slot.borrow_mut() = Some(list.downgrade()));
+    let pending = wifi_pending();
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
@@ -101,7 +354,17 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         let subtitle = Label::new(None);
         subtitle.set_xalign(0.0);
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        if network.active {
+        // R3.4: the row's state comes from the model (pending operation, then
+        // active), never from a CSS class.
+        let pending_here = pending.as_ref().filter(|p| p.ssid == network.ssid);
+        if let Some(pending) = pending_here {
+            let label = match pending.kind {
+                WifiPendingKind::Connecting => "Connecting…",
+                WifiPendingKind::Disconnecting => "Disconnecting…",
+            };
+            subtitle.set_text(label);
+            subtitle.add_css_class("network-status-connecting");
+        } else if network.active {
             subtitle.set_text(&format!("Connected  ·  {sig}%"));
             subtitle.add_css_class("network-status-connected");
         } else {
@@ -124,6 +387,7 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         } else {
             "network-connect-btn"
         });
+        btn.set_sensitive(pending_here.is_none());
         btn.set_valign(gtk::Align::Center);
         let row_weak = row.downgrade();
         btn.connect_clicked(move |_| {
@@ -269,4 +533,83 @@ fn signal_bars(signal_percent: u32) -> GtkBox {
         container.append(&bar);
     }
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(active: bool, saved: bool, security: Option<&str>) -> WifiNetworkSnapshot {
+        WifiNetworkSnapshot {
+            ssid: "Home".to_string(),
+            signal_percent: Some(80),
+            security: security.map(str::to_string),
+            active,
+            saved,
+        }
+    }
+
+    #[test]
+    fn wifi_intent_asks_only_for_a_secured_network_without_a_profile() {
+        assert_eq!(
+            wifi_intent(&network(false, false, Some("WPA2")), None),
+            WifiIntent::AskPassword {
+                ssid: "Home".to_string()
+            }
+        );
+        assert_eq!(
+            wifi_intent(&network(false, true, Some("WPA2")), None),
+            WifiIntent::ConnectSaved {
+                ssid: "Home".to_string()
+            }
+        );
+        assert_eq!(
+            wifi_intent(&network(false, false, None), None),
+            WifiIntent::ConnectOpen {
+                ssid: "Home".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn wifi_intent_confirms_before_disconnecting_an_active_network() {
+        assert_eq!(
+            wifi_intent(&network(true, true, Some("WPA2")), None),
+            WifiIntent::ConfirmDisconnect {
+                ssid: "Home".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn wifi_intent_reports_an_in_flight_operation_for_that_row_only() {
+        let connecting = WifiPending {
+            ssid: "Home".to_string(),
+            kind: WifiPendingKind::Connecting,
+        };
+        assert_eq!(
+            wifi_intent(&network(false, true, Some("WPA2")), Some(&connecting)),
+            WifiIntent::Connecting {
+                ssid: "Home".to_string()
+            }
+        );
+        let disconnecting = WifiPending {
+            ssid: "Home".to_string(),
+            kind: WifiPendingKind::Disconnecting,
+        };
+        assert_eq!(
+            wifi_intent(&network(true, true, Some("WPA2")), Some(&disconnecting)),
+            WifiIntent::Disconnecting {
+                ssid: "Home".to_string()
+            }
+        );
+        let mut other = network(false, true, Some("WPA2"));
+        other.ssid = "Cafe".to_string();
+        assert_eq!(
+            wifi_intent(&other, Some(&connecting)),
+            WifiIntent::ConnectSaved {
+                ssid: "Cafe".to_string()
+            }
+        );
+    }
 }

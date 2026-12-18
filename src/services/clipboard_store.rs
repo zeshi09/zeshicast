@@ -2,9 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::home_dir;
-use crate::search::clipboard::MAX_CLIPBOARD_ENTRIES;
+
+/// How many text entries the clipboard history keeps.
+pub(crate) const MAX_CLIPBOARD_ENTRIES: usize = 100;
 
 /// Sentinel prefix marking a clipboard history entry as an image. The rest of
 /// the stored value is the path to the cached PNG. The leading SOH control char
@@ -113,6 +116,17 @@ fn is_png_file(path: &Path) -> bool {
 }
 
 pub fn prune_clipboard_image_cache_dir(cache_dir: &Path, entries: &[String]) -> io::Result<()> {
+    prune_clipboard_image_cache_dir_aged(cache_dir, entries, Duration::ZERO)
+}
+
+/// Like [`prune_clipboard_image_cache_dir`], but keeps unreferenced files
+/// modified within `grace`. The background pruner works from a snapshot of the
+/// history, so a PNG saved after the snapshot must not be mistaken for garbage.
+pub fn prune_clipboard_image_cache_dir_aged(
+    cache_dir: &Path,
+    entries: &[String],
+    grace: Duration,
+) -> io::Result<()> {
     if !cache_dir.exists() {
         return Ok(());
     }
@@ -120,11 +134,69 @@ pub fn prune_clipboard_image_cache_dir(cache_dir: &Path, entries: &[String]) -> 
     let referenced = referenced_clipboard_image_paths(entries);
     for entry in fs::read_dir(cache_dir)? {
         let path = entry?.path();
-        if is_png_file(&path) && !referenced.contains(&path) {
+        if !is_png_file(&path) || referenced.contains(&path) {
+            continue;
+        }
+        let fresh = !grace.is_zero()
+            && fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < grace);
+        if !fresh {
             fs::remove_file(path)?;
         }
     }
     Ok(())
+}
+
+/// Files newer than this survive a background prune (see the `_aged` variant).
+const PRUNE_GRACE: Duration = Duration::from_secs(60);
+
+/// Prunes the image cache on a background thread so a copy never waits on
+/// `read_dir`/`remove_file`. Requests coalesce: while a prune runs, newer
+/// snapshots replace the pending one and a single extra pass picks it up.
+pub fn prune_clipboard_image_cache_in_background(entries: Vec<String>) {
+    use std::sync::Mutex;
+    static PENDING: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
+    static RUNNING: Mutex<bool> = Mutex::new(false);
+
+    // Resolved here: the directory can differ per thread under test, and the
+    // worker must prune what the caller meant.
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((clipboard_cache_dir(), entries));
+    {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if *running {
+            return;
+        }
+        *running = true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clipboard-prune".to_string())
+        .spawn(|| {
+            loop {
+                let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some((dir, entries)) = next else {
+                    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+                    // A request may have landed between `take` and here.
+                    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        continue;
+                    }
+                    *running = false;
+                    return;
+                };
+                if let Err(error) =
+                    prune_clipboard_image_cache_dir_aged(&dir, &entries, PRUNE_GRACE)
+                {
+                    log::warn!(
+                        "clipboard entry stored, but pruning the image cache failed: {error}"
+                    );
+                }
+            }
+        });
+    if spawned.is_err() {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
 }
 
 pub fn prune_clipboard_image_cache(entries: &[String]) -> io::Result<()> {
@@ -309,6 +381,8 @@ pub fn save_clipboard_image(bytes: &[u8]) -> io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+const IMAGE_COPY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Put a cached image back on the clipboard as `image/png` (wl-clipboard, with
 /// an xclip fallback). Refuses any path outside the clipboard cache (M-15).
 pub fn copy_clipboard_image(value: &str) -> bool {
@@ -322,8 +396,13 @@ pub fn copy_clipboard_image(value: &str) -> bool {
             .spawn()
             .ok()
     });
-    if let Some(mut child) = spawned {
-        return child.wait().is_ok();
+    if let Some(child) = spawned {
+        // A hung `wl-copy` must not freeze the caller forever, same as
+        // `copy_text` (N-7); the guard kills and reaps it on timeout.
+        let mut child = crate::process::ChildGuard::new(child);
+        return child
+            .wait_timeout(IMAGE_COPY_TIMEOUT)
+            .is_some_and(|status| status.success());
     }
     let path = path.to_string_lossy();
     crate::process::spawn_detached_program(
@@ -331,4 +410,20 @@ pub fn copy_clipboard_image(value: &str) -> bool {
         &["-selection", "clipboard", "-t", "image/png", "-i", &path],
     )
     .is_ok()
+}
+
+#[cfg(test)]
+mod prune_grace_tests {
+    use super::*;
+
+    #[test]
+    fn aged_prune_keeps_fresh_unreferenced_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.png");
+        fs::write(&fresh, b"x").unwrap();
+        prune_clipboard_image_cache_dir_aged(dir.path(), &[], Duration::from_secs(60)).unwrap();
+        assert!(fresh.exists());
+        prune_clipboard_image_cache_dir(dir.path(), &[]).unwrap();
+        assert!(!fresh.exists());
+    }
 }

@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::action::intent::has_capability;
+pub(crate) use crate::action::intent::{ActionIntent, gate_action_intent};
 use crate::action::{
     Action, ActionForm, ActionFormCommand, ActionFormField, ActionKind, ActionRisk, Capability,
     CapabilitySet, CommandArgumentKind, JsonCommandAction, ProcessCommand, ShellCommand,
@@ -137,13 +139,21 @@ fn load_command_entries_from_paths(
 ) -> Vec<CommandEntry> {
     let mut commands = Vec::new();
     for path in paths {
-        let Some(mut command) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|content| parse_command_entry(&content))
-        else {
+        let content = fs::read_to_string(&path).ok();
+        let Some(mut command) = content.as_deref().and_then(parse_command_entry) else {
             eprintln!("failed to parse command: {}", path.display());
             continue;
         };
+        for format in content
+            .as_deref()
+            .map(crate::placeholders::invalid_date_formats_in)
+            .unwrap_or_default()
+        {
+            log::warn!(
+                "{}: `{format}` is not a valid strftime template; date placeholders using it are shown literally",
+                path.display()
+            );
+        }
         if let Some(origin) = &origin {
             command = command.with_extension_origin(origin.clone());
         }
@@ -232,17 +242,6 @@ fn parse_capability(permission: &str) -> Option<Capability> {
         "open_path" | "openpath" | "path" => Some(Capability::OpenPath),
         _ => None,
     }
-}
-
-fn has_capability(capabilities: &[Capability], required: Capability) -> bool {
-    capabilities.iter().any(|capability| {
-        *capability == required
-            || matches!(
-                (*capability, required),
-                (Capability::Network, Capability::OpenUrl)
-                    | (Capability::Filesystem, Capability::OpenPath)
-            )
-    })
 }
 
 fn parse_command_mode(mode: &str) -> Option<CommandMode> {
@@ -722,131 +721,6 @@ impl ParsedJsonActionKind {
     }
 }
 
-/// The effect an extension-produced result wants to perform, before any
-/// capability is consulted. Shared by JSON-command output and extension search
-/// items so both pass through exactly one gate (P1.5).
-// `ActionIntent` variants produced only by JSON-command output are compiled
-// only where that producer exists (`gui` or tests); extension search results
-// use the always-present subset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ActionIntent {
-    OpenUrl(String),
-    Copy(String),
-    /// Run an item of the producing extension through that extension's own
-    /// JSON-RPC `execute` method. The id names an item in that extension, so it
-    /// is never a command line (P1.5c).
-    ExtensionItem {
-        binary: PathBuf,
-        id: String,
-    },
-    #[cfg(any(feature = "gui", test))]
-    OpenPath(String),
-    #[cfg(any(feature = "gui", test))]
-    Shell(String),
-    #[cfg(any(feature = "gui", test))]
-    None,
-}
-
-/// Result of the shared capability gate: a kind to build an action from, the
-/// risk it must carry, and a denial reason when it is not allowed.
-pub(crate) struct GatedAction {
-    pub(crate) kind: ActionKind,
-    pub(crate) risk: ActionRisk,
-    pub(crate) denial: Option<String>,
-}
-
-impl GatedAction {
-    fn allowed(kind: ActionKind, risk: ActionRisk) -> Self {
-        Self {
-            kind,
-            risk,
-            denial: None,
-        }
-    }
-
-    fn blocked(reason: impl Into<String>) -> Self {
-        Self {
-            kind: ActionKind::None,
-            risk: ActionRisk::Normal,
-            denial: Some(reason.into()),
-        }
-    }
-}
-
-/// The single gate for results produced by commands and extensions. Anything
-/// that can execute code (`Shell`, `ExtensionItem`) is downgraded to a confirmed
-/// action; anything else is checked against the granted capabilities.
-pub(crate) fn gate_action_intent(intent: ActionIntent, capabilities: &[Capability]) -> GatedAction {
-    let allowed = |capability: Capability| has_capability(capabilities, capability);
-    match intent {
-        ActionIntent::OpenUrl(url) => {
-            // A `file://` URL opens a local path, so it is gated like
-            // `open_path`: a plain `open_url`/`network` grant must not be able
-            // to read the filesystem through the browser/`xdg-open`.
-            let required = if json_url_requires_capability(&url) {
-                Capability::OpenUrl
-            } else {
-                Capability::OpenPath
-            };
-            if allowed(required) {
-                GatedAction::allowed(ActionKind::OpenUrl(url), ActionRisk::Normal)
-            } else if required == Capability::OpenPath {
-                GatedAction::blocked(
-                    "Blocked: file:// URL requires permissions = [\"filesystem\"] or [\"open_path\"]",
-                )
-            } else {
-                GatedAction::blocked(
-                    "Blocked: JSON action requires permissions = [\"network\"] or [\"open_url\"]",
-                )
-            }
-        }
-        #[cfg(any(feature = "gui", test))]
-        ActionIntent::OpenPath(path) => {
-            if allowed(Capability::OpenPath) {
-                GatedAction::allowed(
-                    ActionKind::OpenPath(PathBuf::from(path)),
-                    ActionRisk::Normal,
-                )
-            } else {
-                GatedAction::blocked(
-                    "Blocked: JSON action requires permissions = [\"filesystem\"] or [\"open_path\"]",
-                )
-            }
-        }
-        ActionIntent::Copy(text) => {
-            if allowed(Capability::ClipboardWrite) {
-                GatedAction::allowed(ActionKind::Copy(text), ActionRisk::Normal)
-            } else {
-                GatedAction::blocked(
-                    "Blocked: JSON action requires permissions = [\"clipboard_write\"]",
-                )
-            }
-        }
-        #[cfg(any(feature = "gui", test))]
-        ActionIntent::Shell(command) => {
-            if allowed(Capability::Shell) {
-                GatedAction::allowed(
-                    ActionKind::Shell(ShellCommand::new(command)),
-                    ActionRisk::Shell,
-                )
-            } else {
-                GatedAction::blocked("Blocked: JSON action requires permissions = [\"shell\"]")
-            }
-        }
-        ActionIntent::ExtensionItem { binary, id } => {
-            if allowed(Capability::Shell) {
-                GatedAction::allowed(ActionKind::ExtensionItem { binary, id }, ActionRisk::Shell)
-            } else {
-                GatedAction::blocked(
-                    "Blocked: extension result requires capabilities = [\"shell\"]",
-                )
-            }
-        }
-        #[cfg(any(feature = "gui", test))]
-        ActionIntent::None => GatedAction::allowed(ActionKind::None, ActionRisk::Normal),
-    }
-}
-
 #[cfg(any(feature = "gui", test))]
 fn parse_json_action_kind(
     value: &serde_json::Value,
@@ -879,10 +753,6 @@ fn parse_json_action_kind(
         denial: gated.denial,
         risk: gated.risk,
     }
-}
-
-fn json_url_requires_capability(value: &str) -> bool {
-    !value.trim().to_lowercase().starts_with("file://")
 }
 
 #[cfg(any(feature = "gui", test))]
@@ -1238,6 +1108,60 @@ permissions = ["shell"]
 
         let with_filesystem = gate_action_intent(file_url, &[Capability::Filesystem]);
         assert!(matches!(with_filesystem.kind, ActionKind::OpenUrl(_)));
+    }
+
+    #[test]
+    fn only_web_and_mail_urls_are_network_actions() {
+        // R1.4: file:, a bare path, FILE:///x and unknown schemes must not
+        // pass as open_url, and only http/https/mailto do.
+        for local in ["file:/etc/passwd", "/home/u/x.desktop", "FILE:///x"] {
+            let gated = gate_action_intent(
+                ActionIntent::OpenUrl(local.to_string()),
+                &[Capability::OpenUrl],
+            );
+            assert!(
+                matches!(gated.kind, ActionKind::None),
+                "{local}: {:?}",
+                gated.denial
+            );
+            assert!(gated.denial.is_some());
+
+            let with_path = gate_action_intent(
+                ActionIntent::OpenUrl(local.to_string()),
+                &[Capability::OpenPath],
+            );
+            assert!(
+                matches!(with_path.kind, ActionKind::OpenUrl(_)),
+                "{local} needs open_path, not a refusal"
+            );
+        }
+
+        let unknown = gate_action_intent(
+            ActionIntent::OpenUrl("foo://bar".to_string()),
+            &[
+                Capability::OpenUrl,
+                Capability::OpenPath,
+                Capability::Network,
+            ],
+        );
+        assert!(matches!(unknown.kind, ActionKind::None));
+        assert!(unknown.denial.is_some());
+
+        for web in [
+            "https://example.com",
+            "http://localhost:8080",
+            "mailto:a@b.c",
+        ] {
+            let gated = gate_action_intent(
+                ActionIntent::OpenUrl(web.to_string()),
+                &[Capability::OpenUrl],
+            );
+            assert!(
+                matches!(gated.kind, ActionKind::OpenUrl(_)),
+                "{web}: {:?}",
+                gated.denial
+            );
+        }
     }
 
     #[test]

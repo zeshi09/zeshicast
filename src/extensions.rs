@@ -176,17 +176,14 @@ fn toml_string_array(table: &toml::Table, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        tempfile::Builder::new()
+            .prefix("zeshicast-extension-")
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "zeshicast-extension-{name}-{}-{nanos}",
-            std::process::id()
-        ))
+            .keep()
+            .join(name)
     }
 
     #[test]

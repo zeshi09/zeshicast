@@ -32,15 +32,20 @@ fn process_snapshot_cache() -> &'static Mutex<Option<ProcessSnapshot>> {
 }
 
 pub(crate) fn search_processes(query: &str) -> Vec<Action> {
+    search_processes_at(query, Instant::now())
+}
+
+/// [`search_processes`] with the time passed in, so the snapshot TTL is
+/// testable without waiting.
+fn search_processes_at(query: &str, now: Instant) -> Vec<Action> {
     if query.trim().is_empty() {
         return Vec::new();
     }
 
-    search_process_entries(&cached_process_entries(), query)
+    search_process_entries(&cached_process_entries(now), query)
 }
 
-fn cached_process_entries() -> Vec<ProcessEntry> {
-    let now = Instant::now();
+fn cached_process_entries(now: Instant) -> Vec<ProcessEntry> {
     if let Some(cached) = process_snapshot_cache().lock().ok().and_then(|guard| {
         guard
             .as_ref()
@@ -52,7 +57,7 @@ fn cached_process_entries() -> Vec<ProcessEntry> {
 
     let snapshot = ProcessSnapshot {
         entries: process_entry_loader()(),
-        captured_at: Instant::now(),
+        captured_at: now,
     };
     if let Ok(mut cached) = process_snapshot_cache().lock() {
         *cached = Some(snapshot.clone());
@@ -224,22 +229,18 @@ mod tests {
         set_loader_override(Some(counting_test_loader));
         LOADER_CALLS.store(0, Ordering::SeqCst);
 
-        let first = search_processes("zesh");
+        let t0 = crate::clock::origin();
+        let first = search_processes_at("zesh", t0);
         assert_eq!(first.len(), 1);
         assert_eq!(LOADER_CALLS.load(Ordering::SeqCst), 1);
 
         // Second query within TTL must reuse the cached snapshot.
-        let second = search_processes("zesh");
+        let second = search_processes_at("zesh", t0 + PROCESS_CACHE_TTL);
         assert_eq!(second.len(), 1);
         assert_eq!(LOADER_CALLS.load(Ordering::SeqCst), 1);
 
-        // Backdate the snapshot past the TTL: the next query reloads.
-        if let Ok(mut cached) = process_snapshot_cache().lock()
-            && let Some(snapshot) = cached.as_mut()
-        {
-            snapshot.captured_at = Instant::now() - PROCESS_CACHE_TTL - Duration::from_secs(1);
-        }
-        let third = search_processes("zesh");
+        // One millisecond past the TTL: the next query reloads.
+        let third = search_processes_at("zesh", t0 + PROCESS_CACHE_TTL + Duration::from_millis(1));
         assert_eq!(third.len(), 1);
         assert_eq!(LOADER_CALLS.load(Ordering::SeqCst), 2);
 

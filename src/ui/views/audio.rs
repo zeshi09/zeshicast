@@ -88,15 +88,35 @@ fn glib_timer_arm() -> ArmFn {
     })
 }
 
+/// `wpctl args` with the poller's timeout; a non-zero exit is an error.
+fn run_wpctl(args: &[&str]) -> std::io::Result<()> {
+    let run = crate::process::run_tool(
+        std::process::Command::new("wpctl").args(args),
+        crate::process::TOOL_TIMEOUT,
+    )?;
+    if run.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("wpctl {}", run.status)))
+    }
+}
+
 /// Hand the volume to `wpctl` off the main thread -- `status()` blocks until
 /// `wpctl` exits, which used to freeze the UI for the duration.
 fn apply_default_volume(target: &str, percent: u32) {
     let target = target.to_string();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("wpctl")
-            .args(["set-volume", &target, &format!("{percent}%")])
-            .status();
-    });
+    crate::ui::worker::spawn_blocking_then(
+        move || {
+            run_wpctl(&["set-volume", &target, &format!("{percent}%")])
+                .err()
+                .map(|error| format!("Could not set the volume: {error}"))
+        },
+        |failure| {
+            if let Some(reason) = failure {
+                crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+            }
+        },
+    );
 }
 
 #[derive(Clone)]
@@ -135,7 +155,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     // Populated from the real device list in set_audio_snapshot.
     root.append(&output_devices);
 
-    let output_name = Label::new(Some("Built-in Speakers"));
+    let output_name = Label::new(Some("Built-in speakers"));
     output_name.add_css_class("result-subtitle");
     output_name.set_visible(false); // used for data binding
 
@@ -189,7 +209,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     // Populated from the real device list in set_audio_snapshot.
     root.append(&input_devices);
 
-    let input_name = Label::new(Some("Built-in Microphone"));
+    let input_name = Label::new(Some("Built-in microphone"));
     input_name.add_css_class("result-subtitle");
     input_name.set_visible(false);
 
@@ -322,42 +342,123 @@ pub fn set_audio_snapshot(view: &AudioView, snapshot: &AudioSnapshot) {
     set_audio_stream_rows(&view.streams_list, &snapshot.streams);
 }
 
-pub fn activate_audio_device_by_id(view: &AudioView, id: u32) {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("wpctl")
-            .args(["set-default", &id.to_string()])
-            .status();
-        let _ = sender.send(crate::services::audio::audio_snapshot());
-    });
+/// Toggle mute of a default device from the mixer's buttons (R4.3): `wpctl`
+/// runs on a worker, the view repaints from the fresh snapshot, and a failure
+/// is a toast, not a frozen loop or silence.
+pub fn toggle_default_mute(view: &AudioView, target: &'static str) {
     let view = view.clone();
-    glib::timeout_add_local(
-        std::time::Duration::from_millis(30),
-        move || match receiver.try_recv() {
-            Ok(snapshot) => {
-                set_audio_snapshot(&view, &snapshot);
-                glib::ControlFlow::Break
+    crate::ui::worker::spawn_blocking_then(
+        move || {
+            let failure = match crate::services::audio::toggle_mute(target) {
+                Ok(()) => None,
+                Err(reason) => Some(format!("Could not change mute: {reason}")),
+            };
+            (failure, crate::services::audio::audio_snapshot())
+        },
+        move |(failure, snapshot)| {
+            if let Some(reason) = failure {
+                crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            set_audio_snapshot(&view, &snapshot);
         },
     );
 }
 
-pub fn activate_selected_audio_device(view: &AudioView) {
-    if let Some(row) = view.output_devices.selected_row()
-        && let Some(id_str) = row.widget_name().strip_prefix("audio_dev:")
-        && let Ok(id) = id_str.parse::<u32>()
-    {
-        activate_audio_device_by_id(view, id);
-        return;
+pub fn activate_audio_device_by_id(view: &AudioView, id: u32) {
+    let view = view.clone();
+    crate::ui::worker::spawn_blocking_then(
+        move || {
+            let failure = run_wpctl(&["set-default", &id.to_string()])
+                .err()
+                .map(|error| format!("Could not switch the audio device: {error}"));
+            (failure, crate::services::audio::audio_snapshot())
+        },
+        move |(failure, snapshot)| {
+            // R3.2/R9.4: a failed switch is reported, not swallowed; the
+            // snapshot still refreshes so the list shows the real default.
+            if let Some(reason) = failure {
+                crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+            }
+            set_audio_snapshot(&view, &snapshot);
+        },
+    );
+}
+
+/// R2.10: does keyboard focus sit inside this widget (or on it)?
+fn focus_is_within(window: &gtk::ApplicationWindow, widget: &impl IsA<gtk::Widget>) -> bool {
+    let widget = widget.as_ref();
+    gtk::prelude::RootExt::focus(window)
+        .is_some_and(|focused| &focused == widget || widget.is_ancestor(&focused))
+}
+
+/// R2.10: the output device list is the default; focus moves to the input
+/// list with Tab, and Up/Down must move the list the user is actually in.
+pub fn audio_device_list_has_focus(window: &gtk::ApplicationWindow, view: &AudioView) -> bool {
+    focus_is_within(window, &view.input_devices)
+}
+
+fn focused_device_list<'a>(window: &gtk::ApplicationWindow, view: &'a AudioView) -> &'a ListBox {
+    if focus_is_within(window, &view.input_devices) {
+        &view.input_devices
+    } else {
+        &view.output_devices
     }
-    if let Some(row) = view.input_devices.selected_row()
-        && let Some(id_str) = row.widget_name().strip_prefix("audio_dev:")
-        && let Ok(id) = id_str.parse::<u32>()
-    {
-        activate_audio_device_by_id(view, id);
-        return;
+}
+
+/// R2.10: move the selection in whichever device list holds focus.
+pub fn move_audio_device_selection(window: &gtk::ApplicationWindow, view: &AudioView, delta: i32) {
+    super::move_selection(focused_device_list(window, view), delta);
+}
+
+/// R2.13: PageUp/PageDown move the focused device list by a screenful.
+pub fn move_audio_device_selection_by_page(
+    window: &gtk::ApplicationWindow,
+    view: &AudioView,
+    direction: i32,
+) {
+    super::move_selection_by_page(focused_device_list(window, view), direction);
+}
+
+/// R2.13: Home/End jump to the first/last device in the focused list.
+pub fn move_audio_device_selection_to_edge(
+    window: &gtk::ApplicationWindow,
+    view: &AudioView,
+    last: bool,
+) {
+    super::move_selection_to_edge(focused_device_list(window, view), last);
+}
+
+/// R2.10: Tab swaps focus between the output and input device lists.
+pub fn toggle_audio_device_list_focus(window: &gtk::ApplicationWindow, view: &AudioView) -> bool {
+    let target = if focus_is_within(window, &view.output_devices) {
+        &view.input_devices
+    } else {
+        &view.output_devices
+    };
+    if target.selected_row().is_none() {
+        let first = target.row_at_index(0).filter(|row| row.is_selectable());
+        if let Some(row) = first {
+            target.select_row(Some(&row));
+        }
+    }
+    target.grab_focus()
+}
+
+pub fn activate_selected_audio_device(window: &gtk::ApplicationWindow, view: &AudioView) {
+    let primary = focused_device_list(window, view);
+    let secondary = if std::ptr::eq(primary, &view.input_devices) {
+        &view.output_devices
+    } else {
+        &view.input_devices
+    };
+    for list in [primary, secondary] {
+        if let Some(row) = list.selected_row()
+            && let Some(id_str) = row.widget_name().strip_prefix("audio_dev:")
+            && let Ok(id) = id_str.parse::<u32>()
+        {
+            activate_audio_device_by_id(view, id);
+            return;
+        }
     }
     view.mute_output.emit_clicked();
 }

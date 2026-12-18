@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 
-use crate::search::calculator::{Calculator, format_number};
+use crate::calc::{Calculator, format_number};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlaceholderContext<'a> {
@@ -107,8 +107,23 @@ fn expand(template: &str, context: &PlaceholderContext<'_>, shell_escape: bool) 
         // A placeholder inside a shell comment is never code: no escaping can
         // make a substituted value safe there (a newline in the value ends the
         // comment and whatever follows becomes a command), so it is emitted
-        // literally instead.
-        if shell_context == ShellContext::Comment {
+        // literally instead. The same goes for backticks (where quoting is
+        // re-lexed by an inner shell) and arithmetic expansion (where a
+        // single-quoted value is a syntax error and a raw one is live again).
+        if shell_context.is_literal() {
+            if matches!(
+                shell_context,
+                ShellContext::Backtick | ShellContext::Arithmetic
+            ) {
+                log::warn!(
+                    "placeholder {{{{{}}}}} inside {} is not expanded",
+                    placeholder.trim(),
+                    match shell_context {
+                        ShellContext::Backtick => "backticks",
+                        _ => "arithmetic expansion",
+                    }
+                );
+            }
             output.push_str(&format!("{{{{{}}}}}", placeholder.trim()));
             rest = &after_end[2..];
             continue;
@@ -167,6 +182,19 @@ enum ShellContext {
     Double,
     /// Inside a `#` comment: the rest of the line is not shell code at all.
     Comment,
+    /// Inside an unclosed backtick run: an inner shell re-lexes the text, so
+    /// no escaping is reliable; the placeholder is emitted literally.
+    Backtick,
+    /// Inside an unclosed `$(( … ))`: arithmetic expansion does not honour
+    /// shell quotes; the placeholder is emitted literally.
+    Arithmetic,
+}
+
+impl ShellContext {
+    /// Contexts where a placeholder value is not substituted at all.
+    fn is_literal(self) -> bool {
+        matches!(self, Self::Comment | Self::Backtick | Self::Arithmetic)
+    }
 }
 
 /// Count the run of backslashes at the very end of `text`.
@@ -214,13 +242,62 @@ struct ShellScan {
 /// and not escaping is not.
 fn scan_shell(text: &str) -> ShellScan {
     let chars: Vec<char> = text.chars().collect();
-    let mut index = 0usize;
+    let mut state = ScanState { open_heredoc: None };
+    let (_, context, _) = scan_segment(&chars, 0, Terminator::Eof, &mut state);
+    ShellScan {
+        context,
+        open_heredoc: state.open_heredoc,
+    }
+}
+
+/// What ends the segment currently being scanned. Command substitution
+/// `$( … )`, arithmetic `$(( … ))` and backticks `…` each open a segment
+/// whose quoting rules start fresh; `)` or a backtick closes it (R1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminator {
+    Eof,
+    /// Inside `$( … )`: ends at `)`.
+    Subshell,
+    /// Inside `$(( … ))`: ends at `))`.
+    Arithmetic,
+    /// Inside \`…\`: ends at the closing backtick.
+    Backtick,
+}
+
+struct ScanState {
+    open_heredoc: Option<OpenHeredoc>,
+}
+
+/// Scans one quoting segment. Returns the index after the terminator, the
+/// quoting context at that point (or at the end of input), and whether the
+/// terminator was found.
+fn scan_segment(
+    chars: &[char],
+    mut index: usize,
+    terminator: Terminator,
+    state: &mut ScanState,
+) -> (usize, ShellContext, bool) {
     let mut single = false;
     let mut double = false;
     let mut comment = false;
-    let mut open_heredoc = None;
 
-    while index < chars.len() {
+    loop {
+        if index >= chars.len() {
+            // An unclosed arithmetic expansion stays literal: shell quoting does
+            // not apply inside `$(( … ))`, so no substitution is safe there.
+            let context = if terminator == Terminator::Arithmetic {
+                ShellContext::Arithmetic
+            } else if comment {
+                ShellContext::Comment
+            } else if single {
+                ShellContext::Single
+            } else if double {
+                ShellContext::Double
+            } else {
+                ShellContext::Unquoted
+            };
+            return (index, context, terminator == Terminator::Eof);
+        }
         let ch = chars[index];
 
         if comment {
@@ -237,84 +314,185 @@ fn scan_shell(text: &str) -> ShellScan {
             index += 1;
             continue;
         }
-        if ch == '\\' {
-            // A backslash escapes the next character, so a `<<` after one is not
-            // an operator.
-            index += 2;
-            continue;
-        }
-        if ch == '\'' && !double {
-            single = true;
-            index += 1;
-            continue;
-        }
-        if ch == '"' {
-            double = !double;
-            index += 1;
-            continue;
-        }
-        if ch == '#' && !double && starts_comment(index.checked_sub(1).map(|i| chars[i])) {
-            comment = true;
-            index += 1;
-            continue;
-        }
-
-        if ch == '<' && chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') {
-            let operator = index + 2;
-            let strip_tabs = chars.get(operator) == Some(&'-');
-            let start = if strip_tabs { operator + 1 } else { operator };
-
-            let Some((delimiter, quoted, after_delimiter)) = parse_heredoc_delimiter(&chars, start)
-            else {
-                index += 2;
-                continue;
-            };
-
-            let line_rest: String = chars[after_delimiter..]
-                .iter()
-                .take_while(|c| **c != '\n')
-                .collect();
-            let multiple = line_rest.contains("<<");
-
-            let Some(line_break) = chars[after_delimiter..].iter().position(|c| *c == '\n') else {
-                // The body has not started: the cursor is still on the command
-                // line, where normal quoting rules apply.
-                index += 1;
-                continue;
-            };
-            let body_start = after_delimiter + line_break + 1;
-
-            match heredoc_body_end(&chars, body_start, &delimiter, strip_tabs) {
-                Some(after_body) => {
-                    index = after_body;
+        if double {
+            match ch {
+                '\\' => {
+                    index += 2;
                     continue;
                 }
-                None => {
-                    open_heredoc = Some(OpenHeredoc {
-                        delimiter,
-                        quoted: quoted && !multiple,
-                        strip_tabs,
-                    });
-                    break;
+                '"' => {
+                    double = false;
+                    index += 1;
+                    continue;
+                }
+                // Command substitution and backticks are live inside double
+                // quotes and re-lex their contents with fresh quoting rules.
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (next, context, closed) = scan_dollar_paren(chars, index, state);
+                    if !closed {
+                        return (next, context, false);
+                    }
+                    index = next;
+                    continue;
+                }
+                '`' => {
+                    let (next, context, closed) = scan_backtick(chars, index, state);
+                    if !closed {
+                        return (next, context, false);
+                    }
+                    index = next;
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
                 }
             }
         }
 
-        index += 1;
-    }
+        // Unquoted text of this segment: check for its terminator first.
+        match terminator {
+            Terminator::Subshell if ch == ')' => return (index + 1, ShellContext::Unquoted, true),
+            Terminator::Arithmetic if ch == ')' && chars.get(index + 1) == Some(&')') => {
+                return (index + 2, ShellContext::Unquoted, true);
+            }
+            Terminator::Backtick if ch == '`' => return (index + 1, ShellContext::Unquoted, true),
+            _ => {}
+        }
 
-    let context = if comment {
-        ShellContext::Comment
-    } else if single {
-        ShellContext::Single
-    } else if double {
-        ShellContext::Double
+        match ch {
+            '\\' => {
+                // A backslash escapes the next character, so a `<<` after one
+                // is not an operator.
+                index += 2;
+                continue;
+            }
+            '\'' => {
+                single = true;
+                index += 1;
+                continue;
+            }
+            '"' => {
+                double = true;
+                index += 1;
+                continue;
+            }
+            '#' if starts_comment(index.checked_sub(1).map(|i| chars[i])) => {
+                comment = true;
+                index += 1;
+                continue;
+            }
+            '`' => {
+                let (next, context, closed) = scan_backtick(chars, index, state);
+                if !closed {
+                    return (next, context, false);
+                }
+                index = next;
+                continue;
+            }
+            '$' if chars.get(index + 1) == Some(&'(') => {
+                let (next, context, closed) = scan_dollar_paren(chars, index, state);
+                if !closed {
+                    return (next, context, false);
+                }
+                index = next;
+                continue;
+            }
+            '(' if terminator == Terminator::Subshell => {
+                // A subshell `( … )` inside `$( … )` nests; scan it as
+                // another segment so its `)` does not close the outer one.
+                let (next, context, closed) =
+                    scan_segment(chars, index + 1, Terminator::Subshell, state);
+                if !closed {
+                    return (next, context, false);
+                }
+                index = next;
+                continue;
+            }
+            '(' if terminator == Terminator::Arithmetic => {
+                let (next, context, closed) =
+                    scan_segment(chars, index + 1, Terminator::Subshell, state);
+                if !closed {
+                    return (next, context, false);
+                }
+                index = next;
+                continue;
+            }
+            '<' if terminator != Terminator::Arithmetic
+                && chars.get(index + 1) == Some(&'<')
+                && chars.get(index + 2) != Some(&'<') =>
+            {
+                let operator = index + 2;
+                let strip_tabs = chars.get(operator) == Some(&'-');
+                let start = if strip_tabs { operator + 1 } else { operator };
+
+                let Some((delimiter, quoted, after_delimiter)) =
+                    parse_heredoc_delimiter(chars, start)
+                else {
+                    index += 2;
+                    continue;
+                };
+
+                let line_rest: String = chars[after_delimiter..]
+                    .iter()
+                    .take_while(|c| **c != '\n')
+                    .collect();
+                let multiple = line_rest.contains("<<");
+
+                let Some(line_break) = chars[after_delimiter..].iter().position(|c| *c == '\n')
+                else {
+                    // The body has not started: the cursor is still on the
+                    // command line, where normal quoting rules apply.
+                    index += 1;
+                    continue;
+                };
+                let body_start = after_delimiter + line_break + 1;
+
+                match heredoc_body_end(chars, body_start, &delimiter, strip_tabs) {
+                    Some(after_body) => {
+                        index = after_body;
+                        continue;
+                    }
+                    None => {
+                        state.open_heredoc = Some(OpenHeredoc {
+                            delimiter,
+                            quoted: quoted && !multiple,
+                            strip_tabs,
+                        });
+                        return (chars.len(), ShellContext::Unquoted, false);
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+/// `$( … )` or `$(( … ))` starting at `index` (the `$`).
+fn scan_dollar_paren(
+    chars: &[char],
+    index: usize,
+    state: &mut ScanState,
+) -> (usize, ShellContext, bool) {
+    if chars.get(index + 2) == Some(&'(') {
+        scan_segment(chars, index + 3, Terminator::Arithmetic, state)
     } else {
-        ShellContext::Unquoted
-    };
-    ShellScan {
-        context,
-        open_heredoc,
+        scan_segment(chars, index + 2, Terminator::Subshell, state)
+    }
+}
+
+/// A backtick run starting at `index`. An unclosed run reports
+/// [`ShellContext::Backtick`]: nothing inside it is safe to substitute.
+fn scan_backtick(
+    chars: &[char],
+    index: usize,
+    state: &mut ScanState,
+) -> (usize, ShellContext, bool) {
+    let (next, context, closed) = scan_segment(chars, index + 1, Terminator::Backtick, state);
+    if closed {
+        (next, context, true)
+    } else {
+        (next, ShellContext::Backtick, false)
     }
 }
 
@@ -458,8 +636,11 @@ fn escape_for_context(value: &str, context: ShellContext) -> String {
         // close the author's run early.
         ShellContext::Single => value.replace('\'', "'\\''"),
         // Never reached: `expand` emits the placeholder literally when it sits
-        // inside a comment instead of substituting a value there.
-        ShellContext::Comment => value.to_string(),
+        // inside a comment, backticks or arithmetic instead of substituting a
+        // value there.
+        ShellContext::Comment | ShellContext::Backtick | ShellContext::Arithmetic => {
+            value.to_string()
+        }
     }
 }
 
@@ -532,13 +713,74 @@ fn generate_simple_uuid() -> String {
     format!("{p1:08x}-{p2:04x}-{p3:04x}-{p4:04x}-{p5:012x}")
 }
 
+/// Whether a strftime template is invalid: chrono yields `Item::Error` for
+/// a specifier it cannot parse, and formatting such a template panics (C4).
+/// Shared with the extension linter and the snippet/command loaders so a bad
+/// template is reported where it is written instead of where it kills search.
+pub(crate) fn invalid_date_format(format: &str) -> bool {
+    chrono::format::StrftimeItems::new(format)
+        .any(|item| matches!(item, chrono::format::Item::Error))
+}
+
+/// Every `{{date:…}}`, `{{time:…}}`, `{{datetime:…}}` or
+/// `{{timestamp:…}}` in `template` whose argument cannot be formatted.
+pub(crate) fn invalid_date_formats_in(template: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let (placeholder, tail) = after.split_at(end);
+        let (name, argument) = placeholder
+            .split_once(':')
+            .map(|(name, argument)| (name.trim(), argument.trim()))
+            .unwrap_or((placeholder.trim(), ""));
+        let default = match name {
+            "date" => "%Y-%m-%d",
+            "time" => "%H:%M:%S",
+            "datetime" | "timestamp" => "%Y-%m-%d %H:%M:%S",
+            _ => "",
+        };
+        let format = if argument.is_empty() {
+            default
+        } else {
+            argument
+        };
+        if !format.is_empty() && invalid_date_format(format) && !bad.iter().any(|b| b == format) {
+            bad.push(format.to_string());
+        }
+        rest = &tail[2..];
+    }
+    bad
+}
+
 pub(crate) fn format_local_time(time: SystemTime, format: &str) -> String {
+    if invalid_date_format(format) {
+        // Never panic on a user-written template: show it literally instead.
+        return format.to_string();
+    }
     DateTime::<Local>::from(time).format(format).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_date_format_does_not_panic() {
+        let context = PlaceholderContext::new("", None);
+        let expanded = expand_placeholders("{{date:%d.%m %H:%i}}", &context);
+        assert_eq!(expanded, "%d.%m %H:%i");
+        // The shell path wraps the literal in quotes so it stays one argument.
+        let expanded = expand_placeholders_shell("echo {{time:%i}}", &context);
+        assert_eq!(expanded, "echo '%i'");
+        assert!(invalid_date_format("%d.%m %H:%i"));
+        assert!(!invalid_date_format("%d.%m %H:%M"));
+        assert_eq!(invalid_date_formats_in("{{date:%H:%i}}"), ["%H:%i"]);
+        assert!(invalid_date_formats_in("{{date:%Y-%m-%d}}").is_empty());
+    }
 
     #[test]
     fn test_redundant_single_quotes_in_shell_placeholders() {
@@ -593,6 +835,89 @@ mod tests {
         assert_eq!(
             shell_context("echo \"#not a comment\" "),
             ShellContext::Unquoted
+        );
+    }
+
+    /// R1.6 (C2, T#6): a placeholder inside command substitution is in a fresh
+    /// quoting context. An inner double-quoted segment used to be read as the
+    /// outer one, leaving the value unquoted inside `$( … )`.
+    #[test]
+    fn placeholders_inside_command_substitution_stay_quoted() {
+        let marker = std::env::temp_dir().join(format!(
+            "zeshicast-substitution-{}-{}",
+            std::process::id(),
+            1
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let evil = format!("1; touch {}", marker.display());
+        let ctx = PlaceholderContext::new("", Some(&evil));
+
+        let quoted_in_subshell =
+            expand_placeholders_shell("printf '%s' \"$(echo {{clipboard}})\"", &ctx);
+        let quoted_in_inner_single =
+            expand_placeholders_shell("printf '%s' \"$(echo '{{clipboard}}')\"", &ctx);
+        let arithmetic_subshell =
+            expand_placeholders_shell("printf '%s' \"$(date -d {{clipboard}} 2>/dev/null)\"", &ctx);
+
+        for expanded in [
+            &quoted_in_subshell,
+            &quoted_in_inner_single,
+            &arithmetic_subshell,
+        ] {
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(expanded)
+                .output()
+                .expect("sh is available");
+        }
+        assert!(
+            !marker.exists(),
+            "value escaped command substitution: {quoted_in_subshell:?} / {quoted_in_inner_single:?}"
+        );
+    }
+
+    /// R1.6: backticks re-lex their contents in an inner shell, so quoting
+    /// cannot be computed reliably; the placeholder is emitted literally.
+    #[test]
+    fn placeholders_inside_backticks_are_not_substituted() {
+        let marker =
+            std::env::temp_dir().join(format!("zeshicast-backtick-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_file(&marker);
+        let evil = format!("; touch {}", marker.display());
+        let ctx = PlaceholderContext::new("", Some(&evil));
+
+        let expanded = expand_placeholders_shell("printf '%s' \"`basename {{clipboard}}`\"", &ctx);
+        assert_eq!(expanded, "printf '%s' \"`basename {{clipboard}}`\"");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&expanded)
+            .output()
+            .expect("sh is available");
+        assert!(!marker.exists(), "value reached the shell: {expanded:?}");
+        let _ = output;
+    }
+
+    /// R1.6: `<<` inside double quotes or `$(( … ))` is not a here-document
+    /// operator, and a value there cannot end a body it never started.
+    #[test]
+    fn shift_is_not_a_heredoc_inside_quotes_or_arithmetic() {
+        let ctx = PlaceholderContext::new(
+            "",
+            Some(&"x; touch /tmp/zeshicast-should-not-exist".to_string()),
+        );
+        let in_double = expand_placeholders_shell("printf '%s' \"a<<b {{clipboard}}\"", &ctx);
+        // Inside double quotes the value is simply double-quote-escaped; it used
+        // to be parsed as an open here-document body instead.
+        assert_eq!(
+            in_double,
+            "printf '%s' \"a<<b x; touch /tmp/zeshicast-should-not-exist\""
+        );
+        assert!(!in_double.contains("\\x"), "{in_double:?}");
+
+        let arithmetic = expand_placeholders_shell("echo $((1<<2)) {{clipboard}}", &ctx);
+        assert!(
+            arithmetic.starts_with("echo $((1<<2)) 'x; touch"),
+            "{arithmetic:?}"
         );
     }
 

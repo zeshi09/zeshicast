@@ -87,6 +87,119 @@ pub fn move_selection(list: &ListBox, delta: i32) {
     }
 }
 
+/// R2.13: how many rows fit in the list right now, so PageUp/PageDown move by
+/// a screenful and never by a hard-coded number.
+pub fn page_rows(list: &ListBox) -> usize {
+    let row_height = list
+        .row_at_index(0)
+        .map(|row| row.height())
+        .filter(|height| *height > 0)
+        .unwrap_or(1);
+    let visible = list.height().max(row_height) / row_height;
+    (visible.max(2) as usize - 1).max(1)
+}
+
+/// R2.13: pure page jump used by PageUp/PageDown in every list. No wrapping:
+/// a page step stops at the first/last row.
+pub fn page_target(current: usize, total: usize, page: usize, direction: i32) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let step = page.max(1) as isize * direction.signum() as isize;
+    let target = current as isize + step;
+    target.clamp(0, total as isize - 1) as usize
+}
+
+pub fn move_selection_by_page(list: &ListBox, direction: i32) {
+    let mut rows: Vec<i32> = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        if row.is_selectable() && row.is_visible() {
+            rows.push(index);
+        }
+        index += 1;
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let current = list
+        .selected_row()
+        .and_then(|selected| rows.iter().position(|row| *row == selected.index()))
+        .unwrap_or(0);
+    let target = page_target(current, rows.len(), page_rows(list), direction);
+    if let Some(row) = list.row_at_index(rows[target]) {
+        list.select_row(Some(&row));
+        scroll_row_into_view(list, &row);
+    }
+}
+
+pub fn move_selection_to_edge(list: &ListBox, last: bool) {
+    let mut index = 0;
+    let mut first: Option<gtk::ListBoxRow> = None;
+    let mut last_row: Option<gtk::ListBoxRow> = None;
+    while let Some(row) = list.row_at_index(index) {
+        if row.is_selectable() && row.is_visible() {
+            if first.is_none() {
+                first = Some(row.clone());
+            }
+            last_row = Some(row);
+        }
+        index += 1;
+    }
+    let target = if last { last_row } else { first };
+    if let Some(row) = target {
+        list.select_row(Some(&row));
+        scroll_row_into_view(list, &row);
+    }
+}
+
+/// R2.12: where the selection should land after a list is rebuilt. Prefer the
+/// previous identity (so Pin/Delete keeps the same action or snippet), fall
+/// back to the same position clamped to the new list.
+pub fn selection_target(
+    previous: Option<&str>,
+    candidates: &[String],
+    fallback: usize,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(previous) = previous
+        && let Some(index) = candidates
+            .iter()
+            .position(|candidate| candidate == previous)
+    {
+        return Some(index);
+    }
+    Some(fallback.min(candidates.len() - 1))
+}
+
+/// R2.12: keep the selection at an index after a list is rebuilt. The index is
+/// clamped to the last selectable, visible row: deleting the last row of a
+/// list leaves the selection on the new last row instead of nowhere.
+pub fn select_row_clamped(list: &ListBox, index: usize) {
+    let mut positions: Vec<usize> = Vec::new();
+    let mut cursor = 0;
+    while let Some(row) = list.row_at_index(cursor) {
+        if row.is_selectable() && row.is_visible() {
+            positions.push(cursor as usize);
+        }
+        cursor += 1;
+    }
+    let Some(target) = positions
+        .iter()
+        .find(|position| **position >= index)
+        .or_else(|| positions.last())
+        .copied()
+    else {
+        return;
+    };
+    if let Some(row) = list.row_at_index(target as i32) {
+        list.select_row(Some(&row));
+        scroll_row_into_view(list, &row);
+    }
+}
+
 /// Keep the selected row visible. The search entry keeps keyboard focus (so
 /// typing still works), so the ScrolledWindow won't auto-scroll on focus — we
 /// nudge its vertical adjustment manually instead.
@@ -437,6 +550,14 @@ pub fn section_header(title: &str) -> ListBoxRow {
 }
 
 pub fn secondary_action_row(icon_name: &str, title: &str) -> ListBoxRow {
+    secondary_action_row_with_shortcut(icon_name, title, None)
+}
+
+pub fn secondary_action_row_with_shortcut(
+    icon_name: &str,
+    title: &str,
+    shortcut: Option<&str>,
+) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
 
@@ -457,6 +578,12 @@ pub fn secondary_action_row(icon_name: &str, title: &str) -> ListBoxRow {
 
     layout.append(&icon);
     layout.append(&label);
+    if let Some(shortcut) = shortcut {
+        let badge = Label::new(Some(shortcut));
+        badge.add_css_class("hotkey-badge");
+        badge.set_valign(gtk::Align::Center);
+        layout.append(&badge);
+    }
     row.set_child(Some(&layout));
     row
 }
@@ -487,6 +614,39 @@ mod tests {
             row_icon_kind("system-run-symbolic", has),
             RowIconKind::Letter,
             "the generic default says nothing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::selection_target;
+
+    #[test]
+    fn selection_follows_the_previous_item_and_clamps_when_it_is_gone() {
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(selection_target(Some("b"), &items, 0), Some(1));
+        assert_eq!(selection_target(Some("gone"), &items, 2), Some(2));
+        assert_eq!(selection_target(Some("gone"), &items, 9), Some(2));
+        assert_eq!(selection_target(None, &items, 0), Some(0));
+        assert_eq!(selection_target(Some("a"), &[], 0), None);
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::page_target;
+
+    #[test]
+    fn page_jumps_stop_at_the_edges() {
+        assert_eq!(page_target(0, 20, 5, 1), 5);
+        assert_eq!(page_target(18, 20, 5, 1), 19);
+        assert_eq!(page_target(3, 20, 5, -1), 0);
+        assert_eq!(page_target(0, 0, 5, 1), 0);
+        assert_eq!(
+            page_target(4, 10, 0, 1),
+            5,
+            "a zero page still moves one row"
         );
     }
 }

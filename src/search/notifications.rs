@@ -55,13 +55,13 @@ pub(crate) fn search_notification_actions(query: &str) -> Vec<Action> {
 fn notification_action_entries() -> Vec<NotificationActionEntry> {
     vec![
         NotificationActionEntry {
-            title: "Toggle Do Not Disturb",
+            title: "Toggle do not disturb",
             subtitle: "Pause or resume notifications",
             action: NotificationAction::ToggleDnd,
             icon_name: "notifications-disabled-symbolic",
         },
         NotificationActionEntry {
-            title: "Clear All Notifications",
+            title: "Clear all notifications",
             subtitle: "Dismiss all notifications from history",
             action: NotificationAction::ClearAll,
             icon_name: "edit-clear-all-symbolic",

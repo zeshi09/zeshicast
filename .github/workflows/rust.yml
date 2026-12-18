@@ -71,6 +71,17 @@ jobs:
             command: nix develop --command cargo test --features desktop
           - name: desktop-clippy
             command: nix develop --command cargo clippy --all-targets --features desktop -- -D warnings
+          # R9.5: structure lint (module cycles, wide directories, ...). New
+          # findings fail; existing debt is listed in .deslop-please.allow and
+          # that list only shrinks. Run in the `lint` shell (default shell plus
+          # the linter, so other legs skip its toolchain build). The gui leg needs the GTK dev shell to see
+          # the code behind `#[cfg(feature = "gui")]`. No SARIF upload: it
+          # would need `security-events: write`, and the job log already
+          # names every finding.
+          - name: deslop
+            command: nix develop .#lint --command deslop-please --allow .deslop-please.allow
+          - name: deslop-gui
+            command: nix develop .#lint --command deslop-please -F gui,layer-shell --allow .deslop-please.allow
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -237,13 +237,13 @@ pub(crate) fn parse_nvidia_smi(text: &str) -> Vec<GpuSnapshot> {
 }
 
 pub(crate) fn nvidia_smi_gpus() -> Vec<GpuSnapshot> {
-    let output = std::process::Command::new("nvidia-smi")
-        .args([
+    let output = crate::process::run_tool(
+        std::process::Command::new("nvidia-smi").args([
             "--query-gpu=utilization.gpu,memory.used,memory.total",
             "--format=csv,noheader,nounits",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output();
+        ]),
+        crate::process::TOOL_TIMEOUT,
+    );
     match output {
         Ok(output) if output.status.success() => {
             parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))

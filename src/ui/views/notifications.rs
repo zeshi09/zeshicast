@@ -33,9 +33,9 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     dnd.add_css_class("status-chip");
     top_bar.append(&dnd);
 
-    let toggle_dnd = Button::with_label("DND");
+    let toggle_dnd = Button::with_label("Do not disturb");
     toggle_dnd.add_css_class("action-bar-more");
-    let close_all = Button::with_label("Clear All");
+    let close_all = Button::with_label("Clear all");
     close_all.add_css_class("action-bar-more");
     // We're the notification daemon ourselves — there's no external panel to
     // open, so the Settings button is kept (struct compat) but hidden.
@@ -101,7 +101,8 @@ pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &Notificati
     view.close_all.set_sensitive(count > 0);
 
     let dnd_on = snapshot.dnd.unwrap_or(false);
-    view.dnd.set_text(if dnd_on { "DND On" } else { "" });
+    view.dnd
+        .set_text(if dnd_on { "Do not disturb" } else { "" });
     view.dnd.set_visible(dnd_on);
     if dnd_on {
         view.dnd.add_css_class("active");
@@ -121,6 +122,16 @@ pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &Notificati
 }
 
 fn set_notification_history_rows(list: &ListBox, snapshot: &NotificationSnapshot) {
+    // R2.12: keep the highlight on the same notification across a poll-driven
+    // rebuild instead of jumping back to the top.
+    let previous_name = list
+        .selected_row()
+        .map(|row| row.widget_name().to_string())
+        .filter(|name| !name.is_empty());
+    let previous_index = list
+        .selected_row()
+        .map(|row| row.index().max(0) as usize)
+        .unwrap_or(0);
     // Rows only: removing every child also took the empty-state placeholder.
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
@@ -129,6 +140,16 @@ fn set_notification_history_rows(list: &ListBox, snapshot: &NotificationSnapshot
     for entry in snapshot.history.iter().take(12) {
         list.append(&notification_history_row(entry));
     }
+
+    let names = snapshot
+        .history
+        .iter()
+        .take(12)
+        .map(|entry| entry.id.map(|id| format!("notif:{id}")).unwrap_or_default())
+        .collect::<Vec<_>>();
+    if let Some(index) = super::selection_target(previous_name.as_deref(), &names, previous_index) {
+        super::select_row_clamped(list, index);
+    }
 }
 
 fn notification_history_row(
@@ -136,6 +157,10 @@ fn notification_history_row(
 ) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
+    // R3.7: a critical notification keeps its red marker in the history too.
+    if entry.critical {
+        row.add_css_class("notif-critical");
+    }
 
     let layout = GtkBox::new(Orientation::Horizontal, 10);
     layout.set_margin_top(10);
@@ -193,6 +218,8 @@ fn notification_history_row(
     dismiss.add_css_class("kill-btn");
     dismiss.set_valign(gtk::Align::Start);
     dismiss.set_tooltip_text(Some("Dismiss notification"));
+    // R3.8: "×" is not a name a screen reader can read.
+    crate::ui::a11y::name(&dismiss, "Dismiss notification", None);
     if let Some(id) = entry.id {
         row.set_widget_name(&format!("notif:{id}"));
         let row_weak = row.downgrade();
@@ -212,7 +239,34 @@ pub fn dismiss_notification_row(row: &ListBoxRow) {
     if let Some(id_str) = row.widget_name().strip_prefix("notif:")
         && let Ok(id) = id_str.parse::<u32>()
     {
+        // R3.1: remember what the row said before the history loses it, so
+        // Ctrl+Z can put the notification back.
+        {
+            let snapshot = crate::services::notifications::notification_snapshot();
+            if let Some(entry) = snapshot.history.iter().find(|entry| entry.id == Some(id)) {
+                let undo = crate::ui::undo::UndoAction::RestoreNotification {
+                    app_name: entry.app_name.clone().unwrap_or_default(),
+                    summary: entry.summary.clone(),
+                    body: entry.body.clone().unwrap_or_default(),
+                };
+                let toast = undo.toast_label();
+                crate::ui::undo::remember(undo);
+                crate::ui::show_toast_for(
+                    None,
+                    crate::ui::ToastKind::Success,
+                    &format!("✓ {toast} — Ctrl+Z to undo"),
+                    Some(5000),
+                );
+            }
+        }
         crate::services::notifications::close_notification(id);
+        let list = row
+            .parent()
+            .and_then(|parent| parent.downcast::<ListBox>().ok());
+        let index = row.index().max(0) as usize;
         row.set_visible(false);
+        if let Some(list) = list {
+            super::select_row_clamped(&list, index);
+        }
     }
 }

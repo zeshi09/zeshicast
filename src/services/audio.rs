@@ -90,8 +90,18 @@ fn parse_wpctl_status_devices(output: &str, section: &str) -> Vec<AudioDeviceOpt
     devices
 }
 
+/// Run `wpctl` under the helper-tool deadline: a hung PipeWire session must not
+/// stall the poller or the volume keys (C18).
+fn wpctl_output(args: &[&str]) -> Option<crate::process::CappedRun> {
+    crate::process::run_tool(
+        Command::new("wpctl").args(args),
+        crate::process::TOOL_TIMEOUT,
+    )
+    .ok()
+}
+
 fn read_wpctl_status() -> Option<String> {
-    let output = Command::new("wpctl").arg("status").output().ok()?;
+    let output = wpctl_output(&["status"])?;
     output
         .status
         .success()
@@ -182,16 +192,90 @@ impl VolumeRequest {
     }
 }
 
+/// The volume after moving `current` by `delta` percent, kept within
+/// `0..=max` (`max` itself within PipeWire's 1..=150).
+pub fn target_volume(current: u8, delta: i16, max: u8) -> u8 {
+    let max = i16::from(max.clamp(1, 150));
+    (i16::from(current) + delta).clamp(0, max) as u8
+}
+
+/// `volume_max` from the global preferences; the default when it is absent
+/// or not a number.
+pub fn volume_max_from_preferences(preferences: &std::collections::HashMap<String, String>) -> u8 {
+    preferences
+        .get("volume_max")
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .map_or(DEFAULT_VOLUME_MAX, |max| max.clamp(1, 150))
+}
+
+/// Last `volume_max` a worker read from disk (0 = not read yet). The main
+/// thread predicts the OSD level from it instead of reading the preferences
+/// file on a key press (R4.3).
+static CACHED_VOLUME_MAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn cached_volume_max() -> Option<u8> {
+    match CACHED_VOLUME_MAX.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        max => Some(max),
+    }
+}
+
+pub fn remember_volume_max(max: u8) {
+    CACHED_VOLUME_MAX.store(max.clamp(1, 150), std::sync::atomic::Ordering::Relaxed);
+}
+
+impl VolumeRequest {
+    /// The level `self` should lead to, worked out from the last known
+    /// `current` without touching `wpctl`: what the OSD shows at once, before
+    /// the real answer arrives.
+    pub fn predict(&self, current: &AudioDeviceSnapshot, max: u8) -> AudioDeviceSnapshot {
+        let mut next = current.clone();
+        match *self {
+            Self::Up(step) => {
+                next.volume_percent = target_volume(current.volume_percent, i16::from(step), max);
+                next.muted = false;
+            }
+            Self::Down(step) => {
+                next.volume_percent = target_volume(current.volume_percent, -i16::from(step), max);
+            }
+            Self::Set(value) => {
+                next.volume_percent = target_volume(value, 0, max);
+                next.muted = false;
+            }
+            Self::ToggleMute | Self::ToggleMicMute => next.muted = !current.muted,
+        }
+        next
+    }
+
+    /// The device of `snapshot` this request acts on.
+    pub fn device_in<'a>(&self, snapshot: &'a AudioSnapshot) -> Option<&'a AudioDeviceSnapshot> {
+        match self {
+            Self::ToggleMicMute => snapshot.input.as_ref(),
+            _ => snapshot.output.as_ref(),
+        }
+    }
+}
+
 /// Carry out `request` and read the resulting level back; `None` when
 /// `wpctl` failed.
 pub fn apply_volume_request(request: VolumeRequest, max: u8) -> Option<AudioDeviceSnapshot> {
     for call in request.wpctl_calls(max) {
-        let status = Command::new("wpctl").args(&call).status().ok()?;
-        if !status.success() {
+        let call: Vec<&str> = call.iter().map(String::as_str).collect();
+        let output = wpctl_output(&call)?;
+        if !output.status.success() {
             return None;
         }
     }
     read_wpctl_volume(request.target())
+}
+
+/// Flip mute on `target` under the helper-tool deadline.
+pub fn toggle_mute(target: &str) -> Result<(), String> {
+    match wpctl_output(&["set-mute", target, "toggle"]) {
+        Some(output) if output.status.success() => Ok(()),
+        Some(output) => Err(format!("wpctl {}", output.status)),
+        None => Err("wpctl did not answer".to_string()),
+    }
 }
 
 /// The level of `@DEFAULT_AUDIO_SINK@` / `@DEFAULT_AUDIO_SOURCE@`.
@@ -200,10 +284,7 @@ pub(crate) fn read_default_volume(target: &str) -> Option<AudioDeviceSnapshot> {
 }
 
 fn read_wpctl_volume(target: &str) -> Option<AudioDeviceSnapshot> {
-    let output = Command::new("wpctl")
-        .args(["get-volume", target])
-        .output()
-        .ok()?;
+    let output = wpctl_output(&["get-volume", target])?;
     if !output.status.success() {
         return None;
     }
@@ -312,6 +393,85 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    fn device(volume_percent: u8, muted: bool) -> AudioDeviceSnapshot {
+        AudioDeviceSnapshot {
+            name: None,
+            volume_percent,
+            muted,
+        }
+    }
+
+    #[test]
+    fn target_volume_stays_within_zero_and_max() {
+        assert_eq!(target_volume(50, 5, 100), 55);
+        assert_eq!(target_volume(98, 5, 100), 100);
+        assert_eq!(target_volume(3, -5, 100), 0);
+        assert_eq!(target_volume(100, 10, 150), 110);
+        assert_eq!(
+            target_volume(0, 255, 255),
+            150,
+            "max itself is capped at 150"
+        );
+    }
+
+    #[test]
+    fn predicted_levels_match_what_wpctl_would_do() {
+        let current = device(40, true);
+        assert_eq!(
+            VolumeRequest::Up(5).predict(&current, 100),
+            device(45, false)
+        );
+        assert_eq!(
+            VolumeRequest::Down(5).predict(&current, 100),
+            device(35, true)
+        );
+        assert_eq!(
+            VolumeRequest::Set(130).predict(&current, 100),
+            device(100, false)
+        );
+        assert_eq!(
+            VolumeRequest::ToggleMute.predict(&current, 100),
+            device(40, false)
+        );
+        assert_eq!(
+            VolumeRequest::ToggleMicMute.predict(&device(70, false), 100),
+            device(70, true)
+        );
+    }
+
+    #[test]
+    fn requests_read_the_device_they_act_on() {
+        let snapshot = AudioSnapshot {
+            output: Some(device(10, false)),
+            input: Some(device(20, false)),
+            ..AudioSnapshot::default()
+        };
+        assert_eq!(
+            VolumeRequest::Up(5)
+                .device_in(&snapshot)
+                .map(|d| d.volume_percent),
+            Some(10)
+        );
+        assert_eq!(
+            VolumeRequest::ToggleMicMute
+                .device_in(&snapshot)
+                .map(|d| d.volume_percent),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn volume_max_comes_from_preferences_with_a_default() {
+        let mut preferences = std::collections::HashMap::new();
+        assert_eq!(volume_max_from_preferences(&preferences), 100);
+        preferences.insert("volume_max".to_string(), " 130 ".to_string());
+        assert_eq!(volume_max_from_preferences(&preferences), 130);
+        preferences.insert("volume_max".to_string(), "loud".to_string());
+        assert_eq!(volume_max_from_preferences(&preferences), 100);
+        preferences.insert("volume_max".to_string(), "200".to_string());
+        assert_eq!(volume_max_from_preferences(&preferences), 150);
     }
 
     #[test]

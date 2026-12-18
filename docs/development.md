@@ -40,6 +40,26 @@ Supply chain check:
 nix shell nixpkgs#cargo-deny -c cargo deny check
 ```
 
+## Structure Lint
+
+[`deslop-please`](https://github.com/deterministic-machines/deslop-please)
+(pinned in `flake.nix`, available in `nix develop .#lint`) flags module cycles, wide
+directories, shallow modules and the like. New code adds no module cycles and
+no wide directories. Before pushing run both:
+
+```bash
+nix develop .#lint --command deslop-please --allow .deslop-please.allow
+nix develop .#lint --command deslop-please -F gui,layer-shell --allow .deslop-please.allow
+```
+
+The second sees the code behind `#[cfg(feature = "gui")]` (`src/ui`). CI runs
+both (`deslop`, `deslop-gui`), and `nix flake check` runs the first.
+
+`.deslop-please.allow` lists existing debt and only shrinks: never add a line
+to silence a new finding, fix the structure instead. Regenerate it with
+`deslop-please -F gui,layer-shell --update-allow .deslop-please.allow` only
+after paying debt off, and commit the smaller list.
+
 ## Timing Marks
 
 `ZESHICAST_TRACE=1` logs where the time goes (Q2.1), with a `trace:` prefix:
@@ -198,13 +218,22 @@ rest of `ui` uses:
 
 - `ui/launcher/mod.rs` — `GuiState`, `ensure_ui`, presenting the window, and the
   launcher's own tests;
-- `ui/launcher/build.rs` — widget construction (`build_ui` and the action bar);
+- `ui/launcher/context.rs` — `LauncherContext` (R8.6): the window, the shared
+  state and every view in one cloneable struct; handlers take `&LauncherContext`
+  instead of up to 23 positional arguments;
+- `ui/launcher/build.rs` — widget construction (`build_ui`, `build_context`);
+- `ui/launcher/wire/` — signal wiring, one module per part of the palette, each
+  with a `wire(ctx)`; `wire::connect` runs them in order;
+- `ui/launcher/dispatch.rs` — the one dispatch for running an action
+  (`dispatch_action`: Enter, the Run button, a row click, `--cmd run`) and for
+  opening a view (`show_view`: launcher commands, global chords, view names);
 - `ui/launcher/results.rs` — actions into rows, and a row back into its action;
 - `ui/launcher/views.rs` — switching to and filling the sub-views;
 - `ui/launcher/run.rs` — running a selected action, confirmations, the form panel;
 - `ui/launcher/scripts.rs` — script actions and their stdout capture;
-- `ui/keybindings.rs` — key handling, which takes a `LauncherUi` context (the
-  window, the shared state and every view) instead of 32 positional arguments.
+- `ui/launcher/interaction.rs` — the confirmation text and leaving the palette,
+  shared by `run` and `scripts` so neither depends on the other;
+- `ui/keybindings.rs` — key handling, on the same `LauncherContext`.
 
 `src/app.rs` followed the same treatment (P5.3): `app/mod.rs` holds the types,
 loading and search, and the model's own behaviours live in `app/clipboard.rs`,

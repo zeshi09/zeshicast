@@ -6,7 +6,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
     ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, Entry, EventControllerKey,
-    Orientation, StringList,
+    Label, Orientation, StringList,
 };
 
 use crate::action::{Action, ActionFormField, CommandArgumentKind};
@@ -20,9 +20,9 @@ where
     };
     let Some(panel) = super::action_panel(
         parent,
-        &format!("{} — Fill arguments", form.name),
+        &format!("{} — fill arguments", form.name),
         480,
-        60 + form.fields.len() as i32 * 60,
+        100 + form.fields.len() as i32 * 60,
     ) else {
         return;
     };
@@ -36,9 +36,12 @@ where
     for field in &form.fields {
         let row = GtkBox::new(Orientation::Horizontal, 8);
 
-        let label = gtk::Label::new(Some(&field.name));
+        let label = Label::new(Some(&field.name));
         label.set_width_chars(14);
         label.set_xalign(1.0);
+        if field.required {
+            label.set_tooltip_text(Some("Required"));
+        }
         row.append(&label);
 
         let widget = form_widget(field);
@@ -52,8 +55,16 @@ where
         field_widgets.push((field.name.clone(), widget));
     }
 
+    let error = crate::ui::panels::panel_error_label();
+    root.append(&error);
+
     let btn_row = GtkBox::new(Orientation::Horizontal, 8);
+    btn_row.set_halign(gtk::Align::End);
+    btn_row.set_margin_top(8);
+    let cancel_btn = Button::with_label("Cancel");
     let submit_btn = Button::builder().label("Run").build();
+    submit_btn.add_css_class("suggested-action");
+    btn_row.append(&cancel_btn);
     btn_row.append(&submit_btn);
     root.append(&btn_row);
 
@@ -62,34 +73,54 @@ where
     let on_submit: Rc<dyn Fn(Action, HashMap<String, String>)> = Rc::new(on_submit);
     let form_fields = form.fields.clone();
 
-    {
+    let submit: Rc<dyn Fn()> = {
         let panel = panel.clone();
         let action = action.clone();
         let field_widgets = field_widgets.clone();
         let form_fields = form_fields.clone();
         let on_submit = Rc::clone(&on_submit);
-        submit_btn.connect_clicked(move |_| {
+        let error = error.clone();
+        Rc::new(move || {
             let values = collect_form_values(&field_widgets, &form_fields);
+            if let Some(missing) = missing_required(&form_fields, &values) {
+                crate::ui::panels::show_panel_error(&error, &format!("{missing} is required"));
+                return;
+            }
             on_submit(action.clone(), values);
             panel.close();
-        });
+        })
+    };
+
+    {
+        let submit = Rc::clone(&submit);
+        submit_btn.connect_clicked(move |_| submit());
+    }
+    {
+        let panel = panel.clone();
+        cancel_btn.connect_clicked(move |_| panel.close());
     }
 
     {
         let panel_keys = panel.clone();
-        let action = action.clone();
-        let field_widgets = field_widgets.clone();
-        let on_submit = Rc::clone(&on_submit);
+        let submit = Rc::clone(&submit);
         let key_controller = EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_controller.connect_key_pressed(move |_, key, _, _| match key {
             gdk::Key::Escape => {
                 panel_keys.close();
                 glib::Propagation::Stop
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                let values = collect_form_values(&field_widgets, &form_fields);
-                on_submit(action.clone(), values);
-                panel_keys.close();
+                // A focused toggle or drop-down should get Return itself, not
+                // submit the form out from under the user (R2.2).
+                if let Some(focused) = gtk::prelude::RootExt::focus(&panel_keys)
+                    && (focused.is::<DropDown>()
+                        || focused.is::<CheckButton>()
+                        || focused.is::<Button>())
+                {
+                    return glib::Propagation::Proceed;
+                }
+                submit();
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -103,26 +134,41 @@ where
     panel.present();
 }
 
+fn missing_required(
+    form_fields: &[ActionFormField],
+    values: &HashMap<String, String>,
+) -> Option<String> {
+    form_fields.iter().find_map(|field| {
+        if !field.required {
+            return None;
+        }
+        match field.kind {
+            CommandArgumentKind::Bool => None,
+            _ => {
+                let value = values.get(&field.name).map(String::as_str).unwrap_or("");
+                value.trim().is_empty().then(|| field.name.clone())
+            }
+        }
+    })
+}
+
 fn form_widget(field: &ActionFormField) -> gtk::Widget {
     match field.kind {
-        CommandArgumentKind::Bool => CheckButton::builder()
-            .label(&field.name)
-            .active(
-                field.current_value == "true"
-                    || field.current_value == "1"
-                    || field.current_value == "yes",
-            )
-            .build()
-            .upcast(),
+        CommandArgumentKind::Bool => {
+            // The row already prints the field name; a labelled checkbox would
+            // repeat it.
+            CheckButton::builder()
+                .active(
+                    field.current_value == "true"
+                        || field.current_value == "1"
+                        || field.current_value == "yes",
+                )
+                .build()
+                .upcast()
+        }
         CommandArgumentKind::Enum if !field.options.is_empty() => {
-            let string_list = StringList::new(
-                field
-                    .options
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
+            let options: Vec<&str> = field.options.iter().map(String::as_str).collect();
+            let string_list = StringList::new(&options);
             let selected = field
                 .options
                 .iter()
@@ -173,4 +219,40 @@ fn collect_form_values(
         values.insert(name.clone(), value);
     }
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::CommandArgumentKind;
+
+    fn field(name: &str, kind: CommandArgumentKind, required: bool) -> ActionFormField {
+        ActionFormField {
+            name: name.to_string(),
+            kind,
+            required,
+            default: String::new(),
+            options: Vec::new(),
+            current_value: String::new(),
+            percent_encoded: false,
+        }
+    }
+
+    #[test]
+    fn a_required_argument_that_is_missing_is_named() {
+        let fields = vec![
+            field("target", CommandArgumentKind::Text, true),
+            field("verbose", CommandArgumentKind::Bool, true),
+        ];
+        let mut values = HashMap::new();
+        values.insert("target".to_string(), "  ".to_string());
+        values.insert("verbose".to_string(), "false".to_string());
+        assert_eq!(
+            missing_required(&fields, &values),
+            Some("target".to_string())
+        );
+
+        values.insert("target".to_string(), "example.com".to_string());
+        assert_eq!(missing_required(&fields, &values), None);
+    }
 }

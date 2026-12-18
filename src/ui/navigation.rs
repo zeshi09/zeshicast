@@ -52,7 +52,7 @@ impl LauncherView {
         match self {
             Self::Root => "",
             Self::Actions => "Actions",
-            Self::AiChat => "AI Chat",
+            Self::AiChat => "AI chat",
             Self::Audio => "Audio",
             Self::Clipboard => "Clipboard",
             Self::Dashboard => "Dashboard",
@@ -65,18 +65,24 @@ impl LauncherView {
             Self::Preferences => "Preferences",
             Self::ScriptOutput => "Output",
             Self::Snippets => "Snippets",
-            Self::SystemMonitor => "System Monitor",
-            Self::WindowGrid => "Window Grid",
+            Self::SystemMonitor => "System monitor",
+            Self::WindowGrid => "Window grid",
         }
     }
 }
 
 type ViewCallback = Box<dyn Fn(LauncherView)>;
 
+type SavedFocus = Option<gtk::glib::WeakRef<gtk::Widget>>;
+
 #[derive(Clone)]
 pub struct NavigationStack {
     stack: Stack,
     history: Rc<RefCell<Vec<LauncherView>>>,
+    /// R2.3: focus of each history level, captured when a view is pushed over
+    /// it, so Esc restores the view's focus instead of always jumping to the
+    /// search entry.
+    saved_focus: Rc<RefCell<Vec<SavedFocus>>>,
     callbacks: Rc<RefCell<Vec<ViewCallback>>>,
 }
 
@@ -87,12 +93,14 @@ impl NavigationStack {
         Self {
             stack,
             history: Rc::new(RefCell::new(vec![LauncherView::Root])),
+            saved_focus: Rc::new(RefCell::new(vec![None])),
             callbacks: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    pub fn widget(&self) -> &Stack {
-        &self.stack
+    /// Append the page stack to `parent`, keeping the stack itself private.
+    pub fn attach_to(&self, parent: &impl IsA<gtk::Box>) {
+        parent.as_ref().append(&self.stack);
     }
 
     pub fn add_page(&self, view: LauncherView, child: &impl IsA<Widget>) {
@@ -109,7 +117,16 @@ impl NavigationStack {
 
     pub fn push(&self, view: LauncherView) {
         if self.current() != view {
+            let focus = self
+                .stack
+                .root()
+                .and_then(|root| gtk::prelude::RootExt::focus(&root))
+                .map(|widget| widget.downgrade());
+            if let Some(slot) = self.saved_focus.borrow_mut().last_mut() {
+                *slot = focus;
+            }
             self.history.borrow_mut().push(view);
+            self.saved_focus.borrow_mut().push(None);
         }
         self.stack.set_visible_child_name(view.name());
         self.notify(view);
@@ -123,15 +140,31 @@ impl NavigationStack {
             }
             history.pop();
         }
+        self.saved_focus.borrow_mut().pop();
 
         let current = self.current();
         self.stack.set_visible_child_name(current.name());
         self.notify(current);
+        // R2.3: put focus back where it was in the view we return to. The
+        // view-changed callback focuses the search entry when we reach Root.
+        if current != LauncherView::Root {
+            let restore = self
+                .saved_focus
+                .borrow_mut()
+                .last_mut()
+                .and_then(|slot| slot.take());
+            if let Some(widget) = restore.and_then(|weak| weak.upgrade()) {
+                widget.grab_focus();
+            }
+        } else if let Some(slot) = self.saved_focus.borrow_mut().last_mut() {
+            *slot = None;
+        }
         Some(current)
     }
 
     pub fn reset(&self) {
         *self.history.borrow_mut() = vec![LauncherView::Root];
+        *self.saved_focus.borrow_mut() = vec![None];
         self.stack.set_visible_child_name(LauncherView::Root.name());
         self.notify(LauncherView::Root);
     }

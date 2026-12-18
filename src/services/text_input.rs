@@ -5,7 +5,11 @@ pub fn is_wtype_available() -> bool {
 /// `sh` script that waits for the palette to hide and the compositor to hand
 /// keyboard focus back to the previous window, then becomes `wtype` with the
 /// positional arguments. The arguments are never spliced into the script.
-const WTYPE_AFTER_REFOCUS: &str = "sleep 0.2; exec wtype \"$@\"";
+///
+/// `--` ends wtype's own option parsing: a typed text starting with `-`
+/// (a bullet, "--flag") must reach the compositor as text, not as a wtype
+/// flag (R1.5).
+const WTYPE_AFTER_REFOCUS: &str = "sleep 0.2; exec wtype -- \"$@\"";
 
 /// `sh` argv that runs `wtype args…` after the refocus delay.
 fn wtype_after_refocus_argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
@@ -21,11 +25,13 @@ fn wtype_after_refocus_argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// without a daemon the palette's process exits right after hiding, and a
 /// thread would die with it before typing anything. The child is still
 /// spawned through `crate::process` (N-15) and reaped while we live (M-9).
-fn wtype_after_refocus(args: &[&str]) {
-    if let Err(error) =
-        crate::process::spawn_detached_program("sh", &wtype_after_refocus_argv(args))
-    {
-        log::warn!("could not start wtype: {error}");
+fn wtype_after_refocus(args: &[&str]) -> bool {
+    match crate::process::spawn_detached_program("sh", &wtype_after_refocus_argv(args)) {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("could not start wtype: {error}");
+            false
+        }
     }
 }
 
@@ -33,12 +39,12 @@ fn wtype_after_refocus(args: &[&str]) {
 ///
 /// The caller puts the value on the clipboard first (synchronously, through
 /// the `ExecutionRequest::Copy` path), so the paste reads the new content.
-pub fn paste_via_wtype() {
-    wtype_after_refocus(&["-M", "ctrl", "v", "-m", "ctrl"]);
+pub fn paste_via_wtype() -> bool {
+    wtype_after_refocus(&["-M", "ctrl", "v", "-m", "ctrl"])
 }
 
-pub fn type_text_via_wtype(text: &str) {
-    wtype_after_refocus(&[text]);
+pub fn type_text_via_wtype(text: &str) -> bool {
+    wtype_after_refocus(&[text])
 }
 
 #[cfg(test)]
@@ -60,7 +66,7 @@ mod tests {
         // must arrive unchanged, metacharacters included, and nothing else.
         let script = WTYPE_AFTER_REFOCUS
             .replace("sleep 0.2; ", "")
-            .replace("exec wtype", "printf '%s\\n'");
+            .replace("exec wtype --", "printf '%s\\n'");
         let hostile = "$(echo pwned) `id` ; rm -rf ~ \"q\"";
         let output = std::process::Command::new("sh")
             .args(["-c", &script, "sh", "-M", "ctrl", hostile])
@@ -71,5 +77,16 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             format!("-M\nctrl\n{hostile}\n")
         );
+    }
+
+    #[test]
+    fn wtype_gets_an_option_terminator() {
+        // R1.5: without `--`, typing "- bullet" makes wtype treat it as a flag.
+        assert!(
+            WTYPE_AFTER_REFOCUS.contains("exec wtype -- "),
+            "{WTYPE_AFTER_REFOCUS}"
+        );
+        let argv = wtype_after_refocus_argv(&["- bullet"]);
+        assert_eq!(argv, vec!["-c", WTYPE_AFTER_REFOCUS, "sh", "- bullet"]);
     }
 }

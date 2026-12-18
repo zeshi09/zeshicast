@@ -313,27 +313,22 @@ mod tests {
     }
 
     fn temp_pid_file(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "zeshicast-rpc-{tag}-{}-{nanos}.pid",
-            std::process::id()
-        ))
+        tempfile::Builder::new()
+            .prefix("zeshicast-rpc-")
+            .tempdir()
+            .unwrap()
+            .keep()
+            .join(format!("{tag}.pid"))
     }
 
-    fn wait_for_pid(path: &Path) -> i32 {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(path)
-                && let Ok(pid) = text.trim().parse::<i32>()
-            {
-                return pid;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("child never wrote its pid to {}", path.display());
+    /// The pid the child wrote before it did anything else. Every call returns
+    /// only after the child has run past that line (it answered, or its stdin
+    /// closed), so no polling is needed.
+    fn read_pid(path: &Path) -> i32 {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or_else(|| panic!("child never wrote its pid to {}", path.display()))
     }
 
     fn pid_is_alive(pid: i32) -> bool {
@@ -367,7 +362,7 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "call was not bounded: {elapsed:?}"
         );
-        let pid = wait_for_pid(&pid_file);
+        let pid = read_pid(&pid_file);
         assert!(!pid_is_alive(pid), "child {pid} is still alive");
         std::fs::remove_file(&pid_file).ok();
     }
@@ -408,7 +403,7 @@ mod tests {
             err.contains("Failed to write to stdin") || err.contains("timed out"),
             "unexpected error: {err}"
         );
-        let pid = wait_for_pid(&pid_file);
+        let pid = read_pid(&pid_file);
         assert!(!pid_is_alive(pid), "child {pid} is still alive");
         std::fs::remove_file(&pid_file).ok();
     }

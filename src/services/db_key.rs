@@ -16,8 +16,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::crypto::{Cipher, KEY_LEN, random_bytes};
+use crate::clock::{Clock, SystemClock};
 
 pub(crate) const KEY_FILE: &str = "db.key";
 const CHECK_PLAINTEXT: &[u8] = b"zeshicast key check v1";
@@ -28,7 +30,7 @@ pub(crate) enum KeyError {
     /// does not match. Data stays unreadable until the user clears it.
     Lost(String),
     /// The key store is there but cannot answer now (keyring locked, I/O).
-    /// Nothing is cached, the next call tries again.
+    /// Remembered for [`UNAVAILABLE_TTL`], then the next call tries again.
     Unavailable(String),
 }
 
@@ -44,7 +46,10 @@ impl std::fmt::Display for KeyError {
                  \"zeshicast database key\"), or start over with \
                  `zeshicast --reset-encrypted-data`, which deletes them"
             ),
-            Self::Unavailable(reason) => write!(f, "the database key is unavailable: {reason}"),
+            Self::Unavailable(reason) => write!(
+                f,
+                "the database key is unavailable: {reason}. Unlock or start the keyring and try again; nothing has been deleted"
+            ),
         }
     }
 }
@@ -63,38 +68,144 @@ impl KeyStore {
             Self::SecretService => "secret-service",
         }
     }
+
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "file" => Some(Self::File),
+            "secret-service" => Some(Self::SecretService),
+            _ => None,
+        }
+    }
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, Arc<Cipher>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Cipher>>>> = OnceLock::new();
+/// A keyring lookup: the key, `None` when there is no item.
+type KeyLookup = Result<Option<[u8; KEY_LEN]>, KeyError>;
+
+/// How long a keyring that did not answer is left alone. Every keyed job and
+/// every [`existing_cipher`] call (both on the storage worker) would otherwise
+/// wait out the D-Bus timeout again while the Secret Service is locked or hung,
+/// stalling every queued write behind it.
+const UNAVAILABLE_TTL: Duration = Duration::from_secs(15);
+
+enum Cached {
+    Ready(Arc<Cipher>),
+    /// The Secret Service failed with this reason at this time.
+    Unavailable(String, Instant),
+}
+
+fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Forget cached keys (after `--reset-encrypted-data`, and in tests).
+fn cached_cipher(config_dir: &Path) -> Option<Arc<Cipher>> {
+    match cache().lock().ok()?.get(config_dir)? {
+        Cached::Ready(cipher) => Some(Arc::clone(cipher)),
+        Cached::Unavailable(..) => None,
+    }
+}
+
+/// The reason the keyring failed, while that is recent enough to trust.
+fn recent_unavailable(config_dir: &Path, now: Instant) -> Option<KeyError> {
+    match cache().lock().ok()?.get(config_dir)? {
+        Cached::Unavailable(reason, at) if now.saturating_duration_since(*at) < UNAVAILABLE_TTL => {
+            Some(KeyError::Unavailable(reason.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn remember(config_dir: &Path, entry: Cached) {
+    if let Ok(mut cache) = cache().lock() {
+        cache.insert(config_dir.to_path_buf(), entry);
+    }
+}
+
+/// Ask the keyring unless it failed within [`UNAVAILABLE_TTL`]; a new
+/// `Unavailable` answer is remembered.
+fn find_unless_recently_unavailable(
+    config_dir: &Path,
+    find: impl Fn(&Path) -> KeyLookup,
+    clock: &impl Clock,
+) -> KeyLookup {
+    if let Some(error) = recent_unavailable(config_dir, clock.now()) {
+        return Err(error);
+    }
+    let found = find(config_dir);
+    if let Err(KeyError::Unavailable(reason)) = &found {
+        remember(config_dir, Cached::Unavailable(reason.clone(), clock.now()));
+    }
+    found
+}
+
+/// Forget cached keys and a remembered keyring failure (after
+/// `--reset-encrypted-data`, an import, and in tests).
 pub(crate) fn forget(config_dir: &Path) {
     if let Ok(mut cache) = cache().lock() {
         cache.remove(config_dir);
     }
 }
 
-/// The cipher for `config_dir`, creating a key on first use. `check` reads
-/// and writes the database's check value: `Some(blob)` when one is stored,
-/// and `store` saves a new one together with where the key went.
+/// Forget only a remembered keyring failure, so the next keyed call asks the
+/// key store again: an explicit retry, when the user may just have unlocked
+/// the keyring and must not be told "unavailable" for up to
+/// [`UNAVAILABLE_TTL`] more (M4). A key already found stays cached.
+pub(crate) fn forget_unavailable(config_dir: &Path) {
+    if let Ok(mut cache) = cache().lock()
+        && matches!(cache.get(config_dir), Some(Cached::Unavailable(..)))
+    {
+        cache.remove(config_dir);
+    }
+}
+
+/// The cipher for `config_dir`, creating a key on first use. `stored_check`
+/// is the database's check value (`Some(blob)` once a key was set up) and
+/// `stored_store` where that key was kept; `store_check` saves a new check
+/// value together with where its key went.
 pub(crate) fn cipher_for(
     config_dir: &Path,
     stored_check: Option<Vec<u8>>,
+    stored_store: Option<KeyStore>,
     store_check: impl FnOnce(&[u8], KeyStore) -> std::io::Result<()>,
 ) -> Result<Arc<Cipher>, KeyError> {
-    if let Some(cipher) = cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(config_dir).cloned())
-    {
+    cipher_for_with(
+        config_dir,
+        stored_check,
+        stored_store,
+        store_check,
+        secret_service::find,
+        secret_service::store,
+        &SystemClock,
+    )
+}
+
+/// R1.11: the lookup and store are closures so tests can act as a locked or
+/// unreachable keyring; the clock times how long such a failure is trusted.
+fn cipher_for_with(
+    config_dir: &Path,
+    stored_check: Option<Vec<u8>>,
+    stored_store: Option<KeyStore>,
+    store_check: impl FnOnce(&[u8], KeyStore) -> std::io::Result<()>,
+    find: impl Fn(&Path) -> KeyLookup,
+    store: impl Fn(&Path, &[u8; KEY_LEN]) -> bool,
+    clock: &impl Clock,
+) -> Result<Arc<Cipher>, KeyError> {
+    if let Some(cipher) = cached_cipher(config_dir) {
         return Ok(cipher);
     }
     let found = match read_key_file(config_dir)? {
         Some(key) => Some((key, KeyStore::File)),
-        None => secret_service::find(config_dir)?.map(|key| (key, KeyStore::SecretService)),
+        // The database remembers its key was in the file: a missing file is
+        // a lost key, not a reason to ask the keyring.
+        None if stored_check.is_some() && stored_store == Some(KeyStore::File) => None,
+        None => match find_unless_recently_unavailable(config_dir, &find, clock) {
+            Ok(key) => key.map(|key| (key, KeyStore::SecretService)),
+            // A database whose key was set up cannot be opened while the
+            // key store is only unreachable: that is not a lost key.
+            Err(error) if stored_check.is_some() => return Err(error),
+            // A fresh database (no check value yet) falls back to the file.
+            Err(_) => None,
+        },
     };
     let cipher = match (found, stored_check) {
         (Some((key, _)), Some(check)) => {
@@ -120,7 +231,7 @@ pub(crate) fn cipher_for(
         (None, None) => {
             let key = random_bytes::<KEY_LEN>()
                 .map_err(|error| KeyError::Unavailable(error.to_string()))?;
-            let store = if secret_service::store(config_dir, &key) {
+            let store = if store(config_dir, &key) {
                 KeyStore::SecretService
             } else {
                 write_key_file(config_dir, &key)
@@ -134,9 +245,7 @@ pub(crate) fn cipher_for(
         }
     };
     let cipher = Arc::new(cipher);
-    if let Ok(mut cache) = cache().lock() {
-        cache.insert(config_dir.to_path_buf(), Arc::clone(&cipher));
-    }
+    remember(config_dir, Cached::Ready(Arc::clone(&cipher)));
     Ok(cipher)
 }
 
@@ -183,6 +292,36 @@ fn write_key_file(config_dir: &Path, key: &[u8; KEY_LEN]) -> std::io::Result<()>
         .open(config_dir.join(KEY_FILE))?;
     file.write_all(key)?;
     file.sync_all()
+}
+
+/// The cipher for `config_dir` only when a key already exists: never creates
+/// one. Used for the `usage` identity of clipboard/snippet/calculator values
+/// (R1.7), which must not mint a key on its own.
+/// It runs on the storage worker (R4.2: the GTK main thread only reads the
+/// cached `storage::usage_cipher`); a keyring that just failed is not asked
+/// again within [`UNAVAILABLE_TTL`].
+pub(crate) fn existing_cipher(config_dir: &Path) -> Option<Arc<Cipher>> {
+    existing_cipher_with(config_dir, secret_service::find, &SystemClock)
+}
+
+fn existing_cipher_with(
+    config_dir: &Path,
+    find: impl Fn(&Path) -> KeyLookup,
+    clock: &impl Clock,
+) -> Option<Arc<Cipher>> {
+    if let Some(cipher) = cached_cipher(config_dir) {
+        return Some(cipher);
+    }
+    let key = match read_key_file(config_dir) {
+        Ok(Some(key)) => key,
+        _ => match find_unless_recently_unavailable(config_dir, find, clock) {
+            Ok(Some(key)) => key,
+            _ => return None,
+        },
+    };
+    let cipher = Arc::new(Cipher::new(&key));
+    remember(config_dir, Cached::Ready(Arc::clone(&cipher)));
+    Some(cipher)
 }
 
 /// The key bytes, for an export that carries history: the archive then
@@ -247,6 +386,17 @@ mod secret_service {
         fn object_path(&self) -> Option<ObjectPath> {
             ObjectPath::try_from(self.path.clone()).ok()
         }
+
+        /// A Secret Service call on this session's bus connection.
+        fn call(
+            &self,
+            path: &str,
+            interface: &str,
+            method: &str,
+            params: glib::Variant,
+        ) -> Option<glib::Variant> {
+            call(&self.bus, path, interface, method, params)
+        }
     }
 
     impl Drop for Session {
@@ -292,16 +442,19 @@ mod secret_service {
     /// The stored key, `Ok(None)` when there is no item (or no service).
     pub(super) fn find(config_dir: &Path) -> Result<Option<[u8; KEY_LEN]>, KeyError> {
         let Some(session) = Session::open() else {
-            return Ok(None);
+            return Err(KeyError::Unavailable(
+                "the secret service is not answering".to_string(),
+            ));
         };
-        let Some(found) = call(
-            &session.bus,
+        let Some(found) = session.call(
             SERVICE_PATH,
             SERVICE,
             "SearchItems",
             (attributes(config_dir),).to_variant(),
         ) else {
-            return Ok(None);
+            return Err(KeyError::Unavailable(
+                "the secret service did not answer the search".to_string(),
+            ));
         };
         let unlocked = paths(&found.child_value(0));
         let locked = paths(&found.child_value(1));
@@ -315,10 +468,11 @@ mod secret_service {
         };
         let items: Vec<ObjectPath> = ObjectPath::try_from(item.clone()).into_iter().collect();
         let Some(session_path) = session.object_path() else {
-            return Ok(None);
+            return Err(KeyError::Unavailable(
+                "the secret service returned a bad session path".to_string(),
+            ));
         };
-        let Some(secrets) = call(
-            &session.bus,
+        let Some(secrets) = session.call(
             SERVICE_PATH,
             SERVICE,
             "GetSecrets",
@@ -350,8 +504,7 @@ mod secret_service {
         let Some(session) = Session::open() else {
             return false;
         };
-        let Some(alias) = call(
-            &session.bus,
+        let Some(alias) = session.call(
             SERVICE_PATH,
             SERVICE,
             "ReadAlias",
@@ -382,8 +535,7 @@ mod secret_service {
             key.to_vec(),
             "application/octet-stream",
         );
-        let Some(created) = call(
-            &session.bus,
+        let Some(created) = session.call(
             &collection,
             "org.freedesktop.Secret.Collection",
             "CreateItem",
@@ -400,8 +552,7 @@ mod secret_service {
         let Some(session) = Session::open() else {
             return;
         };
-        let Some(found) = call(
-            &session.bus,
+        let Some(found) = session.call(
             SERVICE_PATH,
             SERVICE,
             "SearchItems",
@@ -410,8 +561,7 @@ mod secret_service {
             return;
         };
         for item in paths(&found.child_value(0)) {
-            let _ = call(
-                &session.bus,
+            let _ = session.call(
                 &item,
                 "org.freedesktop.Secret.Item",
                 "Delete",
@@ -454,7 +604,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp("new");
         let mut stored = None;
-        let cipher = cipher_for(dir.path(), None, |check, store| {
+        let cipher = cipher_for(dir.path(), None, None, |check, store| {
             stored = Some((check.to_vec(), store));
             Ok(())
         })
@@ -468,7 +618,10 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
 
         forget(dir.path());
-        let again = cipher_for(dir.path(), Some(check), |_, _| panic!("already set up")).unwrap();
+        let again = cipher_for(dir.path(), Some(check), None, |_, _| {
+            panic!("already set up")
+        })
+        .unwrap();
         let sealed = cipher.seal(b"x").unwrap();
         assert_eq!(again.open(&sealed).unwrap(), b"x");
     }
@@ -477,7 +630,7 @@ mod tests {
     fn a_missing_or_wrong_key_fails_closed() {
         let dir = temp("lost");
         let mut check = Vec::new();
-        cipher_for(dir.path(), None, |value, _| {
+        cipher_for(dir.path(), None, None, |value, _| {
             check = value.to_vec();
             Ok(())
         })
@@ -485,7 +638,7 @@ mod tests {
 
         forget(dir.path());
         std::fs::remove_file(dir.path().join(KEY_FILE)).unwrap();
-        let error = cipher_for(dir.path(), Some(check.clone()), |_, _| {
+        let error = cipher_for(dir.path(), Some(check.clone()), None, |_, _| {
             panic!("must not set up a new key over encrypted data")
         })
         .err()
@@ -495,10 +648,150 @@ mod tests {
         assert!(!dir.path().join(KEY_FILE).exists(), "no new key was made");
 
         std::fs::write(dir.path().join(KEY_FILE), [9u8; KEY_LEN]).unwrap();
-        let error = cipher_for(dir.path(), Some(check), |_, _| unreachable!())
+        let error = cipher_for(dir.path(), Some(check), None, |_, _| unreachable!())
             .err()
             .unwrap();
         assert!(error.to_string().contains("does not match"), "{error}");
+    }
+
+    #[test]
+    fn an_unreachable_secret_service_is_unavailable_not_lost() {
+        let dir = temp("unreachable-keyring");
+        let mut check = Vec::new();
+        cipher_for_with(
+            dir.path(),
+            None,
+            None,
+            |value, store| {
+                check = value.to_vec();
+                assert_eq!(store, KeyStore::SecretService);
+                Ok(())
+            },
+            |_| Ok(Some([7u8; KEY_LEN])),
+            |_, _| true,
+            &SystemClock,
+        )
+        .unwrap();
+
+        forget(dir.path());
+        let error = cipher_for_with(
+            dir.path(),
+            Some(check.clone()),
+            Some(KeyStore::SecretService),
+            |_, _| panic!("must not set up a new key over encrypted data"),
+            |_| {
+                Err(KeyError::Unavailable(
+                    "the secret service is not answering".to_string(),
+                ))
+            },
+            |_, _| panic!("must not store while the keyring is unreachable"),
+            &SystemClock,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, KeyError::Unavailable(_)), "{error}");
+        assert!(
+            !error.to_string().contains("--reset-encrypted-data"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join(KEY_FILE).exists(),
+            "no fallback key was made"
+        );
+
+        // Only the failure was remembered, not a key: once the keyring
+        // answers again the key opens the data.
+        forget(dir.path());
+        let cipher = cipher_for_with(
+            dir.path(),
+            Some(check),
+            Some(KeyStore::SecretService),
+            |_, _| unreachable!("the check already matches"),
+            |_| Ok(Some([7u8; KEY_LEN])),
+            |_, _| unreachable!(),
+            &SystemClock,
+        )
+        .unwrap();
+        let sealed = cipher.seal(b"x").unwrap();
+        assert_eq!(cipher.open(&sealed).unwrap(), b"x");
+    }
+
+    /// A locked or hung keyring is asked once per TTL, not on every keyed
+    /// job or every main-thread `existing_cipher` call.
+    #[test]
+    fn an_unavailable_keyring_is_not_asked_again_within_the_ttl() {
+        use crate::clock::FakeClock;
+        use std::cell::Cell;
+
+        let dir = temp("unavailable-ttl");
+        let clock = FakeClock::new();
+        let asked = Cell::new(0);
+        let locked = |_: &Path| {
+            asked.set(asked.get() + 1);
+            Err(KeyError::Unavailable("locked".to_string()))
+        };
+        let open = |find: &dyn Fn(&Path) -> KeyLookup| {
+            cipher_for_with(
+                dir.path(),
+                Some(b"sealed check".to_vec()),
+                Some(KeyStore::SecretService),
+                |_, _| unreachable!("the database already has a key"),
+                find,
+                |_, _| unreachable!("never stores over encrypted data"),
+                &clock,
+            )
+        };
+
+        assert!(matches!(open(&locked), Err(KeyError::Unavailable(_))));
+        assert_eq!(asked.get(), 1);
+
+        clock.advance(UNAVAILABLE_TTL - Duration::from_secs(1));
+        let error = open(&locked).err().unwrap();
+        assert_eq!(error, KeyError::Unavailable("locked".to_string()));
+        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert_eq!(asked.get(), 1, "the cached failure answered both calls");
+
+        clock.advance(Duration::from_secs(1));
+        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert_eq!(asked.get(), 2, "past the TTL the keyring is asked again");
+
+        forget(dir.path());
+        assert!(matches!(open(&locked), Err(KeyError::Unavailable(_))));
+        assert_eq!(asked.get(), 3, "forget() clears the remembered failure");
+
+        // A key file that appears meanwhile (an import) is still read.
+        std::fs::write(dir.path().join(KEY_FILE), [3u8; KEY_LEN]).unwrap();
+        assert!(existing_cipher_with(dir.path(), locked, &clock).is_some());
+        assert_eq!(asked.get(), 3);
+    }
+
+    /// M4: a retry the user asked for does not wait out the TTL of an
+    /// earlier failure, and does not drop a key that was already found.
+    #[test]
+    fn forget_unavailable_clears_only_a_remembered_failure() {
+        use crate::clock::FakeClock;
+        use std::cell::Cell;
+
+        let dir = temp("forget-unavailable");
+        let clock = FakeClock::new();
+        let asked = Cell::new(0);
+        let locked = |_: &Path| {
+            asked.set(asked.get() + 1);
+            Err(KeyError::Unavailable("locked".to_string()))
+        };
+        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert_eq!(asked.get(), 1, "within the TTL the failure is cached");
+
+        forget_unavailable(dir.path());
+        let unlocked = |_: &Path| Ok(Some([4u8; KEY_LEN]));
+        let cipher = existing_cipher_with(dir.path(), unlocked, &clock).unwrap();
+
+        forget_unavailable(dir.path());
+        let found = existing_cipher_with(dir.path(), locked, &clock).unwrap();
+        assert!(Arc::ptr_eq(&cipher, &found), "the found key stayed cached");
+        assert_eq!(asked.get(), 1);
+        forget(dir.path());
     }
 
     #[test]

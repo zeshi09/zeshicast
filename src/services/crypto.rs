@@ -99,6 +99,56 @@ impl Cipher {
         mac.update(data);
         mac.finalize().into_bytes().to_vec()
     }
+
+    /// Hex HMAC for a `usage` identity (R1.7): clipboard, snippet and
+    /// calculator text never lands in `usage` in plaintext.
+    pub(crate) fn usage_fingerprint(&self, category: &str, value: &str) -> String {
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&self.mac_key).expect("HMAC takes any key length");
+        mac.update(b"zeshicast usage identity v1\0");
+        mac.update(category.as_bytes());
+        mac.update(b"\0");
+        mac.update(value.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+impl std::fmt::Debug for Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cipher")
+    }
+}
+
+/// The categories whose `usage` identity is derived from the value instead of
+/// `category:title` (R1.7, T#14): the title is clipboard text, a snippet
+/// content or a calculator result.
+const PRIVATE_USAGE_CATEGORIES: [&str; 3] = ["Clipboard", "Snippet", "Calculator"];
+
+/// The `usage` identity of a private category: a keyed HMAC of the value, or
+/// the bare category when no key is available (nothing of the value is kept).
+/// `None` for categories that keep the plain `category:title` identity.
+pub(crate) fn usage_identity(
+    category: &str,
+    value: &str,
+    cipher: Option<&Cipher>,
+) -> Option<String> {
+    if !PRIVATE_USAGE_CATEGORIES.contains(&category) {
+        return None;
+    }
+    let category_lower = category.to_lowercase();
+    Some(match cipher {
+        Some(cipher) => format!(
+            "{category_lower}:{}",
+            cipher.usage_fingerprint(&category_lower, value)
+        ),
+        None => category_lower,
+    })
 }
 
 #[cfg(test)]
@@ -140,5 +190,41 @@ mod tests {
             Cipher::new(&[7; KEY_LEN]).fingerprint(b"x"),
             Cipher::new(&[8; KEY_LEN]).fingerprint(b"x")
         );
+    }
+
+    /// R1.7: private categories hash the value; other categories keep their
+    /// plain identity; without a key nothing of the value is kept.
+    #[test]
+    fn usage_identity_hides_private_values_and_keeps_others() {
+        let cipher = Cipher::new(&[7; KEY_LEN]);
+        let hidden = usage_identity("Clipboard", "secret text", Some(&cipher)).unwrap();
+        assert!(hidden.starts_with("clipboard:"));
+        assert!(!hidden.contains("secret"));
+        assert_eq!(
+            hidden,
+            usage_identity("Clipboard", "secret text", Some(&cipher)).unwrap()
+        );
+        assert_ne!(
+            hidden,
+            usage_identity("Clipboard", "other text", Some(&cipher)).unwrap()
+        );
+        assert_ne!(
+            hidden,
+            usage_identity("Snippet", "secret text", Some(&cipher)).unwrap()
+        );
+        assert_ne!(
+            hidden,
+            usage_identity(
+                "Clipboard",
+                "secret text",
+                Some(&Cipher::new(&[8; KEY_LEN]))
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            usage_identity("Clipboard", "secret text", None).unwrap(),
+            "clipboard"
+        );
+        assert!(usage_identity("App", "Firefox", Some(&cipher)).is_none());
     }
 }

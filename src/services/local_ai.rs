@@ -124,20 +124,34 @@ pub fn ask_local_ai(config: &LocalAiConfig, prompt: &str) -> io::Result<String> 
 /// which in turn bounds how late a cancel request can be noticed.
 const STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Multi-turn streaming chat version targeting Ollama `POST {endpoint}/api/chat`.
-pub fn chat_local_ai_streaming(
-    config: LocalAiConfig,
-    messages: Vec<ChatMessage>,
-    sender: std::sync::mpsc::SyncSender<StreamChunk>,
-) -> Arc<AtomicBool> {
-    chat_local_ai_streaming_with_timeout(config, messages, sender, STREAM_READ_TIMEOUT)
-}
-
+#[cfg(test)]
 pub(crate) fn chat_local_ai_streaming_with_timeout(
     config: LocalAiConfig,
     messages: Vec<ChatMessage>,
     sender: std::sync::mpsc::SyncSender<StreamChunk>,
     read_timeout: std::time::Duration,
+) -> Arc<AtomicBool> {
+    chat_local_ai_streaming_on(config, messages, read_timeout, move |chunk| {
+        sender.send(chunk).is_ok()
+    })
+}
+
+/// Streams chunks into a callback with the default read timeout (R4.1).
+pub fn chat_local_ai_streaming_with(
+    config: LocalAiConfig,
+    messages: Vec<ChatMessage>,
+    send: impl Fn(StreamChunk) -> bool + Send + 'static,
+) -> Arc<AtomicBool> {
+    chat_local_ai_streaming_on(config, messages, STREAM_READ_TIMEOUT, send)
+}
+
+/// Streams chunks into a callback (R4.1): the UI hands in a Pusher instead of
+/// polling a channel. Returning false stops the stream.
+pub(crate) fn chat_local_ai_streaming_on(
+    config: LocalAiConfig,
+    messages: Vec<ChatMessage>,
+    read_timeout: std::time::Duration,
+    send: impl Fn(StreamChunk) -> bool + Send + 'static,
 ) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_clone = Arc::clone(&cancel);
@@ -157,7 +171,7 @@ pub(crate) fn chat_local_ai_streaming_with_timeout(
         })) {
             Ok(r) => r,
             Err(e) => {
-                sender.send(StreamChunk::Error(e.to_string())).ok();
+                send(StreamChunk::Error(e.to_string()));
                 return;
             }
         };
@@ -165,16 +179,14 @@ pub(crate) fn chat_local_ai_streaming_with_timeout(
         let reader = BufReader::new(response.into_reader());
         for line in reader.lines() {
             if cancel_clone.load(Ordering::Relaxed) {
-                sender.send(StreamChunk::Cancelled).ok();
+                send(StreamChunk::Cancelled);
                 return;
             }
             let Ok(line) = line else {
-                sender
-                    .send(StreamChunk::Error(
-                        "AI stream interrupted: the server stopped responding or the connection dropped"
-                            .to_string(),
-                    ))
-                    .ok();
+                send(StreamChunk::Error(
+                    "AI stream interrupted: the server stopped responding or the connection dropped"
+                        .to_string(),
+                ));
                 return;
             };
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -187,14 +199,15 @@ pub(crate) fn chat_local_ai_streaming_with_timeout(
                 .or_else(|| value.get("response").and_then(|v| v.as_str()));
             if let Some(token) = token
                 && !token.is_empty()
+                && !send(StreamChunk::Token(token.to_string()))
             {
-                sender.send(StreamChunk::Token(token.to_string())).ok();
+                return;
             }
             if value.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
                 break;
             }
         }
-        sender.send(StreamChunk::Done).ok();
+        send(StreamChunk::Done);
     });
 
     cancel

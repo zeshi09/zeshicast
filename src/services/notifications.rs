@@ -28,6 +28,8 @@ pub struct NotificationEntrySnapshot {
     pub summary: String,
     pub body: Option<String>,
     pub timestamp: Option<String>,
+    /// A `critical` notification: marked in the history and in the toast.
+    pub critical: bool,
 }
 
 // ── Internal store ───────────────────────────────────────────────────────────
@@ -51,6 +53,8 @@ struct StoredNotification {
     /// The D-Bus sender that created it, when it came from the bus. Internal
     /// pushes have no sender and may act on anything.
     sender: Option<String>,
+    /// A `critical` notification: always shown, marked in the UI.
+    critical: bool,
 }
 
 #[derive(Default)]
@@ -80,15 +84,33 @@ fn lock_state() -> std::sync::MutexGuard<'static, NotificationState> {
 
 const MAX_HISTORY: usize = 100;
 
-/// Bumped on every change to the history, so views redraw when it moves.
-static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type ChangeListener = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-pub fn generation() -> u64 {
-    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+static LISTENERS: OnceLock<Mutex<Vec<ChangeListener>>> = OnceLock::new();
+
+/// Registers a callback that runs after every change to the history or DND
+/// state (R4.7): the UI wakes the main loop instead of polling on a timer.
+pub fn on_change(listener: impl Fn() + Send + Sync + 'static) {
+    LISTENERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(std::sync::Arc::new(listener));
+}
+
+fn notify_listeners() {
+    let Some(listeners) = LISTENERS.get() else {
+        return;
+    };
+    let listeners: Vec<ChangeListener> =
+        listeners.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for listener in listeners {
+        listener();
+    }
 }
 
 fn bump() {
-    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    notify_listeners();
 }
 
 /// Where history is saved once the daemon turns persistence on (Q6.5), and
@@ -124,6 +146,7 @@ pub fn enable_persistence(config_dir: &std::path::Path, keep_bodies: bool) {
             body: row.body.unwrap_or_default(),
             received_at: row.received_at,
             sender: None,
+            critical: row.critical,
         });
         for entry in restored {
             if !state.entries.iter().any(|existing| existing.id == entry.id) {
@@ -168,8 +191,12 @@ fn save(entry: &StoredNotification) {
         summary: entry.summary.clone(),
         body: keep_bodies.then(|| entry.body.clone()),
         received_at: entry.received_at,
+        critical: entry.critical,
     };
-    if let Err(error) = crate::services::storage::notification_save(&config_dir, &row, MAX_HISTORY)
+    // R4.2: queued, not waited for: this runs on the GTK main thread for
+    // every Notify, and the entry is already in the in-memory history.
+    if let Err(error) =
+        crate::services::storage::notification_save_in_background(&config_dir, &row, MAX_HISTORY)
     {
         log::warn!("could not save the notification: {error}");
     }
@@ -233,6 +260,35 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// What a client asked us to do with a notification (G4, freedesktop spec).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationRequest {
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub replaces_id: u32,
+    /// `hints["urgency"] == 2`: shown even under Do Not Disturb, styled red.
+    pub critical: bool,
+    /// `hints["transient"] == true`: shown once, never written to history.
+    pub transient: bool,
+    /// `expire_timeout` from the call: 0 = never expires on its own.
+    pub expire_timeout: i32,
+}
+
+/// Why the server closed a notification; the wire values of `NotificationClosed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Expired = 1,
+    Dismissed = 2,
+    ClosedByCall = 3,
+}
+
+impl CloseReason {
+    pub fn wire(self) -> u32 {
+        self as u32
+    }
+}
+
 /// Record an incoming notification. Reuses `replaces_id` when non-zero (the
 /// notification spec's replacement semantics); returns the resolved id.
 pub fn push_notification(app_name: &str, summary: &str, body: &str, replaces_id: u32) -> u32 {
@@ -251,24 +307,43 @@ pub fn push_notification_from(
     replaces_id: u32,
     sender: Option<&str>,
 ) -> u32 {
+    push_request_from(
+        NotificationRequest {
+            app_name: app_name.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            replaces_id,
+            ..Default::default()
+        },
+        sender,
+    )
+}
+
+/// Record an incoming notification as the server received it: transient ones
+/// stay out of the history, critical ones are kept and marked.
+pub fn push_request_from(request: NotificationRequest, sender: Option<&str>) -> u32 {
     let mut state = lock_state();
-    let id = if replaces_id != 0 && can_own(&state, replaces_id, sender) {
-        replaces_id
-    } else {
-        let id = state.next_id;
-        state.next_id = state.next_id.checked_add(1).unwrap_or(1);
-        id
-    };
+    let id = resolve_id(&mut state, request.replaces_id, sender);
     state.entries.retain(|entry| entry.id != id);
+    if request.transient {
+        // Shown once by the caller, never remembered. The id is still spent so
+        // a later notification cannot collide with it; the toast is keyed by
+        // that id until it expires or the user closes it.
+        drop(state);
+        transient_ids().insert(id, sender.map(str::to_string));
+        bump();
+        return id;
+    }
     state.entries.insert(
         0,
         StoredNotification {
             id,
-            app_name: truncate_utf8(app_name, MAX_APP_NAME_BYTES).to_string(),
-            summary: truncate_utf8(summary, MAX_SUMMARY_BYTES).to_string(),
-            body: truncate_utf8(body, MAX_BODY_BYTES).to_string(),
+            app_name: truncate_utf8(&request.app_name, MAX_APP_NAME_BYTES).to_string(),
+            summary: truncate_utf8(&request.summary, MAX_SUMMARY_BYTES).to_string(),
+            body: truncate_utf8(&request.body, MAX_BODY_BYTES).to_string(),
             received_at: now_secs(),
             sender: sender.map(str::to_string),
+            critical: request.critical,
         },
     );
     state.entries.truncate(MAX_HISTORY);
@@ -279,52 +354,158 @@ pub fn push_notification_from(
     id
 }
 
-/// Whether `sender` may act on the notification with `id`: only its creator, or
-/// an internal caller (`None`).
-fn can_own(state: &NotificationState, id: u32, sender: Option<&str>) -> bool {
-    match state.entries.iter().find(|entry| entry.id == id) {
-        Some(entry) => sender.is_none() || entry.sender.as_deref() == sender,
-        None => true,
+/// The id a new notification gets: `replaces_id` only when it names an entry
+/// this sender owns, a fresh id otherwise (an unknown `replaces_id` must not
+/// resurrect a dead id).
+fn resolve_id(state: &mut NotificationState, replaces_id: u32, sender: Option<&str>) -> u32 {
+    if replaces_id != 0
+        && (state
+            .entries
+            .iter()
+            .find(|entry| entry.id == replaces_id)
+            .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+            || transient_ids()
+                .get(&replaces_id)
+                .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender))
+    {
+        return replaces_id;
+    }
+    let id = state.next_id;
+    state.next_id = state.next_id.checked_add(1).unwrap_or(1);
+    id
+}
+
+/// R3.7: transient notifications are on screen only; these are their ids while
+/// they live (so the toast can still be replaced or closed by id).
+type TransientIds = std::collections::HashMap<u32, Option<String>>;
+
+fn transient_ids() -> std::sync::MutexGuard<'static, TransientIds> {
+    static TRANSIENT: OnceLock<Mutex<TransientIds>> = OnceLock::new();
+    TRANSIENT
+        .get_or_init(|| Mutex::new(TransientIds::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// R3.7: a transient notification was closed; it leaves no history row.
+pub fn drop_transient(id: u32) {
+    transient_ids().remove(&id);
+}
+
+/// R3.7: a transient id lives only while its toast is on screen.
+#[cfg(test)]
+pub(crate) fn is_transient(id: u32) -> bool {
+    transient_ids().contains_key(&id)
+}
+
+/// R3.7: everybody who closes a notification reports it here; the D-Bus
+/// server installs the hook that emits `NotificationClosed(id, reason)`.
+type CloseHook = std::sync::Arc<dyn Fn(u32, CloseReason) + Send + Sync>;
+
+static CLOSE_HOOK: Mutex<Option<CloseHook>> = Mutex::new(None);
+
+pub fn set_close_hook(hook: impl Fn(u32, CloseReason) + Send + Sync + 'static) {
+    *CLOSE_HOOK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::new(hook));
+}
+
+pub fn notify_notification_closed(id: u32, reason: CloseReason) {
+    notify_closed(id, reason);
+}
+
+fn notify_closed(id: u32, reason: CloseReason) {
+    let hook = CLOSE_HOOK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(id, reason);
     }
 }
 
+/// Whether the entry with `id` belongs to `sender` (or exists at all for an
+/// internal caller); the D-Bus server needs this to decide whether to echo a
+/// `NotificationClosed` signal and to dismiss the toast.
+pub fn notification_owned_by(id: u32, sender: Option<&str>) -> bool {
+    let state = lock_state();
+    state
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+}
+
 pub fn close_notification(id: u32) {
-    close_notification_from(id, None);
+    close_notification_reason(id, None, CloseReason::Dismissed);
 }
 
 /// [`close_notification`] that refuses to close another sender's notification.
 pub fn close_notification_from(id: u32, sender: Option<&str>) {
+    close_notification_reason(id, sender, CloseReason::ClosedByCall);
+}
+
+/// Close `id` when `sender` owns it; reports whether a row was removed. The
+/// caller emits `NotificationClosed(id, reason)` for a `true` answer.
+pub fn close_notification_reason(id: u32, sender: Option<&str>, reason: CloseReason) -> bool {
     let mut state = lock_state();
-    if !can_own(&state, id, sender) {
-        return;
+    if !state
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+    {
+        let owns_transient = transient_ids()
+            .get(&id)
+            .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender);
+        if owns_transient {
+            transient_ids().remove(&id);
+            notify_closed(id, reason);
+            return true;
+        }
+        return false;
     }
     state.entries.retain(|entry| entry.id != id);
     drop(state);
     bump();
     if let Some(dir) = persisted_dir()
-        && let Err(error) = crate::services::storage::notification_delete(&dir, id)
+        && let Err(error) = crate::services::storage::notification_delete_in_background(&dir, id)
     {
         log::warn!("could not delete the saved notification: {error}");
     }
+    notify_closed(id, reason);
+    true
 }
 
 pub fn clear_notifications() {
-    lock_state().entries.clear();
+    let closed: Vec<u32> = {
+        let mut state = lock_state();
+        let ids = state.entries.iter().map(|entry| entry.id).collect();
+        state.entries.clear();
+        ids
+    };
+    transient_ids().clear();
     bump();
     if let Some(dir) = persisted_dir()
-        && let Err(error) = crate::services::storage::notifications_clear(&dir)
+        && let Err(error) = crate::services::storage::notifications_clear_in_background(&dir)
     {
         log::warn!("could not clear the saved notifications: {error}");
+    }
+    for id in closed {
+        notify_closed(id, CloseReason::Dismissed);
     }
 }
 
 /// Flip Do-Not-Disturb; returns the new state.
 pub fn toggle_dnd() -> bool {
-    let mut state = lock_state();
-    state.dnd = !state.dnd;
-    persist_dnd(state.dnd);
+    let dnd = {
+        let mut state = lock_state();
+        state.dnd = !state.dnd;
+        state.dnd
+    };
+    persist_dnd(dnd);
     bump();
-    state.dnd
+    dnd
 }
 
 /// Check whether Do-Not-Disturb is currently enabled.
@@ -375,11 +556,11 @@ pub fn name_conflict_message(owner: Option<&str>) -> String {
     match owner {
         Some(owner) => format!(
             "{owner} already handles notifications, so zeshicast's history and \
-             Do Not Disturb are off. Stop {owner}, or turn off Notification \
+             Do not disturb are off. Stop {owner}, or turn off Notification \
              features in Preferences → Extensions."
         ),
         None => "Another notification daemon is running, so zeshicast's history and \
-                 Do Not Disturb are off. Stop it, or turn off Notification features \
+                 Do not disturb are off. Stop it, or turn off Notification features \
                  in Preferences → Extensions."
             .to_string(),
     }
@@ -403,6 +584,7 @@ pub fn notification_snapshot() -> NotificationSnapshot {
                 summary: entry.summary.clone(),
                 body: non_empty_string(&entry.body),
                 timestamp: Some(format_notif_time(entry.received_at)),
+                critical: entry.critical,
             })
             .collect(),
     }
@@ -483,6 +665,7 @@ mod tests {
         state.next_id = 1;
         state.running = false;
         drop(state);
+        transient_ids().clear();
         guard
     }
 
@@ -629,6 +812,116 @@ mod tests {
         let snapshot = notification_snapshot();
         assert_eq!(snapshot.count, Some(1));
         assert_eq!(snapshot.history[0].summary, "from a thread");
+    }
+
+    #[test]
+    fn an_unknown_replaces_id_gets_a_fresh_id() {
+        let _guard = isolated();
+        mark_server_active();
+
+        let id = push_notification_internal("App", "first", "", 9999);
+
+        assert_ne!(id, 9999, "a dead id must not be resurrected");
+        assert_eq!(notification_snapshot().history[0].id, Some(id));
+    }
+
+    fn push_notification_internal(
+        app_name: &str,
+        summary: &str,
+        body: &str,
+        replaces_id: u32,
+    ) -> u32 {
+        push_notification(app_name, summary, body, replaces_id)
+    }
+
+    #[test]
+    fn a_transient_notification_is_shown_but_not_remembered() {
+        let _guard = isolated();
+        mark_server_active();
+        let request = NotificationRequest {
+            app_name: "Ping".to_string(),
+            summary: "transient".to_string(),
+            body: String::new(),
+            replaces_id: 0,
+            critical: false,
+            transient: true,
+            expire_timeout: 0,
+        };
+
+        let id = push_request_from(request, Some(":1.7"));
+
+        assert!(is_transient(id));
+        assert_eq!(notification_snapshot().history.len(), 0);
+        // It still owns its id: only its sender may close it.
+        assert!(!close_notification_reason(
+            id,
+            Some(":1.8"),
+            CloseReason::ClosedByCall
+        ));
+        assert!(close_notification_reason(
+            id,
+            Some(":1.7"),
+            CloseReason::ClosedByCall
+        ));
+        assert!(!is_transient(id));
+    }
+
+    #[test]
+    fn a_critical_notification_keeps_its_marker_in_history() {
+        let _guard = isolated();
+        mark_server_active();
+        let request = NotificationRequest {
+            app_name: "Alert".to_string(),
+            summary: "Now".to_string(),
+            body: "body".to_string(),
+            replaces_id: 0,
+            critical: true,
+            transient: false,
+            expire_timeout: 0,
+        };
+
+        push_request_from(request, Some(":1.9"));
+
+        let history = notification_snapshot().history;
+        assert_eq!(history.len(), 1);
+        assert!(history[0].critical);
+    }
+
+    #[test]
+    fn closing_an_unknown_id_reports_no_close() {
+        let _guard = isolated();
+        mark_server_active();
+        let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&closed);
+        set_close_hook(move |id, reason| {
+            log.lock().unwrap().push((id, reason));
+        });
+
+        let id = push_notification_from("App", "kept", "", 0, Some(":1.1"));
+        assert!(!close_notification_reason(
+            9999,
+            None,
+            CloseReason::ClosedByCall
+        ));
+        assert!(!close_notification_reason(
+            9999,
+            Some(":1.1"),
+            CloseReason::ClosedByCall
+        ));
+        assert!(closed.lock().unwrap().is_empty());
+
+        assert!(close_notification_reason(
+            id,
+            Some(":1.1"),
+            CloseReason::ClosedByCall
+        ));
+        assert_eq!(
+            *closed.lock().unwrap(),
+            vec![(id, CloseReason::ClosedByCall)]
+        );
+        assert_eq!(CloseReason::Expired.wire(), 1);
+        assert_eq!(CloseReason::Dismissed.wire(), 2);
+        assert_eq!(CloseReason::ClosedByCall.wire(), 3);
     }
 
     #[test]

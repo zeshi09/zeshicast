@@ -1,30 +1,16 @@
-#![allow(clippy::too_many_arguments)]
-
-use super::action_panel_controller::{
-    ActionPanelItem, DisplayedActionPanelRow, run_action_panel_row, show_action_panel_view,
-};
+use super::action_panel_controller::run_action_panel_row;
 use super::launcher::{
-    clear_clipboard_history_or_confirm, clipboard_item_action, copy_clipboard_row, copy_selected,
-    copy_snippet_row, finish_interaction, refresh_clipboard_view, refresh_snippet_view,
-    run_secondary_action_or_confirm, run_secondary_for_selected, run_selected_with_views,
-    selected_action, show_clipboard_view, show_extension_view, show_preferences_view,
-    show_root_view, show_snippet_view, terminate_selected_system_process_or_confirm,
-    update_results,
+    EnterGate, LauncherContext, clear_clipboard_history_or_confirm, clipboard_item_action,
+    copy_clipboard_row, copy_selected, copy_snippet_row, finish_interaction,
+    refresh_clipboard_view, refresh_results, refresh_snippet_view, run_secondary_action_or_confirm,
+    run_secondary_for_selected, run_selected, shortcut_view, show_root_view, show_view,
+    terminate_selected_system_process_or_confirm, toggle_pin_selected,
 };
-use crate::action::{Action, SecondaryActionKind};
-use crate::app::{SnippetSummary, Zeshicast};
-use crate::services::clipboard_store::ClipboardSummary;
-use crate::ui::launcher_views::{
-    show_ai_chat_view, show_audio_view, show_dashboard_view, show_emoji_view,
-    show_font_browser_view, show_media_view, show_network_view, show_notifications_view,
-    show_system_monitor_view,
-};
+use crate::action::SecondaryActionKind;
 use gtk::gdk;
-use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{ApplicationWindow, Box as GtkBox, Entry, ListBox};
-use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Resolve a hardware keycode to its keyval in the primary (Latin) layout group,
@@ -36,53 +22,16 @@ pub(crate) fn latin_keyval(keycode: u32) -> Option<gdk::Key> {
         .map(|(keyval, _, _, _)| keyval)
 }
 
-/// Everything a key press can act on (P5.2).
-///
-/// These used to be 32 positional arguments on `handle_key`, re-listed in a
-/// different order for `handle_view_key`. A field per widget keeps that
-/// signature stable when a view is added, and the two functions take what they
-/// need with `let LauncherUi { .. } = *ui;`. `run_selected_with_views` keeps its
-/// own list: the "run" button lives inside the action bar, so its handler cannot
-/// construct a context that contains the bar it is building.
-#[derive(Clone, Copy)]
-pub(crate) struct LauncherUi<'a> {
-    pub(crate) window: &'a ApplicationWindow,
-    pub(crate) launcher: &'a Rc<RefCell<Zeshicast>>,
-    pub(crate) hold: &'a Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    pub(crate) entry: &'a Entry,
-    pub(crate) list: &'a ListBox,
-    pub(crate) results: &'a Rc<RefCell<Vec<Action>>>,
-    pub(crate) action_bar: &'a GtkBox,
-    pub(crate) navigation: &'a crate::ui::NavigationStack,
-    pub(crate) action_panel_view: &'a crate::ui::ActionPanelView,
-    pub(crate) ai_chat_view: &'a crate::ui::AiChatView,
-    pub(crate) audio_view: &'a crate::ui::AudioView,
-    pub(crate) dashboard_view: &'a crate::ui::DashboardView,
-    pub(crate) emoji_view: &'a crate::ui::EmojiPickerView,
-    pub(crate) font_view: &'a crate::ui::FontBrowserView,
-    pub(crate) system_monitor_view: &'a crate::ui::SystemMonitorView,
-    pub(crate) media_view: &'a crate::ui::MediaView,
-    pub(crate) network_list: &'a ListBox,
-    pub(crate) notifications_view: &'a crate::ui::NotificationsView,
-    pub(crate) window_grid_view: &'a crate::ui::WindowGridView,
-    pub(crate) current_action: &'a Rc<RefCell<Option<Action>>>,
-    pub(crate) action_panel_items: &'a Rc<RefCell<Vec<ActionPanelItem>>>,
-    pub(crate) filtered_action_panel_items: &'a Rc<RefCell<Vec<ActionPanelItem>>>,
-    pub(crate) displayed_action_panel_rows: &'a Rc<RefCell<Vec<DisplayedActionPanelRow>>>,
-    pub(crate) clipboard_view: &'a crate::ui::ClipboardHistoryView,
-    pub(crate) clipboard_items: &'a Rc<RefCell<Vec<ClipboardSummary>>>,
-    pub(crate) extension_list: &'a ListBox,
-    pub(crate) snippet_list: &'a ListBox,
-    pub(crate) snippet_items: &'a Rc<RefCell<Vec<SnippetSummary>>>,
-    pub(crate) script_output_view: &'a crate::ui::ScriptOutputView,
-}
-
+/// A key press in the palette. Everything it can act on comes from the
+/// launcher's shared context (R8.6); `enter_gate` holds a deferred Enter
+/// (R2.1), which only the root view's Enter uses.
 pub(crate) fn handle_key(
-    ui: &LauncherUi<'_>,
+    ctx: &LauncherContext,
+    enter_gate: &Rc<EnterGate>,
     key: gdk::Key,
     state: gdk::ModifierType,
 ) -> glib::Propagation {
-    let LauncherUi {
+    let LauncherContext {
         window,
         launcher,
         hold,
@@ -91,185 +40,72 @@ pub(crate) fn handle_key(
         results,
         action_bar,
         navigation,
-        action_panel_view,
-        ai_chat_view,
-        audio_view,
-        dashboard_view,
-        emoji_view,
-        font_view,
-        system_monitor_view,
-        media_view,
-        network_list,
-        notifications_view,
-        window_grid_view,
-        current_action,
-        action_panel_items,
-        filtered_action_panel_items,
-        displayed_action_panel_rows,
-        clipboard_view,
-        clipboard_items,
-        extension_list,
-        snippet_list,
-        snippet_items,
-        script_output_view,
-    } = *ui;
+        ..
+    } = ctx;
 
     if navigation.current() != crate::ui::LauncherView::Root {
-        return handle_view_key(ui, key, state);
+        return handle_view_key(ctx, key, state);
     }
 
     match key {
         gdk::Key::Escape => {
+            // R2.14: Esc with a query in the entry clears it first; a second
+            // Esc (or one on an empty entry) closes the palette. R2.1: either
+            // way an Enter still waiting for its rows is dropped, or the empty
+            // query's render would launch the top root row.
+            enter_gate.cancel();
+            match escape_decision(true, entry.text().is_empty(), false) {
+                EscapeAction::ClearQuery => entry.set_text(""),
+                _ => finish_interaction(window, hold),
+            }
+            glib::Propagation::Stop
+        }
+        // R2.14: Backspace on an empty query goes back: closes from Root,
+        // pops a view from a sub-view; a text field inside a view keeps its
+        // own Backspace to delete the character before the caret.
+        gdk::Key::BackSpace if entry.text().is_empty() && backspace_goes_back(entry, window) => {
             finish_interaction(window, hold);
             glib::Propagation::Stop
         }
         gdk::Key::Return | gdk::Key::KP_Enter => {
+            // R2.2 (T#4): a focused button, switch, dropdown, check button or
+            // scale should be pressed by Return, not bypassed by the launcher.
+            if return_target(focus_kind(window)) == ReturnTarget::FocusedControl {
+                return glib::Propagation::Proceed;
+            }
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
                 copy_selected(list, results);
             } else {
-                run_selected_with_views(
-                    window,
-                    launcher,
-                    hold,
-                    entry,
-                    list,
-                    results,
-                    navigation,
-                    action_bar,
-                    ai_chat_view,
-                    audio_view,
-                    dashboard_view,
-                    emoji_view,
-                    font_view,
-                    system_monitor_view,
-                    media_view,
-                    network_list,
-                    notifications_view,
-                    script_output_view,
-                    window_grid_view,
-                );
-            }
-            glib::Propagation::Stop
-        }
-        gdk::Key::k if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_action_panel_view(
-                navigation,
-                entry,
-                action_bar,
-                action_panel_view,
-                current_action,
-                action_panel_items,
-                filtered_action_panel_items,
-                displayed_action_panel_rows,
-                launcher,
-                list,
-                results,
-            );
-            glib::Propagation::Stop
-        }
-        gdk::Key::s if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_snippet_view(
-                navigation,
-                entry,
-                action_bar,
-                snippet_list,
-                snippet_items,
-                launcher,
-            );
-            glib::Propagation::Stop
-        }
-        gdk::Key::d if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_dashboard_view(navigation, entry, action_bar, dashboard_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::t if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_system_monitor_view(navigation, entry, action_bar, system_monitor_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::i if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_ai_chat_view(navigation, entry, action_bar, ai_chat_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::m if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_media_view(navigation, entry, action_bar, media_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::o if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_audio_view(navigation, entry, action_bar, audio_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::n if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_network_view(navigation, entry, action_bar, network_list);
-            glib::Propagation::Stop
-        }
-        gdk::Key::u if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_notifications_view(navigation, entry, action_bar, notifications_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::h if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_clipboard_view(
-                navigation,
-                entry,
-                action_bar,
-                clipboard_view,
-                clipboard_items,
-                launcher,
-            );
-            glib::Propagation::Stop
-        }
-        gdk::Key::b if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_extension_view(navigation, entry, action_bar, extension_list);
-            glib::Propagation::Stop
-        }
-        gdk::Key::e if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_emoji_view(navigation, entry, action_bar, emoji_view);
-            glib::Propagation::Stop
-        }
-        gdk::Key::f | gdk::Key::F if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            if state.contains(gdk::ModifierType::SHIFT_MASK) {
-                run_secondary_for_selected(
-                    launcher,
-                    list,
-                    results,
-                    SecondaryActionKind::OpenParent,
-                );
-            } else {
-                show_font_browser_view(navigation, entry, action_bar, font_view);
-            }
-            glib::Propagation::Stop
-        }
-        gdk::Key::p | gdk::Key::P if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            if let Some(action) = selected_action(list, results) {
-                let is_pinned = launcher.borrow().is_pinned(&action);
-                let kind = if is_pinned {
-                    SecondaryActionKind::Unpin
-                } else {
-                    SecondaryActionKind::Pin
-                };
-                if let Err(error) = launcher.borrow_mut().run_secondary_action(&action, kind) {
-                    eprintln!("failed to update pin: {error}");
-                } else {
-                    crate::ui::show_toast_osd(
-                        None,
-                        if is_pinned {
-                            "✓ Unpinned"
-                        } else {
-                            "✓ Pinned"
-                        },
-                    );
+                // R2.1 (T#3): the list may still be showing an older query.
+                // Run it only when it matches what the entry holds now.
+                let rendered = results.borrow().query().to_string();
+                let entry_text = entry.text().to_string();
+                match crate::ui::search_flow::enter_decision(
+                    &rendered,
+                    &entry_text,
+                    enter_gate.waiting_for_entry(),
+                ) {
+                    crate::ui::search_flow::EnterDecision::Run => run_selected(ctx),
+                    crate::ui::search_flow::EnterDecision::Defer => {
+                        enter_gate.defer();
+                    }
+                    crate::ui::search_flow::EnterDecision::KeepWaiting => {}
                 }
-                update_results(
-                    &launcher.borrow(),
-                    results,
-                    list,
-                    entry.text().as_str(),
-                    None,
-                );
             }
             glib::Propagation::Stop
         }
-        gdk::Key::comma if state.contains(gdk::ModifierType::CONTROL_MASK) => {
-            show_preferences_view(navigation, entry, action_bar);
+        // R2.14: Ctrl+Shift+F opens the containing folder (checked before the
+        // global table, which ignores chords with Shift).
+        gdk::Key::f | gdk::Key::F
+            if state.contains(gdk::ModifierType::CONTROL_MASK)
+                && state.contains(gdk::ModifierType::SHIFT_MASK) =>
+        {
+            run_secondary_for_selected(launcher, list, results, SecondaryActionKind::OpenParent);
+            glib::Propagation::Stop
+        }
+        // R3.1: the same pin toggle (and undo toast) as the footer's Pin.
+        gdk::Key::p | gdk::Key::P if state.contains(gdk::ModifierType::CONTROL_MASK) => {
+            toggle_pin_selected(launcher, list, results, entry);
             glib::Propagation::Stop
         }
         gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
@@ -286,323 +122,414 @@ pub(crate) fn handle_key(
             crate::ui::move_selection(list, -1);
             glib::Propagation::Stop
         }
-        _ => glib::Propagation::Proceed,
+        // R2.13: a screenful at a time; no wrapping at the ends.
+        gdk::Key::Page_Down => {
+            crate::ui::move_selection_by_page(list, 1);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Page_Up => {
+            crate::ui::move_selection_by_page(list, -1);
+            glib::Propagation::Stop
+        }
+        // R2.13: Home/End jump in the list only while the query is empty;
+        // with text in the entry they belong to the entry (line start/end).
+        gdk::Key::Home if entry.text().is_empty() => {
+            crate::ui::move_selection_to_edge(list, false);
+            glib::Propagation::Stop
+        }
+        gdk::Key::End if entry.text().is_empty() => {
+            crate::ui::move_selection_to_edge(list, true);
+            glib::Propagation::Stop
+        }
+        _ => {
+            // R2.14: Ctrl+O, Ctrl+D, Ctrl+, ... come from the shortcut table
+            // and work the same in every view.
+            if let Some(action) = crate::ui::shortcuts::global_shortcut(key, state) {
+                return run_global_shortcut(ctx, action);
+            }
+            // R2.6: a printable key typed while the focus sits on a row (after a
+            // click) goes back to the search entry and reaches it: the event
+            // proceeds to whichever widget now holds the focus.
+            if should_refocus_search(entry.has_focus(), key, state) {
+                entry.grab_focus_without_selecting();
+            }
+            glib::Propagation::Proceed
+        }
+    }
+}
+
+/// R2.14: executes a Ctrl-chord chosen by the shortcut table. Returns Stop
+/// for an action that opened a view or changed state, Proceed when the action
+/// belongs to a view's own keys.
+fn run_global_shortcut(
+    ctx: &LauncherContext,
+    action: crate::ui::shortcuts::ShortcutAction,
+) -> glib::Propagation {
+    use crate::ui::shortcuts::ShortcutAction;
+    let LauncherContext {
+        launcher,
+        entry,
+        navigation,
+        list,
+        results,
+        clipboard_items,
+        snippet_items,
+        views,
+        ..
+    } = ctx;
+    match action {
+        ShortcutAction::OpenLauncher => {}
+        // R3.1: Ctrl+Z takes back the last pin, delete or dismiss while the
+        // 5 s undo window is open, and refreshes the view the action came from.
+        ShortcutAction::Undo => {
+            let Some(undo) = crate::ui::undo::take_if_fresh(std::time::Instant::now()) else {
+                return glib::Propagation::Stop;
+            };
+            match crate::ui::undo::apply(undo, &mut launcher.borrow_mut()) {
+                Ok(message) => {
+                    match navigation.current() {
+                        crate::ui::LauncherView::Clipboard => {
+                            refresh_clipboard_view(launcher, &views.clipboard_view, clipboard_items)
+                        }
+                        crate::ui::LauncherView::Snippets => {
+                            refresh_snippet_view(launcher, &views.snippet_view.list, snippet_items)
+                        }
+                        crate::ui::LauncherView::Notifications => {
+                            crate::ui::set_notification_snapshot(
+                                &views.notifications_view,
+                                &crate::services::notifications::notification_snapshot(),
+                            );
+                        }
+                        _ => refresh_results(
+                            launcher,
+                            results,
+                            list,
+                            entry.text().as_str(),
+                            Some(&ctx.result_counter),
+                        ),
+                    }
+                    crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, &message);
+                }
+                Err(reason) => {
+                    crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason)
+                }
+            }
+        }
+        // R2.14: the "open" chords share the view dispatch with launcher
+        // commands and view names (R8.6).
+        other => match shortcut_view(other) {
+            Some(view) => show_view(ctx, view),
+            None => return glib::Propagation::Proceed,
+        },
+    }
+    glib::Propagation::Stop
+}
+
+/// R2.14: whether Backspace on an empty query should go back. A text field
+/// inside a view (emoji search, AI input, ...) keeps its own Backspace; a
+/// focused button/switch/dropdown/scale is left to the widget.
+fn backspace_goes_back(entry: &Entry, window: &ApplicationWindow) -> bool {
+    let kind = if entry.has_focus() {
+        FocusKind::TextField {
+            empty: entry.text().is_empty(),
+        }
+    } else {
+        focus_kind(window)
+    };
+    backspace_goes_back_for(kind)
+}
+
+/// What holds the keyboard focus, reduced to what the key decisions need.
+/// Plain data so the decisions below are unit-testable without GTK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusKind {
+    /// Nothing is focused.
+    Nothing,
+    /// A single-line text field (the search entry, a view's own entry).
+    TextField {
+        empty: bool,
+    },
+    /// A multi-line text view.
+    TextView,
+    /// A control Return presses itself.
+    Button,
+    Switch,
+    DropDown,
+    CheckButton,
+    Scale,
+    /// Anything else: list rows, labels, containers.
+    Other,
+}
+
+/// Who should receive a Return press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnTarget {
+    /// The focused control activates itself; the launcher stays out of it.
+    FocusedControl,
+    /// The launcher's own Enter handling (run the row, view-specific action).
+    Launcher,
+}
+
+/// What Esc does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeAction {
+    /// Root view with a query: empty the entry first.
+    ClearQuery,
+    /// Root view with an empty query: close the palette.
+    Close,
+    /// Sub-view: go back one view.
+    Pop,
+    /// Nothing to do: let the event continue.
+    Proceed,
+}
+
+fn focus_kind(window: &ApplicationWindow) -> FocusKind {
+    let Some(focused) = gtk::prelude::RootExt::focus(window) else {
+        return FocusKind::Nothing;
+    };
+    if let Some(text) = focused.downcast_ref::<gtk::Text>() {
+        FocusKind::TextField {
+            empty: text.text().is_empty(),
+        }
+    } else if focused.is::<gtk::TextView>() {
+        FocusKind::TextView
+    } else if focused.is::<gtk::Button>() {
+        FocusKind::Button
+    } else if focused.is::<gtk::Switch>() {
+        FocusKind::Switch
+    } else if focused.is::<gtk::DropDown>() {
+        FocusKind::DropDown
+    } else if focused.is::<gtk::CheckButton>() {
+        FocusKind::CheckButton
+    } else if focused.is::<gtk::Scale>() {
+        FocusKind::Scale
+    } else {
+        FocusKind::Other
+    }
+}
+
+/// R2.2 (T#4): a focused button, switch, dropdown, check button or scale is
+/// pressed by Return itself; the search entry and list rows go to the launcher.
+fn return_target(focus: FocusKind) -> ReturnTarget {
+    match focus {
+        FocusKind::Button
+        | FocusKind::Switch
+        | FocusKind::DropDown
+        | FocusKind::CheckButton
+        | FocusKind::Scale => ReturnTarget::FocusedControl,
+        _ => ReturnTarget::Launcher,
+    }
+}
+
+/// R2.14: Backspace on an empty query goes back unless the focused widget
+/// wants the key: a text field keeps it while it has text, a text view always.
+fn backspace_goes_back_for(focus: FocusKind) -> bool {
+    match focus {
+        FocusKind::Nothing => true,
+        FocusKind::TextField { empty } => empty,
+        FocusKind::TextView => false,
+        other => return_target(other) == ReturnTarget::Launcher,
+    }
+}
+
+/// R2.3 / R2.14: Esc clears a non-empty query in the root view, closes from
+/// an empty root, and pops one view from a sub-view (when there is one).
+fn escape_decision(at_root: bool, query_empty: bool, can_pop: bool) -> EscapeAction {
+    if at_root {
+        if query_empty {
+            EscapeAction::Close
+        } else {
+            EscapeAction::ClearQuery
+        }
+    } else if can_pop {
+        EscapeAction::Pop
+    } else {
+        EscapeAction::Proceed
+    }
+}
+
+/// R2.6: a printable key typed while the search field lacks focus (after a
+/// click on a row) sends the focus back to it.
+fn should_refocus_search(search_has_focus: bool, key: gdk::Key, state: gdk::ModifierType) -> bool {
+    !search_has_focus && is_typing_key(key, state)
+}
+
+/// R2.6: a key that should land in the search box when focus is elsewhere.
+/// Ctrl and Alt chords (shortcuts) are not typing; plain characters are.
+pub(crate) fn is_typing_key(key: gdk::Key, state: gdk::ModifierType) -> bool {
+    let shortcut = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+    !state.intersects(shortcut) && key.to_unicode().is_some_and(|c| !c.is_control())
+}
+
+/// R2.13: the list a page/edge key should move, if the current view has one.
+fn view_list(ctx: &LauncherContext, _key: gdk::Key) -> Option<&ListBox> {
+    let LauncherContext {
+        navigation,
+        list,
+        views,
+        window,
+        ..
+    } = ctx;
+    match navigation.current() {
+        crate::ui::LauncherView::Root => Some(list),
+        crate::ui::LauncherView::Actions => Some(&views.action_panel_view.list),
+        crate::ui::LauncherView::Clipboard => Some(&views.clipboard_view.list),
+        crate::ui::LauncherView::Extensions => Some(&views.extension_view.list),
+        crate::ui::LauncherView::SystemMonitor => Some(&views.system_monitor_view.list),
+        crate::ui::LauncherView::Network => Some(&views.network_view.list),
+        crate::ui::LauncherView::Notifications => Some(&views.notifications_view.history),
+        crate::ui::LauncherView::Snippets => Some(&views.snippet_view.list),
+        crate::ui::LauncherView::Audio => Some(
+            if crate::ui::audio_device_list_has_focus(window, &views.audio_view) {
+                &views.audio_view.input_devices
+            } else {
+                &views.audio_view.output_devices
+            },
+        ),
+        _ => None,
     }
 }
 
 fn handle_view_key(
-    ui: &LauncherUi<'_>,
+    ctx: &LauncherContext,
     key: gdk::Key,
     state: gdk::ModifierType,
 ) -> glib::Propagation {
-    let LauncherUi {
+    let LauncherContext {
         window,
-        launcher,
-        list,
-        results,
         navigation,
         entry,
         action_bar,
-        action_panel_view,
-        ai_chat_view,
+        views,
+        ..
+    } = ctx;
+    let crate::ui::launcher::LauncherViews {
         audio_view,
         dashboard_view,
+        emoji_view,
         system_monitor_view,
         media_view,
-        network_list,
         notifications_view,
-        window_grid_view,
-        current_action,
-        displayed_action_panel_rows,
-        clipboard_view,
-        clipboard_items,
-        extension_list,
-        snippet_list,
-        snippet_items,
-        hold,
         ..
-    } = *ui;
-    let action_panel_list = &action_panel_view.list;
+    } = views;
 
     match key {
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab
+            if navigation.current() == crate::ui::LauncherView::Audio =>
+        {
+            crate::ui::toggle_audio_device_list_focus(window, audio_view);
+            glib::Propagation::Stop
+        }
         gdk::Key::Escape => {
-            if navigation.pop().is_some() {
-                entry.set_visible(true);
-                action_bar.set_visible(true);
-                entry.grab_focus();
+            // R2.3: visibility and focus are handled by the view-changed
+            // callback and NavigationStack::pop, not manually here.
+            if escape_decision(false, entry.text().is_empty(), true) == EscapeAction::Pop
+                && navigation.pop().is_some()
+            {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         }
-        gdk::Key::Return | gdk::Key::KP_Enter => match navigation.current() {
-            crate::ui::LauncherView::Actions => {
-                if let Some(row) = action_panel_list.selected_row() {
-                    run_action_panel_row(
-                        window,
-                        launcher,
-                        hold,
-                        entry,
-                        list,
-                        results,
-                        navigation,
-                        action_bar,
-                        current_action,
-                        displayed_action_panel_rows,
-                        row.index() as usize,
-                    );
-                }
+        // R2.14: Backspace on an empty query goes back, like Esc.
+        gdk::Key::BackSpace if entry.text().is_empty() && backspace_goes_back(entry, window) => {
+            if navigation.pop().is_some() {
                 glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
-            crate::ui::LauncherView::Clipboard => {
-                if let Some(row) = clipboard_view.list.selected_row() {
-                    copy_clipboard_row(&clipboard_view.list, row.index() as usize, clipboard_items);
-                }
-                show_root_view(navigation, entry, action_bar);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Extensions => {
-                show_root_view(navigation, entry, action_bar);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Dashboard => {
-                crate::ui::activate_focused_dashboard_card(dashboard_view);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::SystemMonitor => {
-                let window = window.clone();
-                let system_monitor_view = system_monitor_view.clone();
-                let view_for_cb = system_monitor_view.clone();
-                terminate_selected_system_process_or_confirm(
-                    &window,
-                    &system_monitor_view,
-                    move || {
-                        crate::ui::set_system_monitor_snapshot(
-                            &view_for_cb,
-                            &crate::services::poll_cache::cached_system_snapshot(),
-                            &crate::services::poll_cache::cached_top_processes(),
-                        );
-                    },
-                );
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::AiChat => {
-                if ai_chat_view.input.text().is_empty() {
-                    show_root_view(navigation, entry, action_bar);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-            crate::ui::LauncherView::Audio => {
-                crate::ui::activate_selected_audio_device(audio_view);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Media => {
-                media_view.play_pause.emit_clicked();
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Network => {
-                crate::ui::launcher::activate_selected_network_row(network_list);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Notifications => {
-                if let Some(row) = notifications_view.history.selected_row() {
-                    crate::ui::dismiss_notification_row(&row);
-                }
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Snippets => {
-                if let Some(row) = snippet_list.selected_row() {
-                    copy_snippet_row(row.index() as usize, snippet_items);
-                }
-                show_root_view(navigation, entry, action_bar);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::WindowGrid => {
-                show_root_view(navigation, entry, action_bar);
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        },
+        }
+        // R2.7: Ctrl+K opens the action panel from the root view; the same
+        // chord inside the panel closes it again.
+        gdk::Key::k
+            if state.contains(gdk::ModifierType::CONTROL_MASK)
+                && navigation.current() == crate::ui::LauncherView::Actions =>
+        {
+            show_root_view(navigation, entry, action_bar);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Return | gdk::Key::KP_Enter
+            if return_target(focus_kind(window)) == ReturnTarget::FocusedControl =>
+        {
+            glib::Propagation::Proceed
+        }
+        gdk::Key::Return | gdk::Key::KP_Enter => view_return_key(ctx),
+        gdk::Key::space
+            if navigation.current() == crate::ui::LauncherView::Emoji
+                && emoji_view.grid_focused(window) =>
+        {
+            // Space presses the focused emoji cell like a click; it must not
+            // be taken for typing (the `_` branch below would focus search).
+            glib::Propagation::Proceed
+        }
+        gdk::Key::space if navigation.current() == crate::ui::LauncherView::Dashboard => {
+            crate::ui::activate_focused_dashboard_card(dashboard_view);
+            glib::Propagation::Stop
+        }
         gdk::Key::space if navigation.current() == crate::ui::LauncherView::Media => {
             media_view.play_pause.emit_clicked();
             glib::Propagation::Stop
         }
-        gdk::Key::Down => match navigation.current() {
-            crate::ui::LauncherView::Actions => {
-                crate::ui::move_selection(action_panel_list, 1);
+        // R2.13: every list view pages with PageUp/PageDown and jumps with
+        // Home/End; views without a list fall through to the widget.
+        gdk::Key::Page_Down => match view_list(ctx, key) {
+            Some(target) => {
+                crate::ui::move_selection_by_page(target, 1);
                 glib::Propagation::Stop
             }
-            crate::ui::LauncherView::Clipboard => {
-                crate::ui::move_selection(&clipboard_view.list, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Extensions => {
-                crate::ui::move_selection(extension_list, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Dashboard => {
-                crate::ui::cycle_dashboard_card(dashboard_view, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::SystemMonitor => {
-                crate::ui::move_selection(&system_monitor_view.list, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Audio => {
-                crate::ui::move_selection(&audio_view.output_devices, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Media => {
-                crate::ui::set_media_snapshot(
-                    media_view,
-                    &crate::services::poll_cache::cached_media_snapshot(),
-                );
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Network => {
-                crate::ui::move_selection(network_list, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Notifications => {
-                crate::ui::move_selection(&notifications_view.history, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Snippets => {
-                crate::ui::move_selection(snippet_list, 1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::WindowGrid => {
-                use crate::services::compositor::{WindowSnapPosition, snap_window};
-                let target_pos = WindowSnapPosition::BottomHalf;
-                *window_grid_view.current_position.borrow_mut() = target_pos;
-                window_grid_view.drawing_area.queue_draw();
-                snap_window(target_pos);
-                window_grid_view
-                    .status_label
-                    .set_text(&format!("Applied: {:?}", target_pos));
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
+            None => glib::Propagation::Proceed,
         },
-        gdk::Key::Up => match navigation.current() {
-            crate::ui::LauncherView::Actions => {
-                crate::ui::move_selection(action_panel_list, -1);
+        gdk::Key::Page_Up => match view_list(ctx, key) {
+            Some(target) => {
+                crate::ui::move_selection_by_page(target, -1);
                 glib::Propagation::Stop
             }
-            crate::ui::LauncherView::Clipboard => {
-                crate::ui::move_selection(&clipboard_view.list, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Extensions => {
-                crate::ui::move_selection(extension_list, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Dashboard => {
-                crate::ui::cycle_dashboard_card(dashboard_view, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::SystemMonitor => {
-                crate::ui::move_selection(&system_monitor_view.list, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Audio => {
-                crate::ui::move_selection(&audio_view.output_devices, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Media => {
-                crate::ui::set_media_snapshot(
-                    media_view,
-                    &crate::services::poll_cache::cached_media_snapshot(),
-                );
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Network => {
-                crate::ui::move_selection(network_list, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Notifications => {
-                crate::ui::move_selection(&notifications_view.history, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::Snippets => {
-                crate::ui::move_selection(snippet_list, -1);
-                glib::Propagation::Stop
-            }
-            crate::ui::LauncherView::WindowGrid => {
-                use crate::services::compositor::{WindowSnapPosition, snap_window};
-                let target_pos = WindowSnapPosition::TopHalf;
-                *window_grid_view.current_position.borrow_mut() = target_pos;
-                window_grid_view.drawing_area.queue_draw();
-                snap_window(target_pos);
-                window_grid_view
-                    .status_label
-                    .set_text(&format!("Applied: {:?}", target_pos));
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
+            None => glib::Propagation::Proceed,
         },
+        gdk::Key::Home => match view_list(ctx, key) {
+            Some(target) => {
+                crate::ui::move_selection_to_edge(target, false);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        },
+        gdk::Key::End => match view_list(ctx, key) {
+            Some(target) => {
+                crate::ui::move_selection_to_edge(target, true);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        },
+        gdk::Key::Down => view_down_key(ctx),
+        gdk::Key::Up => view_up_key(ctx),
+        gdk::Key::Left if navigation.current() == crate::ui::LauncherView::Dashboard => {
+            crate::ui::dashboard_nav_move(dashboard_view, -1, 0);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Right if navigation.current() == crate::ui::LauncherView::Dashboard => {
+            crate::ui::dashboard_nav_move(dashboard_view, 1, 0);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Left
+            if navigation.current() == crate::ui::LauncherView::Emoji
+                && emoji_view.grid_focused(window) =>
+        {
+            emoji_view.step_grid(-1, 0);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Right
+            if navigation.current() == crate::ui::LauncherView::Emoji
+                && emoji_view.grid_focused(window) =>
+        {
+            emoji_view.step_grid(1, 0);
+            glib::Propagation::Stop
+        }
         gdk::Key::Delete if navigation.current() == crate::ui::LauncherView::Clipboard => {
-            if state.contains(gdk::ModifierType::CONTROL_MASK) {
-                let launcher_for_done = Rc::clone(launcher);
-                let clipboard_view = clipboard_view.clone();
-                let clipboard_items = Rc::clone(clipboard_items);
-                clear_clipboard_history_or_confirm(window, launcher, move || {
-                    refresh_clipboard_view(&launcher_for_done, &clipboard_view, &clipboard_items);
-                });
-            } else if let Some(row) = clipboard_view.list.selected_row()
-                && let Some(item) = clipboard_items.borrow().get(row.index() as usize)
-            {
-                // The Delete hotkey must pass the same destructive-action
-                // confirmation gate as the action panel entry.
-                let action = clipboard_item_action(&item.value);
-                let launcher_for_done = Rc::clone(launcher);
-                let clipboard_view = clipboard_view.clone();
-                let clipboard_items = Rc::clone(clipboard_items);
-                run_secondary_action_or_confirm(
-                    window,
-                    launcher,
-                    action,
-                    SecondaryActionKind::DeleteClipboardItem,
-                    move || {
-                        refresh_clipboard_view(
-                            &launcher_for_done,
-                            &clipboard_view,
-                            &clipboard_items,
-                        );
-                    },
-                );
-            }
-            if !state.contains(gdk::ModifierType::CONTROL_MASK) {
-                refresh_clipboard_view(launcher, clipboard_view, clipboard_items);
-            }
+            delete_clipboard_item(ctx, state);
             glib::Propagation::Stop
         }
         gdk::Key::Delete if navigation.current() == crate::ui::LauncherView::Snippets => {
-            if let Some(row) = snippet_list.selected_row()
-                && let Some(item) = snippet_items.borrow().get(row.index() as usize)
-            {
-                let launcher_for_del = Rc::clone(launcher);
-                let snippet_list = snippet_list.clone();
-                let snippet_items = Rc::clone(snippet_items);
-                let name = item.name.clone();
-                let value = item.value.clone();
-                crate::ui::show_confirmation_panel(
-                    window,
-                    &format!("Delete snippet '{name}'?"),
-                    "This action cannot be undone.",
-                    "Delete",
-                    move || {
-                        if let Err(error) =
-                            launcher_for_del.borrow_mut().delete_snippet(&name, &value)
-                        {
-                            eprintln!("failed to delete snippet: {error}");
-                        }
-                        refresh_snippet_view(&launcher_for_del, &snippet_list, &snippet_items);
-                    },
-                );
-            }
+            delete_selected_snippet(ctx);
             glib::Propagation::Stop
         }
         gdk::Key::Delete if navigation.current() == crate::ui::LauncherView::Notifications => {
@@ -615,24 +542,7 @@ fn handle_view_key(
             if navigation.current() == crate::ui::LauncherView::Snippets
                 && state.contains(gdk::ModifierType::CONTROL_MASK) =>
         {
-            if let Some(row) = snippet_list.selected_row()
-                && let Some(item) = snippet_items.borrow().get(row.index() as usize)
-            {
-                let launcher_for_done = Rc::clone(launcher);
-                let snippet_list = snippet_list.clone();
-                let snippet_items = Rc::clone(snippet_items);
-                crate::ui::show_snippet_editor_panel(
-                    window,
-                    launcher,
-                    Some(item.id),
-                    &item.name,
-                    &item.prefix,
-                    &item.value,
-                    move || {
-                        refresh_snippet_view(&launcher_for_done, &snippet_list, &snippet_items);
-                    },
-                );
-            }
+            edit_selected_snippet(ctx);
             glib::Propagation::Stop
         }
         gdk::Key::Delete if navigation.current() == crate::ui::LauncherView::SystemMonitor => {
@@ -650,45 +560,472 @@ fn handle_view_key(
             );
             glib::Propagation::Stop
         }
-        _ => {
-            if navigation.current() == crate::ui::LauncherView::WindowGrid {
-                use crate::services::compositor::{WindowSnapPosition, snap_window};
-                let pos = match key {
-                    gdk::Key::h | gdk::Key::H | gdk::Key::Left => {
-                        Some(WindowSnapPosition::LeftHalf)
-                    }
-                    gdk::Key::l | gdk::Key::L | gdk::Key::Right => {
-                        Some(WindowSnapPosition::RightHalf)
-                    }
-                    gdk::Key::k | gdk::Key::K | gdk::Key::Up => Some(WindowSnapPosition::TopHalf),
-                    gdk::Key::j | gdk::Key::J | gdk::Key::Down => {
-                        Some(WindowSnapPosition::BottomHalf)
-                    }
-                    gdk::Key::f | gdk::Key::F => Some(WindowSnapPosition::Fullscreen),
-                    gdk::Key::c | gdk::Key::C => Some(WindowSnapPosition::Center),
-                    gdk::Key::_1 => Some(WindowSnapPosition::FirstThird),
-                    gdk::Key::_2 => Some(WindowSnapPosition::CenterThird),
-                    gdk::Key::_3 => Some(WindowSnapPosition::RightThird),
-                    gdk::Key::_4 => Some(WindowSnapPosition::LeftTwoThirds),
-                    gdk::Key::_5 => Some(WindowSnapPosition::RightTwoThirds),
-                    gdk::Key::u | gdk::Key::U => Some(WindowSnapPosition::TopLeftQuarter),
-                    gdk::Key::i | gdk::Key::I => Some(WindowSnapPosition::TopRightQuarter),
-                    gdk::Key::n | gdk::Key::N => Some(WindowSnapPosition::BottomLeftQuarter),
-                    gdk::Key::m | gdk::Key::M => Some(WindowSnapPosition::BottomRightQuarter),
-                    _ => None,
-                };
-                if let Some(target_pos) = pos {
-                    *window_grid_view.current_position.borrow_mut() = target_pos;
-                    window_grid_view.drawing_area.queue_draw();
-                    snap_window(target_pos);
-                    window_grid_view
-                        .status_label
-                        .set_text(&format!("Applied: {:?}", target_pos));
-                    return glib::Propagation::Stop;
-                }
+        _ => view_other_key(ctx, key, state),
+    }
+}
+
+/// Enter in a sub-view: the view's own primary action.
+fn view_return_key(ctx: &LauncherContext) -> glib::Propagation {
+    let LauncherContext {
+        window,
+        launcher,
+        navigation,
+        entry,
+        action_bar,
+        views,
+        clipboard_items,
+        snippet_items,
+        ..
+    } = ctx;
+    match navigation.current() {
+        crate::ui::LauncherView::Emoji => {
+            // R2.9: Enter in the emoji search picks the first result; a
+            // grid button keeps its own activation (return_target).
+            let emoji_view = &views.emoji_view;
+            if !emoji_view.grid_focused(window)
+                && let Some(action) = emoji_view.selected_action()
+            {
+                emoji_view.pick(action);
             }
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         }
+        crate::ui::LauncherView::Actions => {
+            if let Some(row) = views.action_panel_view.list.selected_row() {
+                run_action_panel_row(ctx, row.index() as usize);
+            }
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Clipboard => {
+            let clipboard_view = &views.clipboard_view;
+            if let Some(row) = clipboard_view.list.selected_row() {
+                copy_clipboard_row(&clipboard_view.list, row.index() as usize, clipboard_items);
+            }
+            show_root_view(navigation, entry, action_bar);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Extensions => {
+            // R2.5: Enter on an extension row explains its permissions,
+            // the same thing a click does (wire/extensions.rs).
+            let extension_view = &views.extension_view;
+            let id = extension_view
+                .list
+                .selected_row()
+                .and_then(|row| usize::try_from(row.index()).ok())
+                .and_then(|index| extension_view.row_extensions.get(index).cloned().flatten());
+            match id.and_then(|id| launcher.borrow().extension_detail(&id)) {
+                Some(detail) => crate::ui::show_extension_detail_panel(window, &detail),
+                None => show_root_view(navigation, entry, action_bar),
+            }
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Dashboard => {
+            crate::ui::activate_focused_dashboard_card(&views.dashboard_view);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::SystemMonitor => {
+            let window = window.clone();
+            let system_monitor_view = views.system_monitor_view.clone();
+            let view_for_cb = system_monitor_view.clone();
+            terminate_selected_system_process_or_confirm(
+                &window,
+                &system_monitor_view,
+                move || {
+                    crate::ui::set_system_monitor_snapshot(
+                        &view_for_cb,
+                        &crate::services::poll_cache::cached_system_snapshot(),
+                        &crate::services::poll_cache::cached_top_processes(),
+                    );
+                },
+            );
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::AiChat => {
+            if views.ai_chat_view.input.text().is_empty() {
+                show_root_view(navigation, entry, action_bar);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+        crate::ui::LauncherView::Audio => {
+            crate::ui::activate_selected_audio_device(window, &views.audio_view);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Media => {
+            views.media_view.play_pause.emit_clicked();
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Network => {
+            crate::ui::launcher::activate_selected_network_row(window, &views.network_view.list);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Notifications => {
+            if let Some(row) = views.notifications_view.history.selected_row() {
+                crate::ui::dismiss_notification_row(&row);
+            }
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Snippets => {
+            if let Some(row) = views.snippet_view.list.selected_row() {
+                copy_snippet_row(row.index() as usize, snippet_items);
+            }
+            show_root_view(navigation, entry, action_bar);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::WindowGrid => {
+            show_root_view(navigation, entry, action_bar);
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    }
+}
+
+/// Down in a sub-view: the next row, cell or card.
+fn view_down_key(ctx: &LauncherContext) -> glib::Propagation {
+    let LauncherContext {
+        window,
+        navigation,
+        views,
+        ..
+    } = ctx;
+    match navigation.current() {
+        crate::ui::LauncherView::Emoji => {
+            if views.emoji_view.grid_focused(window) {
+                views.emoji_view.step_grid(0, 1);
+            } else {
+                views.emoji_view.focus_grid();
+            }
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Actions => {
+            crate::ui::move_selection(&views.action_panel_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Clipboard => {
+            crate::ui::move_selection(&views.clipboard_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Extensions => {
+            crate::ui::move_selection(&views.extension_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Dashboard => {
+            crate::ui::dashboard_nav_move(&views.dashboard_view, 0, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::SystemMonitor => {
+            crate::ui::move_selection(&views.system_monitor_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Audio => {
+            crate::ui::move_audio_device_selection(window, &views.audio_view, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Media => {
+            crate::ui::set_media_snapshot(
+                &views.media_view,
+                &crate::services::poll_cache::cached_media_snapshot(),
+            );
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Network => {
+            crate::ui::move_selection(&views.network_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Notifications => {
+            crate::ui::move_selection(&views.notifications_view.history, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Snippets => {
+            crate::ui::move_selection(&views.snippet_view.list, 1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::WindowGrid => {
+            apply_window_snap(
+                &views.window_grid_view,
+                crate::services::compositor::WindowSnapPosition::BottomHalf,
+            );
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    }
+}
+
+/// Up in a sub-view: the previous row, cell or card.
+fn view_up_key(ctx: &LauncherContext) -> glib::Propagation {
+    let LauncherContext {
+        window,
+        navigation,
+        views,
+        ..
+    } = ctx;
+    match navigation.current() {
+        crate::ui::LauncherView::Emoji => {
+            if views.emoji_view.grid_focused(window) && !views.emoji_view.step_grid(0, -1) {
+                views.emoji_view.search.grab_focus();
+            }
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Actions => {
+            crate::ui::move_selection(&views.action_panel_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Clipboard => {
+            crate::ui::move_selection(&views.clipboard_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Extensions => {
+            crate::ui::move_selection(&views.extension_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Dashboard => {
+            crate::ui::dashboard_nav_move(&views.dashboard_view, 0, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::SystemMonitor => {
+            crate::ui::move_selection(&views.system_monitor_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Audio => {
+            crate::ui::move_audio_device_selection(window, &views.audio_view, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Media => {
+            crate::ui::set_media_snapshot(
+                &views.media_view,
+                &crate::services::poll_cache::cached_media_snapshot(),
+            );
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Network => {
+            crate::ui::move_selection(&views.network_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Notifications => {
+            crate::ui::move_selection(&views.notifications_view.history, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::Snippets => {
+            crate::ui::move_selection(&views.snippet_view.list, -1);
+            glib::Propagation::Stop
+        }
+        crate::ui::LauncherView::WindowGrid => {
+            apply_window_snap(
+                &views.window_grid_view,
+                crate::services::compositor::WindowSnapPosition::TopHalf,
+            );
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    }
+}
+
+/// Snap the focused window and show the choice in the grid view.
+fn apply_window_snap(
+    window_grid_view: &crate::ui::WindowGridView,
+    target_pos: crate::services::compositor::WindowSnapPosition,
+) {
+    *window_grid_view.current_position.borrow_mut() = target_pos;
+    window_grid_view.drawing_area.queue_draw();
+    crate::services::compositor::snap_window(target_pos);
+    window_grid_view
+        .status_label
+        .set_text(&format!("Applied: {}", target_pos.label()));
+}
+
+/// Delete in the clipboard view: Ctrl+Delete clears the history, Delete
+/// removes the selected entry. Both go through the confirmation gate.
+fn delete_clipboard_item(ctx: &LauncherContext, state: gdk::ModifierType) {
+    let LauncherContext {
+        window,
+        launcher,
+        clipboard_items,
+        views,
+        ..
+    } = ctx;
+    let clipboard_view = &views.clipboard_view;
+    if state.contains(gdk::ModifierType::CONTROL_MASK) {
+        let launcher_for_done = Rc::clone(launcher);
+        let clipboard_view = clipboard_view.clone();
+        let clipboard_items = Rc::clone(clipboard_items);
+        clear_clipboard_history_or_confirm(window, launcher, move || {
+            refresh_clipboard_view(&launcher_for_done, &clipboard_view, &clipboard_items);
+        });
+    } else if let Some(row) = clipboard_view.list.selected_row()
+        && let Some(item) = clipboard_items.borrow().get(row.index() as usize)
+    {
+        // The Delete hotkey must pass the same destructive-action
+        // confirmation gate as the action panel entry.
+        let value = item.value.clone();
+        let action = clipboard_item_action(&value);
+        let launcher_for_done = Rc::clone(launcher);
+        let clipboard_view = clipboard_view.clone();
+        let clipboard_items = Rc::clone(clipboard_items);
+        run_secondary_action_or_confirm(
+            window,
+            launcher,
+            action,
+            SecondaryActionKind::DeleteClipboardItem,
+            move || {
+                refresh_clipboard_view(&launcher_for_done, &clipboard_view, &clipboard_items);
+                // R3.1: only offer the undo when the row really left
+                // the history.
+                if !clipboard_items.borrow().iter().any(|it| it.value == value) {
+                    let undo = crate::ui::undo::UndoAction::RestoreClipboard {
+                        value: value.clone(),
+                    };
+                    let toast = undo.toast_label();
+                    crate::ui::undo::remember(undo);
+                    crate::ui::show_toast_for(
+                        None,
+                        crate::ui::ToastKind::Success,
+                        &format!("✓ {toast} — Ctrl+Z to undo"),
+                        Some(5000),
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// Delete in the snippet view: asks, deletes, offers Ctrl+Z (R3.1).
+fn delete_selected_snippet(ctx: &LauncherContext) {
+    let LauncherContext {
+        window,
+        launcher,
+        snippet_items,
+        views,
+        ..
+    } = ctx;
+    let snippet_list = &views.snippet_view.list;
+    if let Some(row) = snippet_list.selected_row()
+        && let Some(item) = snippet_items.borrow().get(row.index() as usize)
+    {
+        let launcher_for_del = Rc::clone(launcher);
+        let snippet_list = snippet_list.clone();
+        let snippet_items = Rc::clone(snippet_items);
+        let name = item.name.clone();
+        let prefix = item.prefix.clone();
+        let value = item.value.clone();
+        let tags = item.tags.clone();
+        crate::ui::show_confirmation_panel(
+            window,
+            &format!("Delete snippet '{name}'?"),
+            "This action can be undone with Ctrl+Z for 5 seconds.",
+            "Delete",
+            move || {
+                if let Err(error) = launcher_for_del.borrow_mut().delete_snippet(&name, &value) {
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Error,
+                        &format!("Could not delete the snippet: {error}"),
+                    );
+                } else {
+                    // R3.1: deleting a snippet can be taken back for 5 s.
+                    let undo = crate::ui::undo::UndoAction::RestoreSnippet {
+                        title: name.clone(),
+                        prefix: prefix.clone(),
+                        content: value.clone(),
+                        tags: tags.clone(),
+                    };
+                    let toast = undo.toast_label();
+                    crate::ui::undo::remember(undo);
+                    crate::ui::show_toast_for(
+                        None,
+                        crate::ui::ToastKind::Success,
+                        &format!("✓ {toast} — Ctrl+Z to undo"),
+                        Some(5000),
+                    );
+                }
+                refresh_snippet_view(&launcher_for_del, &snippet_list, &snippet_items);
+            },
+        );
+    }
+}
+
+/// Ctrl+E in the snippet view: edit the selected snippet.
+fn edit_selected_snippet(ctx: &LauncherContext) {
+    let LauncherContext {
+        window,
+        launcher,
+        snippet_items,
+        views,
+        ..
+    } = ctx;
+    let snippet_list = &views.snippet_view.list;
+    if let Some(row) = snippet_list.selected_row()
+        && let Some(item) = snippet_items.borrow().get(row.index() as usize)
+    {
+        let launcher_for_done = Rc::clone(launcher);
+        let snippet_list = snippet_list.clone();
+        let snippet_items = Rc::clone(snippet_items);
+        crate::ui::show_snippet_editor_panel(
+            window,
+            launcher,
+            Some(item.id),
+            &item.name,
+            &item.prefix,
+            &item.value,
+            move || {
+                refresh_snippet_view(&launcher_for_done, &snippet_list, &snippet_items);
+            },
+        );
+    }
+}
+
+/// Any other key in a sub-view: global chords, typing back into the emoji
+/// search, and the window grid's letter keys.
+fn view_other_key(
+    ctx: &LauncherContext,
+    key: gdk::Key,
+    state: gdk::ModifierType,
+) -> glib::Propagation {
+    let LauncherContext {
+        navigation, views, ..
+    } = ctx;
+    // R2.14: global Ctrl-chords work from every view; a view-specific
+    // arm above (Snippets Ctrl+E, Actions Ctrl+K) wins over them.
+    if let Some(action) = crate::ui::shortcuts::global_shortcut(key, state) {
+        return run_global_shortcut(ctx, action);
+    }
+    // R2.9: typing while a grid cell has focus goes back to the search
+    // box, the same way R2.6 does in the root view.
+    if navigation.current() == crate::ui::LauncherView::Emoji
+        && should_refocus_search(views.emoji_view.search.has_focus(), key, state)
+    {
+        views.emoji_view.search.grab_focus_without_selecting();
+    }
+    if navigation.current() == crate::ui::LauncherView::WindowGrid
+        && let Some(target_pos) = window_grid_key_position(key)
+    {
+        apply_window_snap(&views.window_grid_view, target_pos);
+        return glib::Propagation::Stop;
+    }
+    glib::Propagation::Proceed
+}
+
+/// The snap position a key picks in the window grid view.
+fn window_grid_key_position(
+    key: gdk::Key,
+) -> Option<crate::services::compositor::WindowSnapPosition> {
+    use crate::services::compositor::WindowSnapPosition;
+    match key {
+        gdk::Key::h | gdk::Key::H | gdk::Key::Left => Some(WindowSnapPosition::LeftHalf),
+        gdk::Key::l | gdk::Key::L | gdk::Key::Right => Some(WindowSnapPosition::RightHalf),
+        gdk::Key::k | gdk::Key::K | gdk::Key::Up => Some(WindowSnapPosition::TopHalf),
+        gdk::Key::j | gdk::Key::J | gdk::Key::Down => Some(WindowSnapPosition::BottomHalf),
+        gdk::Key::f | gdk::Key::F => Some(WindowSnapPosition::Fullscreen),
+        gdk::Key::c | gdk::Key::C => Some(WindowSnapPosition::Center),
+        gdk::Key::_1 => Some(WindowSnapPosition::FirstThird),
+        gdk::Key::_2 => Some(WindowSnapPosition::CenterThird),
+        gdk::Key::_3 => Some(WindowSnapPosition::RightThird),
+        gdk::Key::_4 => Some(WindowSnapPosition::LeftTwoThirds),
+        gdk::Key::_5 => Some(WindowSnapPosition::RightTwoThirds),
+        gdk::Key::u | gdk::Key::U => Some(WindowSnapPosition::TopLeftQuarter),
+        gdk::Key::i | gdk::Key::I => Some(WindowSnapPosition::TopRightQuarter),
+        gdk::Key::n | gdk::Key::N => Some(WindowSnapPosition::BottomLeftQuarter),
+        gdk::Key::m | gdk::Key::M => Some(WindowSnapPosition::BottomRightQuarter),
+        _ => None,
     }
 }
 
@@ -828,4 +1165,139 @@ fn find_prev_focusable_sibling(widget: &gtk::Widget) -> Option<gtk::Widget> {
         sibling = s.prev_sibling();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_keys_are_plain_characters_not_shortcuts() {
+        let none = gdk::ModifierType::empty();
+        assert!(is_typing_key(gdk::Key::a, none));
+        assert!(is_typing_key(gdk::Key::A, none));
+        assert!(is_typing_key(gdk::Key::a, gdk::ModifierType::SHIFT_MASK));
+        assert!(!is_typing_key(gdk::Key::a, gdk::ModifierType::CONTROL_MASK));
+        assert!(!is_typing_key(gdk::Key::a, gdk::ModifierType::ALT_MASK));
+        assert!(!is_typing_key(gdk::Key::Return, none));
+        assert!(!is_typing_key(gdk::Key::BackSpace, none));
+        assert!(!is_typing_key(gdk::Key::F5, none));
+    }
+
+    const NO_MODS: gdk::ModifierType = gdk::ModifierType::empty();
+
+    #[test]
+    fn return_goes_to_the_focused_control_not_the_launcher() {
+        use FocusKind::*;
+        use ReturnTarget::{FocusedControl, Launcher};
+        let cases = [
+            (Nothing, Launcher),
+            (TextField { empty: true }, Launcher),
+            (TextField { empty: false }, Launcher),
+            (TextView, Launcher),
+            (Other, Launcher),
+            (Button, FocusedControl),
+            (Switch, FocusedControl),
+            (DropDown, FocusedControl),
+            (CheckButton, FocusedControl),
+            (Scale, FocusedControl),
+        ];
+        for (focus, expected) in cases {
+            assert_eq!(return_target(focus), expected, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn backspace_goes_back_only_when_the_focus_does_not_want_it() {
+        use FocusKind::*;
+        let cases = [
+            (Nothing, true),
+            (TextField { empty: true }, true),
+            (TextField { empty: false }, false),
+            (TextView, false),
+            (Other, true),
+            (Button, false),
+            (Switch, false),
+            (DropDown, false),
+            (CheckButton, false),
+            (Scale, false),
+        ];
+        for (focus, expected) in cases {
+            assert_eq!(backspace_goes_back_for(focus), expected, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn escape_clears_then_closes_at_root_and_pops_in_a_view() {
+        use EscapeAction::*;
+        // (at_root, query_empty, can_pop) -> action
+        let cases = [
+            (true, false, false, ClearQuery),
+            (true, true, false, Close),
+            // At root can_pop is irrelevant.
+            (true, false, true, ClearQuery),
+            (true, true, true, Close),
+            // A sub-view pops regardless of what the (hidden) entry holds.
+            (false, true, true, Pop),
+            (false, false, true, Pop),
+            (false, true, false, Proceed),
+            (false, false, false, Proceed),
+        ];
+        for (at_root, query_empty, can_pop, expected) in cases {
+            assert_eq!(
+                escape_decision(at_root, query_empty, can_pop),
+                expected,
+                "root={at_root} empty={query_empty} pop={can_pop}"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_refocuses_the_search_only_when_it_lacks_focus() {
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        // (search has focus, key, mods, expected)
+        let cases = [
+            (false, gdk::Key::a, NO_MODS, true),
+            (false, gdk::Key::_5, NO_MODS, true),
+            (false, gdk::Key::space, NO_MODS, true),
+            (false, gdk::Key::A, gdk::ModifierType::SHIFT_MASK, true),
+            (true, gdk::Key::a, NO_MODS, false),
+            (false, gdk::Key::a, ctrl, false),
+            (false, gdk::Key::Return, NO_MODS, false),
+            (false, gdk::Key::Escape, NO_MODS, false),
+            (false, gdk::Key::Tab, NO_MODS, false),
+            (false, gdk::Key::Down, NO_MODS, false),
+        ];
+        for (focus, key, mods, expected) in cases {
+            assert_eq!(
+                should_refocus_search(focus, key, mods),
+                expected,
+                "{key:?} focus={focus}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_grid_keys_pick_their_snap_position() {
+        use crate::services::compositor::WindowSnapPosition::*;
+        let cases = [
+            (gdk::Key::h, LeftHalf),
+            (gdk::Key::Left, LeftHalf),
+            (gdk::Key::L, RightHalf),
+            (gdk::Key::k, TopHalf),
+            (gdk::Key::Down, BottomHalf),
+            (gdk::Key::f, Fullscreen),
+            (gdk::Key::c, Center),
+            (gdk::Key::_1, FirstThird),
+            (gdk::Key::_5, RightTwoThirds),
+            (gdk::Key::u, TopLeftQuarter),
+            (gdk::Key::M, BottomRightQuarter),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(window_grid_key_position(key), Some(expected), "{key:?}");
+        }
+        for key in [gdk::Key::a, gdk::Key::_6, gdk::Key::Return, gdk::Key::space] {
+            assert_eq!(window_grid_key_position(key), None, "{key:?}");
+        }
+    }
 }

@@ -2,22 +2,49 @@
 
 use super::*;
 
-/// Outcome of the capture path for a Script action. Distinguishes "the script
-/// already ran but produced no stdout" (must never be spawned again — that was
-/// the P0-3 double-execution bug) from "nothing was ever executed" (the caller
-/// may fall back to a plain confirmed spawn).
-pub(crate) enum ScriptCaptureOutcome {
-    NotCapturable,
-    RanWithoutOutput,
-    Output(String),
+/// R3.5: what one script run produced beyond its stdout. A non-zero exit
+/// code, stderr or a timeout is a failure the user must see, not a silent
+/// close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptCapture {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) timed_out: bool,
 }
 
-/// Apply the outcome of an off-thread script capture run: show stdout when the
-/// script produced any, close the window when it already ran silently (no
-/// respawn), and fall back to `run_action_confirmed` only when nothing was
-/// executed so far.
+impl ScriptCapture {
+    pub(crate) fn from_run(run: crate::search::scripts::ScriptRun) -> Self {
+        Self {
+            stdout: run.stdout,
+            stderr: run.stderr,
+            exit_code: run.exit_code,
+            timed_out: run.timed_out,
+        }
+    }
+
+    /// A failed spawn (no exit code), a timeout, a non-zero exit or any
+    /// stderr output means the run needs the result view instead of a silent
+    /// close.
+    pub(crate) fn failed(&self) -> bool {
+        self.timed_out || self.exit_code != Some(0) || !self.stderr.trim().is_empty()
+    }
+}
+
+/// Outcome of the capture path for a Script action. Distinguishes "the script
+/// already ran" (must never be spawned again — that was the P0-3
+/// double-execution bug) from "nothing was ever executed" (the caller may fall
+/// back to a plain confirmed spawn).
+pub(crate) enum ScriptCaptureOutcome {
+    NotCapturable,
+    Ran(ScriptCapture),
+}
+
+/// Apply the outcome of an off-thread script capture run. Only the run that
+/// still owns the view may change it or close the window (R3.5 token).
 fn finish_script_run(
     outcome: ScriptCaptureOutcome,
+    token: u64,
     script_output_view: &crate::ui::ScriptOutputView,
     action: &Action,
     launcher: &Rc<RefCell<Zeshicast>>,
@@ -25,13 +52,34 @@ fn finish_script_run(
     hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
 ) {
     match outcome {
-        ScriptCaptureOutcome::Output(stdout) => {
-            crate::ui::set_script_output(script_output_view, &action.title, &stdout);
-        }
-        ScriptCaptureOutcome::RanWithoutOutput => {
-            // The script already executed once; spawning it again would run
-            // it twice.
-            finish_interaction(window, hold);
+        ScriptCaptureOutcome::Ran(capture) => {
+            let owned = if capture.failed() {
+                crate::ui::fail_script_output(
+                    script_output_view,
+                    token,
+                    &action.title,
+                    capture.exit_code,
+                    capture.timed_out,
+                    &capture.stderr,
+                    &capture.stdout,
+                )
+            } else if capture.stdout.trim().is_empty() {
+                // The script already executed once; spawning it again would
+                // run it twice. Close only when this run still owns the view.
+                if !crate::ui::script_output_run_is(script_output_view, token) {
+                    return;
+                }
+                finish_interaction(window, hold);
+                true
+            } else {
+                crate::ui::finish_script_output(
+                    script_output_view,
+                    token,
+                    &action.title,
+                    &capture.stdout,
+                )
+            };
+            let _ = owned;
         }
         ScriptCaptureOutcome::NotCapturable => {
             launcher.borrow_mut().run_action_confirmed(action);
@@ -55,12 +103,19 @@ fn run_script_capture_with_args(action: &Action, args: &[String]) -> ScriptCaptu
     {
         let mut all = cmd.args.clone();
         all.extend_from_slice(args);
-        return match crate::search::scripts::run_script_stdout_with_args(
+        return match crate::search::scripts::run_script_with_args(
             std::path::Path::new(&cmd.program),
             &all,
         ) {
-            Ok(stdout) if !stdout.trim().is_empty() => ScriptCaptureOutcome::Output(stdout),
-            _ => ScriptCaptureOutcome::RanWithoutOutput,
+            Ok(run) => ScriptCaptureOutcome::Ran(ScriptCapture::from_run(run)),
+            // The spawn failed after we attempted it: the script was tried,
+            // so callers must never respawn it.
+            Err(error) => ScriptCaptureOutcome::Ran(ScriptCapture {
+                stdout: String::new(),
+                stderr: error.to_string(),
+                exit_code: None,
+                timed_out: false,
+            }),
         };
     }
     let path_str = match &action.kind {
@@ -76,83 +131,81 @@ fn run_script_capture_with_args(action: &Action, args: &[String]) -> ScriptCaptu
     if !path.exists() {
         return ScriptCaptureOutcome::NotCapturable;
     }
-    match crate::search::scripts::run_script_stdout_with_args(path, args) {
-        Ok(stdout) if !stdout.trim().is_empty() => ScriptCaptureOutcome::Output(stdout),
+    match crate::search::scripts::run_script_with_args(path, args) {
+        Ok(run) => ScriptCaptureOutcome::Ran(ScriptCapture::from_run(run)),
         // Executed with empty stdout (or the spawn failed after we attempted
         // it): the script was tried, so callers must never respawn it.
-        _ => ScriptCaptureOutcome::RanWithoutOutput,
+        Err(error) => ScriptCaptureOutcome::Ran(ScriptCapture {
+            stdout: String::new(),
+            stderr: error.to_string(),
+            exit_code: None,
+            timed_out: false,
+        }),
     }
 }
 
-pub(crate) fn execute_script_action(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    navigation: &crate::ui::NavigationStack,
-    entry: &Entry,
-    action_bar: &GtkBox,
-    script_output_view: &crate::ui::ScriptOutputView,
-    action: Action,
-    args: Vec<String>,
-) {
+/// Whether running a script asks for confirmation here. A script reached
+/// through its form was already confirmed before the form opened, so only the
+/// direct route (no form) asks.
+fn script_run_needs_confirmation(requires_confirmation: bool, already_confirmed: bool) -> bool {
+    requires_confirmation && !already_confirmed
+}
+
+/// Run a script reached directly (no form): confirm first when its risk asks.
+pub(crate) fn execute_script_action_gated(ctx: &LauncherContext, action: Action) {
+    if !script_run_needs_confirmation(action.risk.requires_confirmation(), false) {
+        execute_script_action(ctx, action, Vec::new());
+        return;
+    }
     let mode = action
         .script_mode()
         .unwrap_or(crate::action::ScriptMode::FullOutput);
+    let risk = action.risk;
+    let title = format!("{}?", risk.label());
+    let detail = action_confirmation_detail(&action);
+    let run_ctx = ctx.clone();
+    let audited = action.clone();
+    crate::ui::confirm_action_panel(
+        &ctx.window,
+        &audited,
+        &title,
+        &detail,
+        risk.confirm_label(),
+        move || {
+            dispatch_script_run(&run_ctx, &action, &[], mode);
+        },
+    );
+}
 
-    if args.is_empty() && action.risk.requires_confirmation() {
-        let title = action.risk.label().to_string();
-        let detail = action_confirmation_detail(&action);
-        let confirm_window = window.clone();
-        let launcher = Rc::clone(launcher);
-        let hold = Rc::clone(hold);
-        let navigation = navigation.clone();
-        let entry = entry.clone();
-        let action_bar = action_bar.clone();
-        let script_output_view = script_output_view.clone();
-        let audited = action.clone();
-        crate::ui::confirm_action_panel(window, &audited, &title, &detail, move || {
-            dispatch_script_run(
-                &confirm_window,
-                &launcher,
-                &hold,
-                &navigation,
-                &entry,
-                &action_bar,
-                &script_output_view,
-                &action,
-                &args,
-                mode,
-            );
-        });
-    } else {
-        dispatch_script_run(
-            window,
-            launcher,
-            hold,
-            navigation,
-            entry,
-            action_bar,
-            script_output_view,
-            &action,
-            &args,
-            mode,
-        );
-    }
+/// Run a script whose confirmation (if any) already happened, for instance
+/// before its form opened. A form with zero fields used to be confirmed again
+/// here because its argument list was empty.
+pub(crate) fn execute_script_action(ctx: &LauncherContext, action: Action, args: Vec<String>) {
+    let mode = action
+        .script_mode()
+        .unwrap_or(crate::action::ScriptMode::FullOutput);
+    dispatch_script_run(ctx, &action, &args, mode);
 }
 
 fn dispatch_script_run(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    navigation: &crate::ui::NavigationStack,
-    entry: &Entry,
-    action_bar: &GtkBox,
-    script_output_view: &crate::ui::ScriptOutputView,
+    ctx: &LauncherContext,
     action: &Action,
     args: &[String],
     mode: crate::action::ScriptMode,
 ) {
-    let _ = launcher.borrow_mut().record_recent(action);
+    let LauncherContext {
+        window,
+        launcher,
+        hold,
+        navigation,
+        entry,
+        action_bar,
+        ..
+    } = ctx;
+    let script_output_view = &ctx.views.script_output_view;
+    if let Err(error) = launcher.borrow_mut().record_recent(action) {
+        log::warn!("failed to record recent script: {error}");
+    }
     // Scripts run here rather than through `action::execute`; log them here.
     action.audit_ran();
 
@@ -160,8 +213,19 @@ fn dispatch_script_run(
         crate::action::ScriptMode::Silent => {
             let worker_action = action.clone();
             let worker_args = args.to_vec();
+            let script_title = action.title.clone();
             std::thread::spawn(move || {
-                let _ = run_script_capture_with_args(&worker_action, &worker_args);
+                if let ScriptCaptureOutcome::Ran(capture) =
+                    run_script_capture_with_args(&worker_action, &worker_args)
+                    && capture.failed()
+                {
+                    // Silent scripts still owe the user a reason for a
+                    // non-zero exit (R3.5).
+                    let message = script_failure_message(&script_title, &capture);
+                    glib::idle_add_once(move || {
+                        crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
+                    });
+                }
             });
             finish_interaction(window, hold);
         }
@@ -171,71 +235,91 @@ fn dispatch_script_run(
             let script_title = action.title.clone();
             std::thread::spawn(move || {
                 let outcome = run_script_capture_with_args(&worker_action, &worker_args);
-                if let ScriptCaptureOutcome::Output(stdout) = outcome {
-                    let trimmed = stdout.trim();
-                    if !trimmed.is_empty() {
-                        let script_title = script_title.clone();
-                        let text = trimmed.to_string();
-                        glib::idle_add_once(move || {
-                            crate::services::notifications::push_notification(
-                                &script_title,
-                                &text,
-                                "",
-                                0,
-                            );
-                            if !crate::services::notifications::is_dnd_enabled() {
-                                crate::ui::show_notification_osd(
-                                    None,
-                                    &script_title,
-                                    &text,
-                                    "",
-                                    "",
-                                    4500,
-                                );
-                            }
-                        });
-                    }
+                let ScriptCaptureOutcome::Ran(capture) = outcome else {
+                    return;
+                };
+                if capture.failed() {
+                    let message = script_failure_message(&script_title, &capture);
+                    glib::idle_add_once(move || {
+                        crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
+                    });
+                    return;
                 }
+                let trimmed = capture.stdout.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let text = trimmed.to_string();
+                glib::idle_add_once(move || {
+                    crate::services::notifications::push_notification(&script_title, &text, "", 0);
+                    if !crate::services::notifications::is_dnd_enabled() {
+                        crate::ui::show_notification_osd(None, &script_title, &text, "", "", 4500);
+                    }
+                });
             });
             finish_interaction(window, hold);
         }
         crate::action::ScriptMode::FullOutput | crate::action::ScriptMode::Inline => {
-            let (sender, receiver) = std::sync::mpsc::channel();
             let worker_action = action.clone();
             let worker_args = args.to_vec();
-            std::thread::spawn(move || {
-                let _ = sender.send(run_script_capture_with_args(&worker_action, &worker_args));
-            });
-            show_script_output_view(
+            // R3.5: the token marks this run as the owner of the view; a
+            // result from an earlier run must not overwrite it.
+            let token = show_script_output_view(
                 navigation,
                 entry,
                 action_bar,
                 script_output_view,
                 &action.title,
-                "Running…",
             );
             let script_output_view = script_output_view.clone();
             let action = action.clone();
             let launcher = Rc::clone(launcher);
             let window = window.clone();
             let hold = Rc::clone(hold);
-            glib::timeout_add_local(std::time::Duration::from_millis(30), move || match receiver
-                .try_recv()
-            {
-                Ok(outcome) => {
+            crate::ui::worker::spawn_blocking_then(
+                move || run_script_capture_with_args(&worker_action, &worker_args),
+                move |outcome| {
                     finish_script_run(
                         outcome,
+                        token,
                         &script_output_view,
                         &action,
                         &launcher,
                         &window,
                         &hold,
                     );
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            });
+                },
+            );
         }
+    }
+}
+
+/// Short human reason for a failed run, used in toasts.
+fn script_failure_message(title: &str, capture: &ScriptCapture) -> String {
+    let reason = if capture.timed_out {
+        "timed out".to_string()
+    } else {
+        match capture.exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "could not run".to_string(),
+        }
+    };
+    let stderr = capture.stderr.trim().lines().next().unwrap_or("");
+    if stderr.is_empty() {
+        format!("✗ {title} {reason}")
+    } else {
+        format!("✗ {title} {reason}: {stderr}")
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn a_confirmed_script_is_not_confirmed_again() {
+        assert!(script_run_needs_confirmation(true, false));
+        assert!(!script_run_needs_confirmation(true, true));
+        assert!(!script_run_needs_confirmation(false, false));
     }
 }

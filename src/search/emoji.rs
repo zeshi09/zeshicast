@@ -152,7 +152,7 @@ pub(crate) fn search_emoji(query: &str) -> Vec<Action> {
     matches.into_iter().map(|(_, a)| a).collect()
 }
 
-fn emoji_action(emoji: &str, name: &str, category: &str, score: i32) -> Action {
+pub(crate) fn emoji_action(emoji: &str, name: &str, category: &str, score: i32) -> Action {
     crate::action::Action::new("Emoji", emoji, ActionKind::Copy(emoji.to_string()), score)
         .with_subtitle(format!("{name}  ·  {category}"))
         .with_icon("face-smile-symbolic")

@@ -11,9 +11,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use gtk::glib;
@@ -24,10 +21,6 @@ use crate::action::Action;
 /// before the search runs. Was 80 ms; measure.sh showed keystroke → results
 /// at 108 ms, almost all of it this delay plus the poll below (Q2.4).
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
-
-/// How often the main loop checks whether the worker finished. The timer only
-/// exists while a search is in flight, so a short period costs nothing idle.
-pub(crate) const SEARCH_POLL: Duration = Duration::from_millis(5);
 
 /// Leading-edge debounce (Q2.4): a keystroke after a pause of at least
 /// [`SEARCH_DEBOUNCE`] searches at once; only keystrokes inside a burst wait,
@@ -40,27 +33,69 @@ pub(crate) fn debounce_delay(since_previous_keystroke: Option<Duration>) -> Dura
     }
 }
 
-/// A finished search may be shown only while its generation is still the
-/// current one.
-#[must_use]
-pub(crate) fn result_is_current(current: u64, finished: u64) -> bool {
-    current == finished
+/// What a press of Enter in the search root should do (R2.1, T#3).
+///
+/// `rendered_query` is the query the list on screen was built for, `entry_text`
+/// is what the field holds now, and `enter_pending` says whether an earlier
+/// Enter is already waiting for the fresh list of this exact text (an Enter
+/// deferred for other text never carries over).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnterDecision {
+    /// The list matches the text: run the selected row now.
+    Run,
+    /// The list is stale and no Enter is waiting yet: defer and arm the timer.
+    Defer,
+    /// The list is stale and an Enter is already waiting: leave that one alone.
+    KeepWaiting,
 }
 
-/// Monotonic generation counter; `Arc` because worker threads read it.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Generation(Arc<AtomicU64>);
-
-impl Generation {
-    /// Starts a new generation and returns its number.
-    pub(crate) fn begin(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::SeqCst) + 1
+#[must_use]
+pub(crate) fn enter_decision(
+    rendered_query: &str,
+    entry_text: &str,
+    enter_pending: bool,
+) -> EnterDecision {
+    if rendered_query == entry_text {
+        EnterDecision::Run
+    } else if enter_pending {
+        EnterDecision::KeepWaiting
+    } else {
+        EnterDecision::Defer
     }
+}
 
-    /// Has anything started since `generation`?
-    pub(crate) fn is_current(&self, generation: u64) -> bool {
-        result_is_current(self.0.load(Ordering::SeqCst), generation)
+/// How opening the palette refreshes the root list (R4.6, G7).
+///
+/// Showing used to run `set_text("")` -- whose `changed` handler starts a
+/// search -- and then a second, synchronous search of its own: two renders and
+/// one of them blocking the main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShowRefresh {
+    /// Clearing the text changes the entry, and its `changed` handler already
+    /// queues the (single) search for the empty query.
+    ViaEntryChange,
+    /// The entry is empty already, so clearing it emits nothing: ask the flow.
+    Explicit,
+}
+
+#[must_use]
+pub(crate) fn show_refresh(entry_text_before_clear: &str) -> ShowRefresh {
+    if entry_text_before_clear.is_empty() {
+        ShowRefresh::Explicit
+    } else {
+        ShowRefresh::ViaEntryChange
     }
+}
+
+thread_local! {
+    static SHARED: SearchFlow = SearchFlow::new();
+}
+
+/// The one flow of the palette. Keystrokes and refreshes (show, pin, forms)
+/// share its generation counter, so whichever starts last wins and an older
+/// result can never overwrite a newer list (R2.1, R4.6).
+pub(crate) fn shared() -> SearchFlow {
+    SHARED.with(SearchFlow::clone)
 }
 
 /// Schedules `callback` after `delay` and returns its cancel handle.
@@ -124,58 +159,10 @@ impl Debounce {
     }
 }
 
-/// Runs `search` on a worker thread and returns the channel carrying its result
-/// back to the main loop.
-///
-/// A provider that panics must not take the palette down: the panic is caught,
-/// the sender is dropped, and the receiver reports `Disconnected`, which stops
-/// the poller and leaves the previous results on screen.
-fn spawn_search<Search>(search: Search) -> Receiver<Vec<Action>>
-where
-    Search: FnOnce() -> Vec<Action> + Send + 'static,
-{
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        if let Ok(actions) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(search)) {
-            let _ = sender.send(actions);
-        }
-    });
-    receiver
-}
-
-/// Waits for the worker's result on the main loop and delivers it only while its
-/// generation is still current (M-1).
-///
-/// The channel is polled instead of waking the main context from the worker:
-/// that keeps the palette free of an extra dependency, and the timer only exists
-/// while a search is in flight, so an idle palette gains no periodic wakeups.
-fn deliver_when_current<Deliver>(
-    generation: Generation,
-    token: u64,
-    receiver: Receiver<Vec<Action>>,
-    deliver: Deliver,
-) where
-    Deliver: FnOnce(Vec<Action>) + 'static,
-{
-    let deliver = RefCell::new(Some(deliver));
-    let _source = glib::timeout_add_local(SEARCH_POLL, move || match receiver.try_recv() {
-        Ok(actions) => {
-            if generation.is_current(token)
-                && let Some(deliver) = deliver.borrow_mut().take()
-            {
-                deliver(actions);
-            }
-            glib::ControlFlow::Break
-        }
-        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-    });
-}
-
 /// Debounce + generation for one search entry.
 #[derive(Clone)]
 pub(crate) struct SearchFlow {
-    generation: Generation,
+    generation: crate::ui::worker::Generation,
     debounce: Debounce,
     /// When the previous request arrived, for [`debounce_delay`].
     last_request: Rc<std::cell::Cell<Option<std::time::Instant>>>,
@@ -184,7 +171,7 @@ pub(crate) struct SearchFlow {
 impl SearchFlow {
     pub(crate) fn new() -> Self {
         Self {
-            generation: Generation::default(),
+            generation: crate::ui::worker::Generation::default(),
             debounce: Debounce::new(),
             last_request: Rc::default(),
         }
@@ -194,7 +181,7 @@ impl SearchFlow {
     #[cfg(test)]
     fn with_arm_fn(arm: ArmFn) -> Self {
         Self {
-            generation: Generation::default(),
+            generation: crate::ui::worker::Generation::default(),
             debounce: Debounce::with_arm_fn(arm),
             last_request: Rc::default(),
         }
@@ -223,8 +210,11 @@ impl SearchFlow {
         deliver: impl FnOnce(Vec<Action>) + 'static,
     ) {
         let generation = self.generation.clone();
+        let token = self.generation.begin();
         self.debounce.arm(delay, move || {
-            let token = generation.begin();
+            if !generation.is_current(token) {
+                return;
+            }
             let actions = search(&query);
             if generation.is_current(token) {
                 deliver(actions);
@@ -256,11 +246,26 @@ impl SearchFlow {
             .replace(Some(now))
             .map(|previous| now.duration_since(previous));
         let generation = self.generation.clone();
+        // R2.1: a new keystroke starts a new generation *before* the debounce,
+        // so a result that belonged to an older query can no longer be
+        // delivered, and an armed timer cannot run a superseded search.
+        let token = self.generation.begin();
         self.debounce.arm(debounce_delay(gap), move || {
-            let token = generation.begin();
+            if !generation.is_current(token) {
+                return;
+            }
             let data = snapshot();
-            let receiver = spawn_search(move || search(&data, &query));
-            deliver_when_current(generation, token, receiver, deliver);
+            // R4.1: the worker pushes its result back to the main loop instead
+            // of a timer polling a channel; the generation token in spawn_on
+            // drops a result that is stale by the time it arrives (M-1). A
+            // panicking provider delivers nothing and leaves the previous
+            // results on screen.
+            crate::ui::worker::spawn_on(
+                &glib::MainContext::default(),
+                Some((generation.clone(), token)),
+                move || search(&data, &query),
+                deliver,
+            );
         });
     }
 }
@@ -318,34 +323,66 @@ mod tests {
     #[test]
     fn search_runs_off_the_main_thread() {
         let main_thread = std::thread::current().id();
-        let receiver = spawn_search(move || {
-            assert_ne!(
-                std::thread::current().id(),
-                main_thread,
-                "providers fork processes, so the search must not run on the main loop"
-            );
-            Vec::new()
-        });
-
-        assert!(
-            receiver.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "the result comes back over the channel"
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _job = crate::ui::worker::spawn_blocking_then(
+            move || {
+                let _ = tx.send(std::thread::current().id());
+            },
+            |_| {},
+        );
+        let worker = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker ran");
+        assert_ne!(
+            worker, main_thread,
+            "providers fork processes, so the search must not run on the main loop"
         );
     }
 
     #[test]
     fn a_panicking_search_does_not_wedge_the_flow() {
-        let receiver = spawn_search(|| panic!("provider blew up"));
-
+        let ctx = glib::MainContext::new();
+        let delivered = Rc::new(Cell::new(false));
+        let delivered_c = Rc::clone(&delivered);
+        let _job = crate::ui::worker::spawn_on(
+            &ctx,
+            None,
+            || -> Vec<Action> { panic!("provider blew up") },
+            move |_| delivered_c.set(true),
+        );
+        // The result callback is dropped once the job's future has finished,
+        // delivered or not: that is the signal the panic was dealt with.
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired_c = std::sync::Arc::clone(&expired);
+        let guard = glib::timeout_source_new(
+            Duration::from_secs(5),
+            None,
+            glib::Priority::DEFAULT,
+            move || {
+                expired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                glib::ControlFlow::Break
+            },
+        );
+        guard.attach(Some(&ctx));
+        while Rc::strong_count(&delivered) > 1 && !expired.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            ctx.iteration(true);
+        }
+        guard.destroy();
+        assert_eq!(
+            Rc::strong_count(&delivered),
+            1,
+            "the panicked job never finished"
+        );
         assert!(
-            receiver.recv_timeout(Duration::from_secs(5)).is_err(),
-            "a panicking provider closes the channel instead of hanging the palette"
+            !delivered.get(),
+            "a panicking provider delivers nothing instead of hanging the palette"
         );
     }
 
     #[test]
     fn stale_results_are_discarded() {
-        let generation = Generation::default();
+        let generation = crate::ui::worker::Generation::default();
         let first = generation.begin();
         let second = generation.begin();
 
@@ -354,8 +391,6 @@ mod tests {
             "an older generation is stale"
         );
         assert!(generation.is_current(second));
-        assert!(result_is_current(3, 3));
-        assert!(!result_is_current(3, 2));
     }
 
     #[test]
@@ -419,5 +454,75 @@ mod tests {
             shown.borrow().is_empty(),
             "a result whose generation is no longer current must not be rendered"
         );
+    }
+
+    #[test]
+    fn show_renders_once_whatever_the_entry_held() {
+        // Text present: clearing it fires `changed`, which owns the one search.
+        assert_eq!(show_refresh("fire"), ShowRefresh::ViaEntryChange);
+        // Already empty: nothing fires, so exactly one explicit refresh.
+        assert_eq!(show_refresh(""), ShowRefresh::Explicit);
+    }
+
+    #[test]
+    fn a_refresh_supersedes_an_older_keystroke_search() {
+        // Pin / form refreshes share the keystroke generation: the older
+        // request must not deliver once the refresh has started.
+        let queue: Queue = Rc::new(RefCell::new(Vec::new()));
+        let flow = SearchFlow::with_arm_fn(fake_timer(Rc::clone(&queue)));
+        let shown = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+        let s = Rc::clone(&shown);
+        flow.request(
+            "f".to_string(),
+            |_| Vec::new(),
+            move |_| s.borrow_mut().push("key"),
+        );
+        let s = Rc::clone(&shown);
+        flow.request(
+            "f".to_string(),
+            |_| Vec::new(),
+            move |_| s.borrow_mut().push("refresh"),
+        );
+        fire_survivors(&queue);
+
+        assert_eq!(*shown.borrow(), vec!["refresh"]);
+    }
+
+    #[test]
+    fn enter_runs_only_the_list_it_is_looking_at() {
+        use EnterDecision::{Defer, KeepWaiting, Run};
+        assert_eq!(enter_decision("fire", "fire", false), Run);
+        assert_eq!(enter_decision("fire", "fire", true), Run);
+        assert_eq!(enter_decision("f", "fire", false), Defer);
+        assert_eq!(enter_decision("f", "fire", true), KeepWaiting);
+        assert_eq!(enter_decision("", "f", false), Defer);
+    }
+
+    #[test]
+    fn a_keystroke_before_the_timer_fires_drops_the_armed_search() {
+        // R2.1: the generation begins at the keystroke, not when the timer
+        // fires; an older armed callback must neither search nor deliver.
+        let queue: Queue = Rc::new(RefCell::new(Vec::new()));
+        let flow = SearchFlow::with_arm_fn(fake_timer(Rc::clone(&queue)));
+        let searches = Rc::new(Cell::new(0usize));
+        let delivered = Rc::new(Cell::new(0usize));
+
+        let s = Rc::clone(&searches);
+        let d = Rc::clone(&delivered);
+        flow.request(
+            "f".to_string(),
+            move |_| {
+                s.set(s.get() + 1);
+                Vec::new()
+            },
+            move |_| d.set(d.get() + 1),
+        );
+        // The user typed another key before the timer fired.
+        let _ = flow.generation.begin();
+        fire_survivors(&queue);
+
+        assert_eq!(searches.get(), 0, "a superseded timer must not search");
+        assert_eq!(delivered.get(), 0);
     }
 }

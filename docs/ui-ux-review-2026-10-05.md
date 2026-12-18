@@ -6,6 +6,13 @@
 **Test Suite:** ✅ **331 passed, 0 failed** (`nix-shell --run "cargo test --features gui"`)  
 **Deterministic Anti-Pattern Detector:** ✅ **0 findings (`[]`)** (`.agent/skills/impeccable/scripts/impeccable detect`)
 
+> **Revision note (2026-12-16, R0.3):** this report overstates the current state.
+> Its claims that «кнопки достижимы по Tab», «network toasts» and «все
+> задокументированные шорткаты подключены» were not confirmed by the 2026-12-15
+> review — see [`review/README.md`](../review/README.md), section 1. Treat the
+> scores below as historical; the remediation plan is
+> [`docs/remediation-plan-2026-12-15.md`](remediation-plan-2026-12-15.md).
+
 ---
 
 ## Executive Summary: Before vs After

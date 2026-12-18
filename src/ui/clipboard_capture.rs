@@ -7,18 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Whether image capture is currently allowed. The `wl-paste` watcher runs on
-/// its own thread and cannot borrow the launcher, so the main thread mirrors
-/// [`Zeshicast::clipboard_capture_images`] here before the watcher writes a PNG.
-static IMAGE_CAPTURE_ALLOWED: AtomicBool = AtomicBool::new(false);
-
-fn image_capture_allowed() -> bool {
-    IMAGE_CAPTURE_ALLOWED.load(Ordering::Relaxed)
-}
-
-fn set_image_capture_allowed(allowed: bool) {
-    IMAGE_CAPTURE_ALLOWED.store(allowed, Ordering::Relaxed);
-}
+use crate::services::clipboard_formats::{image_capture_allowed, published_ignored_apps};
 
 pub(crate) fn install_clipboard_monitor(launcher: &Rc<RefCell<Zeshicast>>) {
     if !launcher.borrow().clipboard_history_enabled() {
@@ -71,26 +60,10 @@ pub(crate) fn offer_rich_clipboard(mime: &str, data: &[u8], plain: &str) -> bool
     clipboard.set_content(Some(&union)).is_ok() && clipboard.is_local()
 }
 
-/// The comma separated `clipboard_ignore_apps`, mirrored here from the main
-/// thread like [`IMAGE_CAPTURE_ALLOWED`], for the watcher thread to read.
-static IGNORED_APPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// Set once `wl-paste --watch` runs: the gdk monitor then stays out of the
-/// way, since it cannot tell which app a copy came from.
+/// Set once `wl-paste --watch` has proven itself (first event, or alive for a
+/// few seconds): the gdk monitor then stays out of the way, since it cannot
+/// tell which app a copy came from. A watcher that dies at once never sets it.
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
-
-fn set_ignored_apps(apps: Vec<String>) {
-    if let Ok(mut ignored) = IGNORED_APPS.lock() {
-        *ignored = apps;
-    }
-}
-
-fn ignored_apps() -> Vec<String> {
-    IGNORED_APPS
-        .lock()
-        .map(|apps| apps.clone())
-        .unwrap_or_default()
-}
 
 /// One clipboard change worth keeping, as the watcher hands it over.
 #[derive(Debug, PartialEq, Eq)]
@@ -240,86 +213,154 @@ pub(crate) fn install_clipboard_background_watcher(launcher: &Rc<RefCell<Zeshica
         return;
     }
 
-    set_image_capture_allowed(launcher.borrow().clipboard_capture_images());
-    set_ignored_apps(launcher.borrow().clipboard_ignored_apps());
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Captured>>();
-    std::thread::Builder::new()
-        .name("clipboard-watch".to_string())
-        .spawn(move || watch_clipboard(tx))
-        .ok();
-
-    let launcher = Rc::clone(launcher);
-    glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
-        // Mirror the preferences into the watcher's view, so private mode,
-        // image capture and the ignore list apply without a restart.
-        set_image_capture_allowed(launcher.borrow().clipboard_capture_images());
-        set_ignored_apps(launcher.borrow().clipboard_ignored_apps());
-        while let Ok(captured) = rx.try_recv() {
-            let result = match captured {
-                None => continue,
-                Some(Captured::Text { text, extra }) => launcher
-                    .borrow_mut()
-                    .add_clipboard_entry(
-                        &text,
-                        extra.as_ref().map(|(mime, data)| (*mime, data.as_slice())),
-                    )
-                    .map(drop),
-                Some(Captured::Image(bytes)) => {
-                    // Saved here, after the private-mode check the watcher saw
-                    // may have gone stale.
-                    if !launcher.borrow().clipboard_capture_images() {
-                        continue;
-                    }
-                    crate::services::clipboard_store::save_clipboard_image(&bytes)
-                        .and_then(|path| launcher.borrow_mut().add_clipboard_image(&path).map(drop))
-                }
-            };
-            if let Err(error) = result {
-                log::warn!("failed to save clipboard history: {error}");
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
-fn watch_clipboard(tx: std::sync::mpsc::Sender<Option<Captured>>) {
-    use std::io::BufRead;
-    loop {
-        // The command only marks the change; its stdin (whatever type
-        // wl-paste picked) is thrown away and read again in the right one.
-        let child = crate::process::die_with_parent(&mut std::process::Command::new("wl-paste"))
-            .args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            // wl-clipboard not installed: the gdk monitor is the only path.
-            WATCHER_RUNNING.store(false, Ordering::Relaxed);
+    mirror_preferences(launcher);
+    let launcher_for_ui = Rc::clone(launcher);
+    let (pusher, _job) = crate::ui::worker::push_events::<Option<Captured>, _>(move |captured| {
+        let Some(captured) = captured else {
             return;
         };
-        WATCHER_RUNNING.store(true, Ordering::Relaxed);
-        if let Some(stdout) = child.stdout.take() {
-            for line in std::io::BufReader::new(stdout).lines() {
-                if line.is_err() {
-                    break;
-                }
-                let captured = capture_change(&WlPaste, &ignored_apps(), image_capture_allowed());
-                if captured.is_some() && tx.send(captured).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+        let result = match captured {
+            Captured::Text { text, extra } => launcher_for_ui
+                .borrow_mut()
+                .add_clipboard_entry(
+                    &text,
+                    extra.as_ref().map(|(mime, data)| (*mime, data.as_slice())),
+                )
+                .map(drop),
+            Captured::Image(bytes) => {
+                // Saved here, after the private-mode check the watcher saw
+                // may have gone stale.
+                if !launcher_for_ui.borrow().clipboard_capture_images() {
                     return;
                 }
+                // Written on a worker (the callback runs on the main context);
+                // the entry is stored once the file exists.
+                let launcher = Rc::clone(&launcher_for_ui);
+                crate::ui::worker::spawn_blocking_then(
+                    move || crate::services::clipboard_store::save_clipboard_image(&bytes),
+                    move |saved| {
+                        let stored = saved.and_then(|path| {
+                            launcher.borrow_mut().add_clipboard_image(&path).map(drop)
+                        });
+                        if let Err(error) = stored {
+                            report_store_error("the clipboard image", &error);
+                        }
+                    },
+                );
+                return;
             }
+        };
+        if let Err(error) = result {
+            report_store_error("clipboard history", &error);
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        // wl-paste died (a compositor restart): reconnect shortly, unless the
-        // receiver is gone (the empty probe doubles as a liveness check).
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        if tx.send(None).is_err() {
+    });
+    std::thread::Builder::new()
+        .name("clipboard-watch".to_string())
+        .spawn(move || watch_clipboard(pusher))
+        .ok();
+}
+
+/// Publish the preferences the watcher thread reads. The model does this on
+/// every preference write and reload; this covers the install-time state.
+pub(crate) fn mirror_preferences(launcher: &Rc<RefCell<Zeshicast>>) {
+    launcher.borrow().publish_capture_settings();
+}
+
+/// How long to wait before trying the watcher again after it gave up.
+const WATCHER_SLOW_RETRY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn watch_clipboard(tx: crate::ui::worker::Pusher<Option<Captured>>) {
+    loop {
+        let mut backoff = crate::clock::Backoff::for_watchers();
+        let mut stopped = false;
+        crate::clock::supervise(
+            &crate::clock::SystemClock,
+            &mut backoff,
+            || {
+                let keep_going = watch_clipboard_once(&tx);
+                stopped = !keep_going;
+                keep_going
+            },
+            std::thread::sleep,
+        );
+        // Stopped for good (wl-paste missing, receiver gone): only gdk is left.
+        WATCHER_RUNNING.store(false, Ordering::Relaxed);
+        if stopped {
             return;
         }
+        // The restart policy gave up; the gdk monitor covers meanwhile and
+        // the watcher gets another chance later, since the compositor may
+        // have been restarting.
+        log::warn!("clipboard watcher keeps exiting; falling back to gdk, retrying later");
+        std::thread::sleep(WATCHER_SLOW_RETRY);
     }
+}
+
+/// A failed history write is reported the same on every capture path.
+fn report_store_error(what: &str, error: &std::io::Error) {
+    log::warn!("failed to save {what}: {error}");
+    crate::ui::show_toast_osd(
+        None,
+        crate::ui::ToastKind::Error,
+        &format!("Could not save {what}: {error}"),
+    );
+}
+
+/// One `wl-paste --watch` run. Returns `false` when watching should stop for
+/// good (`wl-paste` missing, or the receiver is gone).
+fn watch_clipboard_once(tx: &crate::ui::worker::Pusher<Option<Captured>>) -> bool {
+    use std::io::BufRead;
+    use std::sync::Arc;
+    // The command only marks the change; its stdin (whatever type
+    // wl-paste picked) is thrown away and read again in the right one.
+    let child = crate::process::die_with_parent(&mut std::process::Command::new("wl-paste"))
+        .args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        // wl-clipboard not installed: the gdk monitor is the only path.
+        return false;
+    };
+    let started = std::time::Instant::now();
+    // Not "running" yet: a wl-paste that exits at once (no Wayland, missing
+    // protocol) must leave the gdk fallback on. After the proving time the
+    // timer decides, unless this run already ended.
+    let alive = Arc::new(AtomicBool::new(true));
+    let timer_alive = Arc::clone(&alive);
+    std::thread::spawn(move || {
+        std::thread::sleep(crate::clock::WATCHER_PROVEN_AFTER);
+        if timer_alive.load(Ordering::Relaxed)
+            && crate::clock::watcher_counts_as_running(false, started.elapsed())
+        {
+            WATCHER_RUNNING.store(true, Ordering::Relaxed);
+        }
+    });
+    let mut keep_going = true;
+    if let Some(stdout) = child.stdout.take() {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.is_err() {
+                break;
+            }
+            if crate::clock::watcher_counts_as_running(true, started.elapsed()) {
+                WATCHER_RUNNING.store(true, Ordering::Relaxed);
+            }
+            let captured =
+                capture_change(&WlPaste, &published_ignored_apps(), image_capture_allowed());
+            if captured.is_some() && !tx.send(captured) {
+                keep_going = false;
+                break;
+            }
+        }
+    }
+    alive.store(false, Ordering::Relaxed);
+    let _ = child.kill();
+    let _ = child.wait();
+    // This run is over, so the gdk monitor takes over until the next one has
+    // proven itself again.
+    WATCHER_RUNNING.store(false, Ordering::Relaxed);
+    // The empty probe doubles as a liveness check on the receiver.
+    keep_going && tx.send(None)
 }
 
 /// Accept a clipboard chunk only if it's valid UTF-8 text without binary control
@@ -394,25 +435,42 @@ fn capture_clipboard_image(
         let Ok(Some(texture)) = result else {
             return;
         };
-        let png = texture.save_to_png_bytes();
-        let Ok(path_str) = crate::services::clipboard_store::save_clipboard_image(png.as_ref())
-        else {
+        // Only the pixel copy happens here; PNG encoding and the file write
+        // run on a worker, and the entry is stored once the file exists.
+        let Some(raw) = crate::ui::thumbnails::download_rgba(&texture) else {
+            log::warn!("clipboard image is empty or too large to save");
             return;
         };
-
-        let value = format!(
-            "{}{}",
-            crate::services::clipboard_store::CLIPBOARD_IMAGE_PREFIX,
-            path_str
+        crate::ui::worker::spawn_blocking_then(
+            move || {
+                let png = crate::ui::thumbnails::encode_png(raw)?;
+                crate::services::clipboard_store::save_clipboard_image(&png)
+            },
+            move |saved| match saved {
+                Ok(path_str) => store_captured_image(&launcher, &last, &path_str),
+                Err(error) => log::warn!("failed to save clipboard image: {error}"),
+            },
         );
-        if last.borrow().as_deref() == Some(value.as_str()) {
-            return;
-        }
-        *last.borrow_mut() = Some(value);
-        if let Err(error) = launcher.borrow_mut().add_clipboard_image(&path_str) {
-            eprintln!("failed to save clipboard image: {error}");
-        }
     });
+}
+
+fn store_captured_image(
+    launcher: &Rc<RefCell<Zeshicast>>,
+    last: &Rc<RefCell<Option<String>>>,
+    path_str: &str,
+) {
+    let value = format!(
+        "{}{}",
+        crate::services::clipboard_store::CLIPBOARD_IMAGE_PREFIX,
+        path_str
+    );
+    if last.borrow().as_deref() == Some(value.as_str()) {
+        return;
+    }
+    *last.borrow_mut() = Some(value);
+    if let Err(error) = launcher.borrow_mut().add_clipboard_image(path_str) {
+        report_store_error("the clipboard image", &error);
+    }
 }
 
 fn capture_clipboard_text(
@@ -434,7 +492,7 @@ fn capture_clipboard_text(
 
         *last_text.borrow_mut() = Some(text.clone());
         if let Err(error) = launcher.borrow_mut().add_clipboard_text(&text) {
-            eprintln!("failed to save clipboard history: {error}");
+            report_store_error("clipboard history", &error);
         }
     });
 }

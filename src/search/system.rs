@@ -51,7 +51,7 @@ pub(crate) fn search_system_actions(query: &str) -> Vec<Action> {
 fn system_actions() -> Vec<SystemActionEntry> {
     vec![
         SystemActionEntry {
-            title: "Lock Screen",
+            title: "Lock screen",
             subtitle: "Lock the current login session",
             command: "loginctl lock-session",
             icon_name: "system-lock-screen-symbolic",
@@ -65,7 +65,7 @@ fn system_actions() -> Vec<SystemActionEntry> {
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Open Settings",
+            title: "Open settings",
             subtitle: "Open the desktop settings application",
             command: "gnome-control-center || systemsettings || xfce4-settings-manager",
             icon_name: "emblem-system-symbolic",
@@ -79,7 +79,7 @@ fn system_actions() -> Vec<SystemActionEntry> {
             hazardous: true,
         },
         SystemActionEntry {
-            title: "Power Off",
+            title: "Power off",
             subtitle: "Power off the machine",
             command: "systemctl poweroff",
             icon_name: "system-shutdown-symbolic",
@@ -138,14 +138,14 @@ pub(crate) fn search_audio_actions(query: &str) -> Vec<Action> {
 fn audio_action_entries() -> Vec<SystemActionEntry> {
     vec![
         SystemActionEntry {
-            title: "Volume Up",
+            title: "Volume up",
             subtitle: "Increase output volume by 5%",
             command: "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
             icon_name: "audio-volume-high-symbolic",
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Volume Down",
+            title: "Volume down",
             subtitle: "Decrease output volume by 5%",
             command: "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
             icon_name: "audio-volume-low-symbolic",
@@ -159,21 +159,21 @@ fn audio_action_entries() -> Vec<SystemActionEntry> {
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Mic Mute",
+            title: "Mic mute",
             subtitle: "Toggle microphone mute",
             command: "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle",
             icon_name: "microphone-sensitivity-muted-symbolic",
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Brightness Up",
+            title: "Brightness up",
             subtitle: "Increase screen brightness by 10%",
             command: "brightnessctl set 10%+",
             icon_name: "display-brightness-symbolic",
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Brightness Down",
+            title: "Brightness down",
             subtitle: "Decrease screen brightness by 10%",
             command: "brightnessctl set 10%-",
             icon_name: "display-brightness-symbolic",
@@ -225,14 +225,14 @@ pub(crate) fn search_network_actions(query: &str) -> Vec<Action> {
 fn network_action_entries() -> Vec<SystemActionEntry> {
     vec![
         SystemActionEntry {
-            title: "Toggle WiFi",
+            title: "Toggle Wi-Fi",
             subtitle: "Enable or disable wireless networking",
             command: "nmcli radio wifi toggle",
             icon_name: "network-wireless-symbolic",
             hazardous: false,
         },
         SystemActionEntry {
-            title: "Network Settings",
+            title: "Network settings",
             subtitle: "Open network connection editor",
             command: "nm-connection-editor",
             icon_name: "preferences-system-network-symbolic",

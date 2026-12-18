@@ -239,7 +239,6 @@ pub(crate) fn die_with_parent(command: &mut Command) -> &mut Command {
 }
 
 /// Result of [`run_capped`].
-#[cfg(any(feature = "gui", test))]
 pub(crate) struct CappedRun {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: Vec<u8>,
@@ -247,13 +246,15 @@ pub(crate) struct CappedRun {
     /// The deadline fired and the child was killed.
     pub(crate) timed_out: bool,
     /// Output was longer than its cap and the excess was discarded.
+    // Only some callers (script output) look at these.
+    #[allow(dead_code)]
     pub(crate) stdout_truncated: bool,
+    #[allow(dead_code)]
     pub(crate) stderr_truncated: bool,
 }
 
 /// How long [`run_capped`] still waits for its readers after killing the
 /// command's process group.
-#[cfg(any(feature = "gui", test))]
 const READER_GRACE: Duration = Duration::from_millis(200);
 
 /// Run `command` with a deadline, draining stdout and stderr on their own
@@ -264,7 +265,6 @@ const READER_GRACE: Duration = Duration::from_millis(200);
 /// turns a large-but-legitimate output into a spurious timeout (M-5, N-4).
 /// Reading on a thread while the parent waits keeps both the deadline and the
 /// output.
-#[cfg(any(feature = "gui", test))]
 pub(crate) fn run_capped(
     command: &mut Command,
     timeout: Duration,
@@ -360,9 +360,27 @@ pub(crate) fn run_capped(
     })
 }
 
+/// Output cap for the poller's helper tools (`wpctl`, `nmcli`, `ip`, ...).
+const TOOL_STDOUT_CAP: usize = 1 << 20;
+const TOOL_STDERR_CAP: usize = 64 << 10;
+
+/// How long a poller helper tool may run before it is killed. They answer in
+/// milliseconds; a hung `nmcli` or `wpctl` (daemon gone) must not stall the
+/// poller forever (C18).
+pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`run_capped`] with the poller's usual caps. A timeout is reported as an
+/// `io::ErrorKind::TimedOut` error so callers treat it like any failed run.
+pub(crate) fn run_tool(command: &mut Command, timeout: Duration) -> io::Result<CappedRun> {
+    let run = run_capped(command, timeout, TOOL_STDOUT_CAP, TOOL_STDERR_CAP)?;
+    if run.timed_out {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+    }
+    Ok(run)
+}
+
 /// Read `reader` to EOF, keeping at most `cap` bytes (the rest is discarded
 /// rather than left unread, which would block the writer).
-#[cfg(any(feature = "gui", test))]
 fn drain_capped<R: io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut buffer = [0u8; 8192];
@@ -524,16 +542,11 @@ mod tests {
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before the epoch")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "zeshicast-{dir_name}-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("zeshicast-{dir_name}-"))
+            .tempdir()
+            .expect("create temp dir")
+            .keep();
         let script = dir.join("busy.sh");
         let marker = dir.join("ran");
         std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display()))
@@ -635,20 +648,10 @@ mod tests {
         .join()
         .expect("spawning thread");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                break Some(status);
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        // Blocks until the child is gone. Had the death signal not been set, the
+        // `sleep 30` would run out by itself: a normal exit, not the TERM below.
+        let status = child.wait().expect("wait");
         use std::os::unix::process::ExitStatusExt;
-        let status = status.expect("sleep outlived its spawning thread");
         assert_eq!(
             status.signal(),
             Some(rustix::process::Signal::TERM.as_raw())

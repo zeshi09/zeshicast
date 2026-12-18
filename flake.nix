@@ -2,6 +2,9 @@
   description = "zeshicast — Raycast-like launcher + notification daemon for Wayland/niri";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # Structure linter (module cycles, wide directories, ...). Not following our
+  # nixpkgs: it builds with its own rust-overlay toolchain pin.
+  inputs.deslop-please.url = "github:deterministic-machines/deslop-please/v0.3.0";
 
   # Prebuilt x86_64-linux packages from CI (Q4.3). Applies to `nix build` /
   # `nix run` on this flake (Nix asks once, or set accept-flake-config); a
@@ -14,7 +17,7 @@
     ];
   };
 
-  outputs = { self, nixpkgs, ... }:
+  outputs = { self, nixpkgs, deslop-please, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -134,6 +137,13 @@
               sqlite
             ] ++ commonRuntimePackages pkgs;
           };
+          # Default shell plus the structure linter (R9.5). Separate because
+          # building deslop-please takes its own pinned Rust toolchain, which
+          # every `nix develop` should not pay for.
+          lint = pkgs.mkShell {
+            inputsFrom = [ self.devShells.${system}.default ];
+            packages = [ deslop-please.packages.${system}.default ];
+          };
         });
 
       packages = forAllSystems (system:
@@ -155,6 +165,15 @@
 
       # Builds the extension template through mkZeshicastExtension.
       checks = forAllSystems (system: {
+        # Structure lint, plain build, against the allowlist (R9.5). It reads
+        # the source tree only (no cargo, no network), so it is hermetic. The
+        # `gui` code is linted by a CI leg under `nix develop`.
+        deslop = (pkgsFor system).runCommand "zeshicast-deslop" { } ''
+          cd ${./.}
+          ${deslop-please.packages.${system}.default}/bin/deslop-please \
+            --allow .deslop-please.allow
+          touch $out
+        '';
         extension-template = self.lib.${system}.mkZeshicastExtension {
           id = "example.template";
           src = ./packaging/examples/extension-template;
@@ -202,6 +221,10 @@
                 ExecStop = "${lib.getExe cfg.package} --quit";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # R1.2: keep applications launched from the palette alive across
+                # a daemon restart. R5.1 replaces this with a transient scope
+                # per application. Mirrored in packaging/zeshicast-gtk.service.
+                KillMode = "process";
                 # Единственное намеренное отличие запуска из палитры: setuid и
                 # файловые capabilities не срабатывают (sudo/pkexec оттуда не
                 # запустятся). Всё остальное обязано вести себя как из шелла.
@@ -241,6 +264,10 @@
                 ExecStop = "${lib.getExe cfg.package} --quit";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # R1.2: keep applications launched from the palette alive across
+                # a daemon restart. R5.1 replaces this with a transient scope
+                # per application. Mirrored in packaging/zeshicast-gtk.service.
+                KillMode = "process";
                 # Единственное намеренное отличие запуска из палитры: setuid и
                 # файловые capabilities не срабатывают.
                 NoNewPrivileges = true;

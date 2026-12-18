@@ -220,7 +220,7 @@ mod tests {
         greedy.score = Some(1_000_000);
         let mut modest = item("b", "Modest");
         modest.score = Some(120);
-        store_search(path, "x", &[greedy, modest], Instant::now());
+        store_search(path, "x", &[greedy, modest], crate::clock::origin());
 
         let actions = search_extension(path, "greedy", "x", &[]);
         let scores: Vec<i32> = actions.iter().map(|action| action.score).collect();
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn a_recent_answer_is_reused_and_an_old_one_is_not() {
         let path = Path::new("/nonexistent/cache-ttl");
-        let now = Instant::now();
+        let now = crate::clock::origin();
         store_search(path, "deploy", &[item("a", "A")], now);
 
         assert_eq!(
@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn the_cache_is_keyed_by_both_extension_and_query() {
         let path = Path::new("/nonexistent/cache-key");
-        let now = Instant::now();
+        let now = crate::clock::origin();
         store_search(path, "deploy", &[item("a", "A")], now);
 
         assert!(cached_search_at(path, "deploy", now).is_some());
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn the_cache_does_not_grow_without_bound() {
         let path = Path::new("/nonexistent/cache-bound");
-        let now = Instant::now();
+        let now = crate::clock::origin();
         for index in 0..(SEARCH_CACHE_CAP + 10) {
             store_search(path, &format!("query-{index}"), &[item("a", "A")], now);
         }

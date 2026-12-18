@@ -3,7 +3,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::search::web::execute_http_request;
+pub use crate::services::http::HttpRequest;
+pub mod feedback;
+pub(crate) mod intent;
+pub(crate) mod quick_ai;
+
+use crate::services::http::execute_http_request;
 
 #[cfg(test)]
 thread_local! {
@@ -111,27 +116,6 @@ pub struct JsonCommandAction {
 }
 
 #[derive(Debug, Clone)]
-pub enum HttpRequest {
-    Translate {
-        endpoint: String,
-        text: String,
-        target: String,
-        api_key: String,
-    },
-    LocalAiGenerate {
-        endpoint: String,
-        model: String,
-        query: String,
-    },
-    AiChat {
-        endpoint: String,
-        model: String,
-        query: String,
-        api_key: String,
-    },
-}
-
-#[derive(Debug, Clone)]
 pub(crate) enum ExecutionRequest {
     Shell {
         command: ShellCommand,
@@ -143,7 +127,7 @@ pub(crate) enum ExecutionRequest {
     Http(HttpRequest),
     /// Read the selection, ask the AI endpoint, paste the answer (Q8.1).
     QuickAi {
-        task: crate::search::quick_ai::QuickAiTask,
+        task: crate::action::quick_ai::QuickAiTask,
         request: HttpRequest,
     },
     Media(crate::services::media::MediaControl),
@@ -205,6 +189,18 @@ impl ExecutionRequest {
             Self::Media(_) | Self::Notification(_) => CapabilitySet::empty(),
         }
     }
+}
+
+/// R3.1: what actually happened when a request ran, so the UI can tell the
+/// user the truth (done, failed, or refused) instead of assuming success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Ran; the text is the line a toast shows.
+    Ok(String),
+    /// Tried and failed; the text says why.
+    Failed(String),
+    /// Refused before anything ran.
+    Denied(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +320,13 @@ pub struct Action {
     /// Id of the extension that produced this action; its permission requests
     /// go to the audit log (Q5.4). `None` for the user's own and built-in rows.
     pub(crate) origin: Option<String>,
+    /// Database id and trigger prefix of the snippet row this action came from
+    /// (R2.4), so the edit panel updates that row instead of inserting a copy.
+    pub(crate) snippet_id: Option<i64>,
+    pub(crate) snippet_prefix: String,
+    /// The command already runs inside a terminal (a `Terminal=true` app), so
+    /// "Run in terminal" would nest a second one.
+    pub(crate) runs_in_terminal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,11 +450,53 @@ mod tests {
     fn media_action(risk: ActionRisk) -> Action {
         Action::new(
             "Media",
-            "Play/Pause",
+            "Play/pause",
             ActionKind::Media(crate::services::media::MediaControl::PlayPause),
             0,
         )
         .with_risk(risk)
+    }
+
+    #[test]
+    fn confirmation_labels_are_sentence_case_with_a_verb_button() {
+        let risks = [
+            ActionRisk::Normal,
+            ActionRisk::Shell,
+            ActionRisk::Destructive,
+            ActionRisk::SystemPower,
+            ActionRisk::ProcessKill,
+            ActionRisk::ClipboardClear,
+        ];
+        for risk in risks {
+            let label = risk.label();
+            let title = format!("{label}?");
+            assert!(title.ends_with('?'), "{title}");
+            assert!(
+                !label.contains("Confirm"),
+                "the panel title asks, not announces: {label}"
+            );
+            let first = label.chars().next().expect("label");
+            assert!(first.is_uppercase(), "{label}");
+            assert!(
+                label.chars().skip(1).all(|c| !c.is_uppercase()),
+                "sentence case, not Title Case: {label}"
+            );
+            let button = risk.confirm_label();
+            assert!(!button.is_empty(), "{label}");
+            assert_ne!(button, "Confirm", "{label}");
+            assert_eq!(
+                button.chars().next(),
+                Some(
+                    button
+                        .chars()
+                        .next()
+                        .unwrap()
+                        .to_uppercase()
+                        .next()
+                        .unwrap()
+                )
+            );
+        }
     }
 
     #[test]
@@ -592,7 +637,7 @@ mod tests {
 
     #[test]
     fn quick_ai_reads_the_selection_only_when_it_runs_and_reports_why_not() {
-        use crate::search::quick_ai::QuickAiTask;
+        use crate::action::quick_ai::QuickAiTask;
         let template = HttpRequest::LocalAiGenerate {
             endpoint: "http://localhost:11434".to_string(),
             model: "m".to_string(),
@@ -638,7 +683,7 @@ mod tests {
     #[test]
     fn quick_ai_needs_network_and_the_clipboard() {
         let request = ExecutionRequest::QuickAi {
-            task: crate::search::quick_ai::QuickAiTask::Fix,
+            task: crate::action::quick_ai::QuickAiTask::Fix,
             request: HttpRequest::LocalAiGenerate {
                 endpoint: String::new(),
                 model: String::new(),
@@ -826,6 +871,43 @@ mod tests {
         // results.
         let granted = CapabilitySet::new(vec![Capability::OpenUrl]);
         assert!(extension_reply_effects(&reply, &granted, None).is_empty());
+
+        // R1.4: every local form is refused the same way, and so is an
+        // unknown scheme even when every capability is granted.
+        let everything = CapabilitySet::new(vec![
+            Capability::OpenUrl,
+            Capability::OpenPath,
+            Capability::Network,
+            Capability::Filesystem,
+        ]);
+        for local in ["file:/etc/passwd", "/home/u/x.desktop", "FILE:///x"] {
+            let reply = crate::services::extension_protocol::ExtensionExecuteResult {
+                success: true,
+                output: None,
+                open_url: Some(local.to_string()),
+                copy_text: None,
+                notify: None,
+            };
+            assert!(
+                extension_reply_effects(&reply, &granted, None).is_empty(),
+                "{local} must not pass with open_url alone"
+            );
+            assert!(
+                !extension_reply_effects(&reply, &everything, None).is_empty(),
+                "{local} is a local path, open_path may open it"
+            );
+        }
+        let unknown = crate::services::extension_protocol::ExtensionExecuteResult {
+            success: true,
+            output: None,
+            open_url: Some("foo://bar".to_string()),
+            copy_text: None,
+            notify: None,
+        };
+        assert!(
+            extension_reply_effects(&unknown, &everything, None).is_empty(),
+            "unknown schemes are never handed to xdg-open"
+        );
     }
 }
 
@@ -834,14 +916,28 @@ impl ActionRisk {
         !matches!(self, Self::Normal)
     }
 
+    /// R3.6: sentence-case name of what the confirmation asks about; a
+    /// confirmation panel title is this plus a question mark.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Normal => "Run Action",
-            Self::Shell => "Run Shell Command",
-            Self::Destructive => "Confirm Destructive Action",
-            Self::SystemPower => "Confirm System Power Action",
-            Self::ProcessKill => "Confirm Process Kill",
-            Self::ClipboardClear => "Clear Clipboard History",
+            Self::Normal => "Run action",
+            Self::Shell => "Run shell command",
+            Self::Destructive => "Destructive action",
+            Self::SystemPower => "System power action",
+            Self::ProcessKill => "Kill process",
+            Self::ClipboardClear => "Clear clipboard history",
+        }
+    }
+
+    /// R3.6: the confirm button is a verb, not "OK" or "Confirm".
+    pub fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Normal => "Run",
+            Self::Shell => "Run",
+            Self::Destructive => "Continue",
+            Self::SystemPower => "Continue",
+            Self::ProcessKill => "Kill process",
+            Self::ClipboardClear => "Clear",
         }
     }
 }
@@ -962,7 +1058,20 @@ impl Action {
             script_mode: None,
             capabilities: CapabilitySet::trusted(),
             origin: None,
+            snippet_id: None,
+            snippet_prefix: String::new(),
+            runs_in_terminal: false,
         }
+    }
+
+    pub(crate) fn with_snippet_origin(
+        mut self,
+        id: Option<i64>,
+        prefix: impl Into<String>,
+    ) -> Self {
+        self.snippet_id = id;
+        self.snippet_prefix = prefix.into();
+        self
     }
 
     pub(crate) fn with_origin(mut self, extension_id: impl Into<String>) -> Self {
@@ -1082,21 +1191,35 @@ impl Action {
     pub(crate) fn run_with_policy(&self, policy: ExecutionPolicy) -> ExecutionDecision {
         let ticket = ExecutionTicket::for_action(policy, self);
         let Some(request) = self.execution_request() else {
-            // A row an extension produced but the gate blocked at build time
-            // (`Blocked: … requires …`): the user tried it, so log the refusal.
-            if let Some(extension) = &self.origin
-                && self.subtitle.contains("Blocked:")
-            {
-                crate::audit::record(
-                    extension,
-                    blocked_capability(&self.subtitle),
-                    &self.subtitle,
-                    crate::audit::Outcome::Denied,
-                );
-            }
+            self.audit_blocked_origin();
             return ExecutionDecision::Denied("action has no executable request".to_string());
         };
         execute(request, &ticket)
+    }
+
+    /// R3.1: [`Self::run_with_policy`] that also reports what execution did.
+    pub(crate) fn run_with_policy_outcome(&self, policy: ExecutionPolicy) -> Outcome {
+        let ticket = ExecutionTicket::for_action(policy, self);
+        let Some(request) = self.execution_request() else {
+            self.audit_blocked_origin();
+            return Outcome::Denied("This action has nothing runnable".to_string());
+        };
+        execute_outcome(request, &ticket)
+    }
+
+    /// A row an extension produced but the gate blocked at build time
+    /// (`Blocked: … requires …`): the user tried it, so log the refusal.
+    fn audit_blocked_origin(&self) {
+        if let Some(extension) = &self.origin
+            && self.subtitle.contains("Blocked:")
+        {
+            crate::audit::record(
+                extension,
+                blocked_capability(&self.subtitle),
+                &self.subtitle,
+                crate::audit::Outcome::Denied,
+            );
+        }
     }
 
     pub fn launcher_command(&self) -> Option<LauncherCommand> {
@@ -1121,11 +1244,13 @@ impl Action {
         }
     }
 
-    pub fn copy_value(&self) {
-        execute(
+    /// R3.1: copies the value and says whether it worked, so the caller does
+    /// not show "Copied" when `wl-copy`/`xclip` is missing.
+    pub fn copy_value(&self) -> Outcome {
+        execute_outcome(
             ExecutionRequest::Copy(self.value()),
             &ExecutionTicket::confirmed(),
-        );
+        )
     }
 
     pub fn value(&self) -> String {
@@ -1161,16 +1286,15 @@ impl Action {
         }
     }
 
-    pub fn open_parent_dir(&self) {
-        if let Some(parent) = self.parent_dir() {
-            execute(
-                ExecutionRequest::Command(ProcessCommand::new(
-                    "xdg-open",
-                    vec![parent.display().to_string()],
-                )),
-                &ExecutionTicket::confirmed(),
-            );
-        }
+    pub fn open_parent_dir(&self) -> Option<Outcome> {
+        let parent = self.parent_dir()?;
+        Some(execute_outcome(
+            ExecutionRequest::Command(ProcessCommand::new(
+                "xdg-open",
+                vec![parent.display().to_string()],
+            )),
+            &ExecutionTicket::confirmed(),
+        ))
     }
 
     pub fn identity(&self) -> String {
@@ -1192,10 +1316,26 @@ pub(crate) fn execute(request: ExecutionRequest, ticket: &ExecutionTicket) -> Ex
     }
     match decision {
         ExecutionDecision::RunNow => {
-            run_verified_request(request, ticket.origin.clone());
+            let _ = run_verified_request(request, ticket.origin.clone());
             ExecutionDecision::RunNow
         }
         decision => decision,
+    }
+}
+
+/// R3.1: like [`execute`], but reports what the execution did (or why it
+/// refused) as an [`Outcome`] the caller can show to the user.
+pub(crate) fn execute_outcome(request: ExecutionRequest, ticket: &ExecutionTicket) -> Outcome {
+    let decision = ticket.preflight(Some(&request));
+    if let Some(extension) = &ticket.origin {
+        audit_decision(extension, &request, ticket, &decision);
+    }
+    match decision {
+        ExecutionDecision::RunNow => run_verified_request(request, ticket.origin.clone()),
+        ExecutionDecision::Denied(reason) => Outcome::Denied(reason),
+        ExecutionDecision::NeedsConfirmation(risk) => {
+            Outcome::Denied(format!("{}: confirmation required", risk.label()))
+        }
     }
 }
 
@@ -1208,11 +1348,11 @@ fn audit_decision(
     ticket: &ExecutionTicket,
     decision: &ExecutionDecision,
 ) {
-    use crate::audit::Outcome;
+    use crate::audit::Outcome as AuditOutcome;
     let outcome = match decision {
-        ExecutionDecision::RunNow if ticket.policy.is_confirmed() => Outcome::Confirmed,
-        ExecutionDecision::RunNow => Outcome::Granted,
-        ExecutionDecision::Denied(_) => Outcome::Denied,
+        ExecutionDecision::RunNow if ticket.policy.is_confirmed() => AuditOutcome::Confirmed,
+        ExecutionDecision::RunNow => AuditOutcome::Granted,
+        ExecutionDecision::Denied(_) => AuditOutcome::Denied,
         ExecutionDecision::NeedsConfirmation(_) => return,
     };
     crate::audit::record(
@@ -1237,18 +1377,16 @@ fn blocked_capability(subtitle: &str) -> &str {
 }
 
 /// Private tail of [`execute`]: only reached once a request passed preflight.
-fn run_verified_request(request: ExecutionRequest, origin: Option<String>) {
+fn run_verified_request(request: ExecutionRequest, origin: Option<String>) -> Outcome {
     #[cfg(test)]
     EXEC_COUNT.with(|count| count.set(count.get() + 1));
     match request {
         ExecutionRequest::Shell { command } => spawn_shell(&command),
         ExecutionRequest::Command(command) => spawn_command(&command),
-        ExecutionRequest::OpenPath(path) => {
-            spawn_command(&ProcessCommand::new(
-                "xdg-open",
-                vec![path.to_string_lossy().to_string()],
-            ));
-        }
+        ExecutionRequest::OpenPath(path) => spawn_command(&ProcessCommand::new(
+            "xdg-open",
+            vec![path.to_string_lossy().to_string()],
+        )),
         ExecutionRequest::OpenUrl(url) => {
             spawn_command(&ProcessCommand::new("xdg-open", vec![url]))
         }
@@ -1260,36 +1398,38 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) {
             // safe to call from a worker thread.
             std::thread::spawn(move || {
                 if let Some(result) = execute_http_request(&req) {
-                    copy_to_clipboard(&result);
+                    if let Outcome::Failed(reason) | Outcome::Denied(reason) =
+                        copy_to_clipboard(&result)
+                    {
+                        report_quick_ai_message(&reason);
+                    }
                 } else {
                     #[cfg(feature = "gui")]
                     glib::idle_add_once(move || {
                         crate::services::notifications::push_notification(
                             "Zeshicast",
-                            "HTTP Request Failed",
+                            "HTTP request failed",
                             "Check AI or translation endpoint configuration",
                             0,
                         );
                         if !crate::services::notifications::is_dnd_enabled() {
-                            crate::ui::show_notification_osd(
-                                None,
-                                "Zeshicast",
-                                "HTTP Request Failed",
-                                "Check AI or translation endpoint configuration",
-                                "",
-                                4500,
-                            );
+                            feedback::emit(feedback::Feedback::Notice {
+                                summary: "HTTP request failed",
+                                body: "Check AI or translation endpoint configuration",
+                            });
                         }
                     });
                     log::warn!("HTTP request failed; there is no result to copy");
                 }
             });
+            Outcome::Ok("Request sent".to_string())
         }
         ExecutionRequest::QuickAi { task, request } => {
             // Seconds of model time: off the caller's thread. By the time it
             // answers, the palette is gone and the window with the selection
             // has focus again, so the paste lands there.
             std::thread::spawn(move || run_quick_ai(&task, &request));
+            Outcome::Ok("Asking the AI…".to_string())
         }
         ExecutionRequest::ExtensionExec {
             binary,
@@ -1301,19 +1441,29 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) {
             std::thread::spawn(move || {
                 run_extension_item(&binary, &id, &granted, origin.as_deref())
             });
+            Outcome::Ok("Running extension item".to_string())
         }
-        ExecutionRequest::Media(control) => crate::services::media::media_control(control),
-        ExecutionRequest::Notification(action) => match action {
-            crate::services::notifications::NotificationAction::ToggleDnd => {
-                crate::services::notifications::toggle_dnd();
+        ExecutionRequest::Media(control) => {
+            crate::services::media::media_control(control);
+            Outcome::Ok("Done".to_string())
+        }
+        ExecutionRequest::Notification(action) => {
+            match action {
+                crate::services::notifications::NotificationAction::ToggleDnd => {
+                    crate::services::notifications::toggle_dnd();
+                }
+                crate::services::notifications::NotificationAction::ClearAll => {
+                    crate::services::notifications::clear_notifications();
+                }
             }
-            crate::services::notifications::NotificationAction::ClearAll => {
-                crate::services::notifications::clear_notifications()
-            }
-        },
+            Outcome::Ok("Done".to_string())
+        }
         ExecutionRequest::KillProcess { pid, start_time } => {
-            if !crate::services::system_stats::kill_process_if_start_time_matches(pid, start_time) {
+            if crate::services::system_stats::kill_process_if_start_time_matches(pid, start_time) {
+                Outcome::Ok(format!("Terminated process {pid}"))
+            } else {
                 log::warn!("not killing {pid}: it is no longer the process that was shown");
+                Outcome::Failed(format!("Process {pid} is no longer running"))
             }
         }
     }
@@ -1322,7 +1472,7 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) {
 /// Quick AI's steps with the I/O passed in: the selection is read here and
 /// only here; nothing is asked without one.
 pub(crate) fn quick_ai_answer(
-    task: &crate::search::quick_ai::QuickAiTask,
+    task: &crate::action::quick_ai::QuickAiTask,
     template: &HttpRequest,
     read_selection: impl FnOnce() -> Option<String>,
     ask: impl FnOnce(&HttpRequest) -> Option<String>,
@@ -1330,7 +1480,7 @@ pub(crate) fn quick_ai_answer(
     let selection = read_selection()
         .filter(|text| !text.trim().is_empty())
         .ok_or("Nothing is selected: select text in a window, then run it again")?;
-    let request = crate::search::quick_ai::with_prompt(template, task.prompt(&selection));
+    let request = crate::action::quick_ai::with_prompt(template, task.prompt(&selection));
     let answer = ask(&request).ok_or("The AI endpoint did not answer: check Settings → AI")?;
     let answer = answer.trim();
     if answer.is_empty() {
@@ -1361,10 +1511,13 @@ fn read_primary_selection() -> Option<String> {
     None
 }
 
-fn run_quick_ai(task: &crate::search::quick_ai::QuickAiTask, template: &HttpRequest) {
+fn run_quick_ai(task: &crate::action::quick_ai::QuickAiTask, template: &HttpRequest) {
     match quick_ai_answer(task, template, read_primary_selection, execute_http_request) {
         Ok(answer) => {
-            copy_to_clipboard(&answer);
+            if let Outcome::Failed(reason) | Outcome::Denied(reason) = copy_to_clipboard(&answer) {
+                report_quick_ai_message(&reason);
+                return;
+            }
             if crate::services::text_input::is_wtype_available() {
                 crate::services::text_input::paste_via_wtype();
             } else {
@@ -1381,9 +1534,25 @@ fn report_quick_ai(message: &'static str) {
     glib::idle_add_once(move || {
         crate::services::notifications::push_notification("Zeshicast", "Quick AI", message, 0);
         if !crate::services::notifications::is_dnd_enabled() {
-            crate::ui::show_notification_osd(None, "Zeshicast", "Quick AI", message, "", 4500);
+            feedback::emit(feedback::Feedback::Notice {
+                summary: "Quick AI",
+                body: message,
+            });
         }
     });
+}
+
+/// R3.2: a runtime failure line (not a compile-time prompt) still becomes an
+/// error toast on the UI thread.
+fn report_quick_ai_message(message: &str) {
+    log::warn!("quick AI: {message}");
+    #[cfg(feature = "gui")]
+    {
+        let message = message.to_string();
+        glib::idle_add_once(move || {
+            feedback::emit(feedback::Feedback::ErrorToast(&message));
+        });
+    }
 }
 
 /// How long one extension `execute` call may run before its child is killed.
@@ -1437,7 +1606,7 @@ fn extension_reply_effects(
     granted: &CapabilitySet,
     origin: Option<&str>,
 ) -> Vec<ActionKind> {
-    use crate::search::commands::{ActionIntent, gate_action_intent};
+    use crate::action::intent::{ActionIntent, gate_action_intent};
 
     let granted: Vec<Capability> = granted.iter().collect();
     let requested = [
@@ -1472,15 +1641,17 @@ fn extension_reply_effects(
 fn apply_extension_effect(effect: ActionKind) {
     match effect {
         ActionKind::OpenUrl(url) => {
-            spawn_command(&ProcessCommand::new("xdg-open", vec![url]));
+            report_extension_outcome(spawn_command(&ProcessCommand::new("xdg-open", vec![url])));
         }
         ActionKind::OpenPath(path) => {
-            spawn_command(&ProcessCommand::new(
+            report_extension_outcome(spawn_command(&ProcessCommand::new(
                 "xdg-open",
                 vec![path.to_string_lossy().to_string()],
-            ));
+            )));
         }
-        ActionKind::Copy(text) => copy_to_clipboard(&text),
+        ActionKind::Copy(text) => {
+            report_extension_outcome(copy_to_clipboard(&text));
+        }
         // `gate_action_intent` cannot let anything else through for the intents
         // above; doing nothing is the safe response if that ever changes.
         _ => {}
@@ -1490,13 +1661,22 @@ fn apply_extension_effect(effect: ActionKind) {
 /// Tell the user an extension item failed. The old path could not: it ran the id
 /// as a shell command and whatever happened to stderr was invisible.
 fn report_extension_problem(detail: &str) {
-    eprintln!("extension item {detail}");
+    log::warn!("extension item {detail}");
     crate::services::notifications::push_notification(
         "Zeshicast",
-        "Extension Item Failed",
+        "Extension item failed",
         detail,
         0,
     );
+    feedback::emit(feedback::Feedback::ErrorToast(detail));
+}
+
+/// R3.2: an effect an extension's reply asked for used to be dropped without
+/// a trace when its command failed to start or the copy failed.
+fn report_extension_outcome(outcome: Outcome) {
+    if let Outcome::Failed(reason) | Outcome::Denied(reason) = outcome {
+        report_extension_problem(&reason);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1509,7 +1689,7 @@ pub(crate) enum ActionKind {
     HttpCopy(HttpRequest),
     /// Run an AI task on the selected text and paste the result (Q8.1).
     QuickAi {
-        task: crate::search::quick_ai::QuickAiTask,
+        task: crate::action::quick_ai::QuickAiTask,
         request: HttpRequest,
     },
     Launcher(LauncherCommand),
@@ -1567,6 +1747,15 @@ impl ProcessCommand {
         }
     }
 
+    /// This command wrapped to run inside `terminal`. The terminal argv comes
+    /// from the pure builder in `services::terminal`; wrapping it into a typed
+    /// command happens here so `services` does not depend on `action`.
+    pub(crate) fn in_terminal(&self, terminal: &str, hold: bool) -> ProcessCommand {
+        let (program, args) =
+            crate::services::terminal::terminal_argv(terminal, &self.program, &self.args, hold);
+        ProcessCommand::with_env(program, args, self.env.clone())
+    }
+
     pub(crate) fn display(&self) -> String {
         std::iter::once(self.program.as_str())
             .chain(self.args.iter().map(String::as_str))
@@ -1591,36 +1780,50 @@ impl ShellCommand {
     }
 }
 
-fn spawn_shell(command: &ShellCommand) {
+fn spawn_shell(command: &ShellCommand) -> Outcome {
     let mut process = Command::new("sh");
     process.arg("-c").arg(&command.command).envs(&command.env);
     match crate::process::spawn_detached(&mut process) {
         // Deliberately no command text: the daemon's stdout may be read by
         // other processes and shell commands can embed secrets.
-        Ok(child) => log::info!("started: sh -c <command> (pid {})", child.pid()),
+        Ok(child) => {
+            log::info!("started: sh -c <command> (pid {})", child.pid());
+            Outcome::Ok("Started shell command".to_string())
+        }
         // No command text here either: placeholder-expanded commands can
         // carry secrets and the journal is not private.
-        Err(error) => log::warn!("failed to start shell command: {error}"),
+        Err(error) => {
+            log::warn!("failed to start shell command: {error}");
+            Outcome::Failed(format!("Could not start the shell command: {error}"))
+        }
     }
 }
 
-fn spawn_command(command: &ProcessCommand) {
+fn spawn_command(command: &ProcessCommand) -> Outcome {
     let mut process = Command::new(&command.program);
     process.args(&command.args).envs(&command.env);
     match crate::process::spawn_detached(&mut process) {
-        Ok(child) => log::info!("started: {} (pid {})", command.program, child.pid()),
-        Err(error) => log::warn!("failed to start {}: {error}", command.program),
+        Ok(child) => {
+            log::info!("started: {} (pid {})", command.program, child.pid());
+            Outcome::Ok(format!("Started {}", command.program))
+        }
+        Err(error) => {
+            log::warn!("failed to start {}: {error}", command.program);
+            Outcome::Failed(format!("Could not start {}: {error}", command.program))
+        }
     }
 }
 
-fn copy_to_clipboard(text: &str) {
+fn copy_to_clipboard(text: &str) -> Outcome {
     if let Some(path) = crate::services::clipboard_store::clipboard_image_path(text) {
         if crate::services::clipboard_store::copy_clipboard_image(path) {
             log::info!("copied image to clipboard");
-        } else {
-            log::warn!("copy failed; install wl-clipboard or xclip to copy images");
+            return Outcome::Ok("Copied to clipboard".to_string());
         }
-        return;
+        log::warn!("copy failed; install wl-clipboard or xclip to copy images");
+        return Outcome::Failed(
+            "Could not copy the image — install wl-clipboard or xclip".to_string(),
+        );
     }
 
     let copied =
@@ -1628,16 +1831,20 @@ fn copy_to_clipboard(text: &str) {
 
     if copied {
         log::info!("copied to clipboard");
+        Outcome::Ok("Copied to clipboard".to_string())
     } else {
         // Never echo the copied value: it may be a secret and the journal is
         // not guaranteed to stay private either.
         log::warn!("copy failed; install wl-clipboard or xclip to copy automatically");
+        Outcome::Failed(
+            "Could not copy to the clipboard — install wl-clipboard or xclip".to_string(),
+        )
     }
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-pub fn copy_text(text: &str) {
-    copy_to_clipboard(text);
+pub fn copy_text(text: &str) -> bool {
+    matches!(copy_to_clipboard(text), Outcome::Ok(_))
 }
 
 fn copy_with(program: &str, args: &[&str], text: &str) -> bool {

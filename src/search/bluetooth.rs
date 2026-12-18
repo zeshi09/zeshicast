@@ -58,9 +58,9 @@ pub(crate) fn search_bluetooth(query: &str, state: impl FnOnce() -> BluetoothSta
     let mut actions = Vec::new();
     if explicit.is_some() {
         let (title, verb) = if adapter.powered {
-            ("Turn Bluetooth Off", "off")
+            ("Turn Bluetooth off", "off")
         } else {
-            ("Turn Bluetooth On", "on")
+            ("Turn Bluetooth on", "on")
         };
         if let Some(score) = score(&format!("{title} power {}", adapter.name), 300) {
             actions.push(
@@ -188,7 +188,7 @@ mod tests {
             rows(&actions),
             vec![
                 (
-                    "Turn Bluetooth Off".to_string(),
+                    "Turn Bluetooth off".to_string(),
                     "bluetoothctl power off".to_string()
                 ),
                 (
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn with_the_adapter_off_devices_say_so_instead_of_failing() {
         let actions = search_bluetooth("bt", || ready(false));
-        assert!(actions.iter().any(|a| a.title == "Turn Bluetooth On"));
+        assert!(actions.iter().any(|a| a.title == "Turn Bluetooth on"));
         let device = actions
             .iter()
             .find(|a| a.title == "Connect MX Master")

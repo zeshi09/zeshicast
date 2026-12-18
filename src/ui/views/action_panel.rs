@@ -8,6 +8,8 @@ pub struct ActionPanelDisplayItem {
     pub icon_name: String,
     pub is_section_header: bool,
     pub is_destructive: bool,
+    /// R2.7: keyboard chord that runs the same action, shown right-aligned.
+    pub shortcut: Option<String>,
 }
 
 #[derive(Clone)]
@@ -93,7 +95,11 @@ pub fn set_action_panel_list(list: &ListBox, items: &[ActionPanelDisplayItem]) {
             let row = action_section_header_row(&item.title);
             list.append(&row);
         } else {
-            let row = super::secondary_action_row(&item.icon_name, &item.title);
+            let row = super::secondary_action_row_with_shortcut(
+                &item.icon_name,
+                &item.title,
+                item.shortcut.as_deref(),
+            );
             if item.is_destructive {
                 row.add_css_class("danger");
             }

@@ -213,6 +213,17 @@ fn lint_unsorted(dir: &Path) -> Vec<Finding> {
     }
 
     for path in scripts.iter().filter(|path| path.is_file()) {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for format in crate::placeholders::invalid_date_formats_in(&content) {
+                findings.push(Finding::warning(
+                    "bad-date-format",
+                    path,
+                    format!(
+                        "`{format}` is not a valid strftime template; placeholders using it are shown literally"
+                    ),
+                ));
+            }
+        }
         if crate::search::scripts::parse_script_entry(path).is_none() {
             findings.push(Finding::error(
                 "script-metadata",
@@ -340,6 +351,15 @@ fn lint_command(path: &Path, manifest: &[Capability], findings: &mut Vec<Finding
             "needs-shell",
             path,
             "blocked: the manifest's capabilities lack \"shell\", so the command cannot have it",
+        ));
+    }
+    for format in crate::placeholders::invalid_date_formats_in(&command.command) {
+        findings.push(Finding::warning(
+            "bad-date-format",
+            path,
+            format!(
+                "`{format}` is not a valid strftime template; placeholders using it are shown literally"
+            ),
         ));
     }
     for capability in declared {
@@ -730,6 +750,56 @@ mod tests {
                 .ends_with("extension.toml")
         );
         assert!(!has_errors(&lint_extension(&ext.0)));
+    }
+
+    #[test]
+    fn a_bad_date_format_is_a_warning_not_an_error() {
+        // R1.3: the command still loads; the linter names the bad template.
+        let ext = Extension::new(
+            "bad-date",
+            &format!("{HEAD}capabilities = [\"shell\"]\ncommands = [\"a.toml\"]\n"),
+        )
+        .file(
+            "a.toml",
+            "name = \"Hi\"\nmode = \"argv\"\nprogram = \"true\"\npermissions = [\"shell\"]\ncommand = \"true\"\n",
+            false,
+        );
+        assert!(lint_extension(&ext.0).is_empty(), "{}", ext.messages());
+
+        let bad = Extension::new(
+            "bad-date-cmd",
+            &format!("{HEAD}capabilities = [\"shell\"]\ncommands = [\"a.toml\"]\n"),
+        )
+        .file(
+            "a.toml",
+            "name = \"Hi\"\ncommand = \"echo {{date:%H:%i}}\"\npermissions = [\"shell\"]\n",
+            false,
+        );
+        let rules = bad.rules();
+        assert!(
+            rules.contains(&(Severity::Warning, "bad-date-format")),
+            "{}",
+            bad.messages()
+        );
+        assert!(errors(&rules).is_empty(), "{}", bad.messages());
+        assert!(bad.messages().contains("%H:%i"));
+
+        let bad_script = Extension::new(
+            "bad-date-script",
+            &format!("{HEAD}capabilities = [\"shell\"]\nscripts = [\"ok.sh\"]\n"),
+        )
+        .file(
+            "ok.sh",
+            "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Hi\necho {{date:%H:%i}}\n",
+            true,
+        );
+        assert!(
+            bad_script
+                .rules()
+                .contains(&(Severity::Warning, "bad-date-format")),
+            "{}",
+            bad_script.messages()
+        );
     }
 
     #[test]

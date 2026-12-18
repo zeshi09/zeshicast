@@ -68,7 +68,7 @@ pub(crate) fn search_power_profiles(
             } else {
                 Action::new(
                     CATEGORY,
-                    format!("Switch to {label}"),
+                    format!("Switch to {}", label.to_lowercase()),
                     ActionKind::Command(ProcessCommand::new(
                         "powerprofilesctl",
                         vec!["set".to_string(), name.clone()],
@@ -109,12 +109,12 @@ mod tests {
             rows,
             vec![
                 (
-                    "Switch to Power Saver",
+                    "Switch to power saver",
                     "powerprofilesctl set power-saver".to_string()
                 ),
                 ("Balanced (current)", "Balanced (current)".to_string()),
                 (
-                    "Switch to Performance",
+                    "Switch to performance",
                     "powerprofilesctl set performance".to_string()
                 ),
             ]

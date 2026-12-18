@@ -6,6 +6,7 @@ use gtk::prelude::*;
 use gtk::{Box as GtkBox, Button, DrawingArea, Label, Orientation};
 
 use crate::services::compositor::{WindowSnapPosition, snap_window};
+use crate::ui::views::metric_graph::{ThemeColors, set_source};
 
 #[derive(Clone)]
 pub struct WindowGridView {
@@ -26,7 +27,7 @@ pub fn window_grid_view() -> WindowGridView {
     root.set_margin_bottom(12);
 
     let title_box = GtkBox::new(Orientation::Horizontal, 8);
-    let title = Label::new(Some("Window Grid Overlay"));
+    let title = Label::new(Some("Window grid"));
     title.add_css_class("action-panel-title");
     title.set_xalign(0.0);
     title.set_hexpand(true);
@@ -49,8 +50,14 @@ pub fn window_grid_view() -> WindowGridView {
         .build();
 
     let cur_pos_draw = Rc::clone(&current_position);
-    drawing_area.set_draw_func(move |_, cr, width, height| {
-        draw_grid(cr, width as f64, height as f64, *cur_pos_draw.borrow());
+    drawing_area.set_draw_func(move |area, cr, width, height| {
+        draw_grid(
+            cr,
+            &ThemeColors::of(area),
+            width as f64,
+            height as f64,
+            *cur_pos_draw.borrow(),
+        );
     });
 
     root.append(&drawing_area);
@@ -62,7 +69,7 @@ pub fn window_grid_view() -> WindowGridView {
     let row1 = GtkBox::new(Orientation::Horizontal, 8);
     row1.append(&grid_hint_btn(
         "H",
-        "Left Half",
+        "Left half",
         WindowSnapPosition::LeftHalf,
         &current_position,
         &drawing_area,
@@ -70,7 +77,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row1.append(&grid_hint_btn(
         "L",
-        "Right Half",
+        "Right half",
         WindowSnapPosition::RightHalf,
         &current_position,
         &drawing_area,
@@ -78,7 +85,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row1.append(&grid_hint_btn(
         "K",
-        "Top Half",
+        "Top half",
         WindowSnapPosition::TopHalf,
         &current_position,
         &drawing_area,
@@ -86,7 +93,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row1.append(&grid_hint_btn(
         "J",
-        "Bottom Half",
+        "Bottom half",
         WindowSnapPosition::BottomHalf,
         &current_position,
         &drawing_area,
@@ -154,7 +161,7 @@ pub fn window_grid_view() -> WindowGridView {
     let row3 = GtkBox::new(Orientation::Horizontal, 8);
     row3.append(&grid_hint_btn(
         "U",
-        "Top-Left ¼",
+        "Top-left ¼",
         WindowSnapPosition::TopLeftQuarter,
         &current_position,
         &drawing_area,
@@ -162,7 +169,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row3.append(&grid_hint_btn(
         "I",
-        "Top-Right ¼",
+        "Top-right ¼",
         WindowSnapPosition::TopRightQuarter,
         &current_position,
         &drawing_area,
@@ -170,7 +177,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row3.append(&grid_hint_btn(
         "N",
-        "Bottom-Left ¼",
+        "Bottom-left ¼",
         WindowSnapPosition::BottomLeftQuarter,
         &current_position,
         &drawing_area,
@@ -178,7 +185,7 @@ pub fn window_grid_view() -> WindowGridView {
     ));
     row3.append(&grid_hint_btn(
         "M",
-        "Bottom-Right ¼",
+        "Bottom-right ¼",
         WindowSnapPosition::BottomRightQuarter,
         &current_position,
         &drawing_area,
@@ -224,19 +231,17 @@ fn grid_hint_btn(
     let cur_pos_c = Rc::clone(current_pos);
     let area_c = area.clone();
     let status_c = status.clone();
-    let label_s = label.to_string();
-
     btn.connect_clicked(move |_| {
         *cur_pos_c.borrow_mut() = pos;
         area_c.queue_draw();
         snap_window(pos);
-        status_c.set_text(&format!("Applied: {label_s}"));
+        status_c.set_text(&format!("Applied: {}", pos.label()));
     });
 
     btn
 }
 
-fn draw_grid(cr: &cairo::Context, w: f64, h: f64, pos: WindowSnapPosition) {
+fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: WindowSnapPosition) {
     let margin = 16.0;
     let mon_w = w - (margin * 2.0);
     let mon_h = h - (margin * 2.0);
@@ -277,17 +282,17 @@ fn draw_grid(cr: &cairo::Context, w: f64, h: f64, pos: WindowSnapPosition) {
     );
     cr.close_path();
 
-    cr.set_source_rgba(0.10, 0.11, 0.14, 0.95);
+    set_source(cr, theme.fg_alpha(0.05));
     cr.fill_preserve().ok();
 
-    cr.set_source_rgba(0.25, 0.28, 0.35, 0.6);
+    set_source(cr, theme.fg_alpha(0.30));
     cr.set_line_width(1.5);
     cr.stroke().ok();
     cr.restore().ok();
 
     // Grid guide lines (subtle dashed lines)
     cr.save().ok();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+    set_source(cr, theme.fg_alpha(0.12));
     cr.set_line_width(1.0);
 
     // Half vertical
@@ -373,12 +378,12 @@ fn draw_grid(cr: &cairo::Context, w: f64, h: f64, pos: WindowSnapPosition) {
     );
     cr.close_path();
 
-    // Accent fill (#8ab4f8 with 35% alpha)
-    cr.set_source_rgba(0.54, 0.71, 0.97, 0.35);
+    // The target region is the selection, so it takes the accent.
+    let (ar, ag, ab) = theme.accent;
+    cr.set_source_rgba(ar, ag, ab, 0.30);
     cr.fill_preserve().ok();
 
-    // Glowing border (#8ab4f8 solid)
-    cr.set_source_rgba(0.54, 0.71, 0.97, 0.9);
+    cr.set_source_rgba(ar, ag, ab, 0.90);
     cr.set_line_width(2.0);
     cr.stroke().ok();
     cr.restore().ok();

@@ -3,88 +3,34 @@
 
 use super::*;
 
-pub(crate) fn show_form_for_action(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    entry: &Entry,
-    list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
-    navigation: &crate::ui::NavigationStack,
-    action_bar: &GtkBox,
-    script_output_view: &crate::ui::ScriptOutputView,
-    action: Action,
-) {
+pub(crate) fn show_form_for_action(ctx: &LauncherContext, action: Action) {
     // P1.2: confirm *before* showing the form, so the user does not fill in
     // arguments only to have the submission refused afterwards.
     if action.risk.requires_confirmation() {
-        let title = action.risk.label().to_string();
+        let risk = action.risk;
+        let title = format!("{}?", risk.label());
         let detail = action_confirmation_detail(&action);
-        let window = window.clone();
-        let launcher = Rc::clone(launcher);
-        let hold = Rc::clone(hold);
-        let entry = entry.clone();
-        let list = list.clone();
-        let results = Rc::clone(results);
-        let navigation = navigation.clone();
-        let action_bar = action_bar.clone();
-        let script_output_view = script_output_view.clone();
-        // The panel borrows a clone: `window` itself is moved into the closure.
-        let confirm_window = window.clone();
+        let form_ctx = ctx.clone();
         let audited = action.clone();
-        crate::ui::confirm_action_panel(&confirm_window, &audited, &title, &detail, move || {
-            present_form_panel(
-                &window,
-                &launcher,
-                &hold,
-                &entry,
-                &list,
-                &results,
-                &navigation,
-                &action_bar,
-                &script_output_view,
-                action.clone(),
-            );
-        });
+        crate::ui::confirm_action_panel(
+            &ctx.window,
+            &audited,
+            &title,
+            &detail,
+            risk.confirm_label(),
+            move || {
+                present_form_panel(&form_ctx, action.clone());
+            },
+        );
         return;
     }
 
-    present_form_panel(
-        window,
-        launcher,
-        hold,
-        entry,
-        list,
-        results,
-        navigation,
-        action_bar,
-        script_output_view,
-        action,
-    );
+    present_form_panel(ctx, action);
 }
 
-fn present_form_panel(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    entry: &Entry,
-    list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
-    navigation: &crate::ui::NavigationStack,
-    action_bar: &GtkBox,
-    script_output_view: &crate::ui::ScriptOutputView,
-    action: Action,
-) {
-    let parent_window = window.clone();
-    let finish_window = window.clone();
-    let launcher = Rc::clone(launcher);
-    let hold = Rc::clone(hold);
-    let entry = entry.clone();
-    let list = list.clone();
-    let results = Rc::clone(results);
-    let navigation = navigation.clone();
-    let action_bar = action_bar.clone();
-    let script_output_view = script_output_view.clone();
+fn present_form_panel(ctx: &LauncherContext, action: Action) {
+    let parent_window = ctx.window.clone();
+    let ctx = ctx.clone();
 
     crate::ui::show_form_panel(&parent_window, action, move |action, values| {
         if action.category == "Script" || action.script_mode().is_some() {
@@ -103,198 +49,30 @@ fn present_form_panel(
             } else {
                 Vec::new()
             };
-            execute_script_action(
-                &finish_window,
-                &launcher,
-                &hold,
-                &navigation,
-                &entry,
-                &action_bar,
-                &script_output_view,
-                action,
-                args,
-            );
+            execute_script_action(&ctx, action, args);
         } else {
-            let decision = launcher
+            let outcome = ctx
+                .launcher
                 .borrow_mut()
-                .run_form_action_confirmed(&action, values);
-            if let crate::action::ExecutionDecision::Denied(reason) = decision {
-                eprintln!("form action denied: {reason}");
-            }
-            update_results(
-                &launcher.borrow(),
-                &results,
-                &list,
-                entry.text().as_str(),
-                None,
+                .run_form_action_confirmed_outcome(&action, values);
+            refresh_results(
+                &ctx.launcher,
+                &ctx.results,
+                &ctx.list,
+                ctx.entry.text().as_str(),
+                Some(&ctx.result_counter),
             );
-            finish_interaction(&finish_window, &hold);
+            finish_interaction(&ctx.window, &ctx.hold);
+            report_outcome(outcome);
         }
     });
-}
-
-pub(crate) fn run_selected_with_views(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    entry: &Entry,
-    list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
-    navigation: &crate::ui::NavigationStack,
-    action_bar: &GtkBox,
-    ai_chat_view: &crate::ui::AiChatView,
-    audio_view: &crate::ui::AudioView,
-    dashboard_view: &crate::ui::DashboardView,
-    emoji_view: &crate::ui::EmojiPickerView,
-    font_view: &crate::ui::FontBrowserView,
-    system_monitor_view: &crate::ui::SystemMonitorView,
-    media_view: &crate::ui::MediaView,
-    network_list: &ListBox,
-    notifications_view: &crate::ui::NotificationsView,
-    script_output_view: &crate::ui::ScriptOutputView,
-    window_grid_view: &crate::ui::WindowGridView,
-) {
-    if let Some(action) = selected_action(list, results) {
-        dispatch_action_with_views(
-            window,
-            launcher,
-            hold,
-            entry,
-            list,
-            results,
-            navigation,
-            action_bar,
-            ai_chat_view,
-            audio_view,
-            dashboard_view,
-            emoji_view,
-            font_view,
-            system_monitor_view,
-            media_view,
-            network_list,
-            notifications_view,
-            script_output_view,
-            window_grid_view,
-            action,
-        );
-    }
-}
-
-/// Run `action` exactly as Enter runs a selected row: launcher commands open
-/// their view, forms ask for arguments, JSON commands and scripts stream into
-/// their views, everything else goes through `run_action_or_confirm` with
-/// its risk gate. `--cmd run` uses this so it can never take a shortcut
-/// (Q1.5).
-pub(crate) fn dispatch_action_with_views(
-    window: &ApplicationWindow,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-    entry: &Entry,
-    list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
-    navigation: &crate::ui::NavigationStack,
-    action_bar: &GtkBox,
-    ai_chat_view: &crate::ui::AiChatView,
-    audio_view: &crate::ui::AudioView,
-    dashboard_view: &crate::ui::DashboardView,
-    emoji_view: &crate::ui::EmojiPickerView,
-    font_view: &crate::ui::FontBrowserView,
-    system_monitor_view: &crate::ui::SystemMonitorView,
-    media_view: &crate::ui::MediaView,
-    network_list: &ListBox,
-    notifications_view: &crate::ui::NotificationsView,
-    script_output_view: &crate::ui::ScriptOutputView,
-    window_grid_view: &crate::ui::WindowGridView,
-    action: Action,
-) {
-    if let Some(command) = action.launcher_command() {
-        match command {
-            crate::action::LauncherCommand::CreateSnippet(content) => {
-                crate::ui::show_snippet_editor_panel(
-                    window,
-                    launcher,
-                    None,
-                    "",
-                    "",
-                    &content,
-                    || {},
-                );
-            }
-            crate::action::LauncherCommand::AiChatWithPrompt(prompt) => {
-                run_launcher_command(
-                    crate::action::LauncherCommand::AiChatWithPrompt(prompt),
-                    navigation,
-                    entry,
-                    action_bar,
-                    ai_chat_view,
-                    audio_view,
-                    dashboard_view,
-                    emoji_view,
-                    font_view,
-                    system_monitor_view,
-                    media_view,
-                    network_list,
-                    notifications_view,
-                    window_grid_view,
-                );
-                ask_ai_from_view(launcher, ai_chat_view);
-            }
-            other => {
-                run_launcher_command(
-                    other,
-                    navigation,
-                    entry,
-                    action_bar,
-                    ai_chat_view,
-                    audio_view,
-                    dashboard_view,
-                    emoji_view,
-                    font_view,
-                    system_monitor_view,
-                    media_view,
-                    network_list,
-                    notifications_view,
-                    window_grid_view,
-                );
-            }
-        }
-    } else if action.form_data().is_some() {
-        show_form_for_action(
-            window,
-            launcher,
-            hold,
-            entry,
-            list,
-            results,
-            navigation,
-            action_bar,
-            script_output_view,
-            action,
-        );
-    } else if action.json_command_data().is_some() {
-        run_json_command_action_or_confirm(window, entry, list, results, action);
-    } else if action.category == "Script" || action.script_mode().is_some() {
-        execute_script_action(
-            window,
-            launcher,
-            hold,
-            navigation,
-            entry,
-            action_bar,
-            script_output_view,
-            action,
-            Vec::new(),
-        );
-    } else {
-        run_action_or_confirm(window, launcher, hold, action);
-    }
 }
 
 pub(crate) fn run_json_command_action_or_confirm(
     window: &ApplicationWindow,
     entry: &Entry,
     list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
+    results: &Rc<RefCell<Results>>,
     action: Action,
 ) {
     if !action.risk.requires_confirmation() {
@@ -302,21 +80,29 @@ pub(crate) fn run_json_command_action_or_confirm(
         return;
     }
 
-    let title = action.risk.label().to_string();
+    let risk = action.risk;
+    let title = format!("{}?", risk.label());
     let detail = action_confirmation_detail(&action);
     let entry = entry.clone();
     let list = list.clone();
     let results = Rc::clone(results);
     let audited = action.clone();
-    crate::ui::confirm_action_panel(window, &audited, &title, &detail, move || {
-        run_json_command_action_async(&entry, &list, &results, action.clone());
-    });
+    crate::ui::confirm_action_panel(
+        window,
+        &audited,
+        &title,
+        &detail,
+        risk.confirm_label(),
+        move || {
+            run_json_command_action_async(&entry, &list, &results, action.clone());
+        },
+    );
 }
 
 fn run_json_command_action_async(
     entry: &Entry,
     list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
+    results: &Rc<RefCell<Results>>,
     action: Action,
 ) {
     let Some(command) = action.json_command_data().cloned() else {
@@ -331,35 +117,25 @@ fn run_json_command_action_async(
         vec![
             Action::new(
                 &action.category,
-                format!("Running {}", action.title),
+                format!("Running {}…", action.title),
                 ActionKind::None,
                 action.score,
             )
-            .with_subtitle("Running JSON command…")
             .with_icon("view-refresh-symbolic"),
         ],
+        &query,
         "No JSON results",
     );
-
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(crate::search::commands::run_json_command_actions(&command));
-    });
 
     let entry = entry.clone();
     let list = list.clone();
     let results = Rc::clone(results);
-    glib::timeout_add_local(
-        std::time::Duration::from_millis(30),
-        move || match receiver.try_recv() {
-            Ok(actions) => {
-                if entry.text().as_str() == query {
-                    set_raw_result_actions(&results, &list, actions, "No JSON results");
-                }
-                glib::ControlFlow::Break
+    crate::ui::worker::spawn_blocking_then(
+        move || crate::search::commands::run_json_command_actions(&command),
+        move |actions| {
+            if entry.text().as_str() == query {
+                set_raw_result_actions(&results, &list, actions, &query, "No JSON results");
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
         },
     );
 }
@@ -383,51 +159,61 @@ pub(crate) fn run_action_or_confirm(
             let action_clone = action.clone();
             let launcher_clone = Rc::clone(launcher);
             gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
-                launcher_clone.borrow_mut().run_action(&action_clone);
+                let outcome = launcher_clone
+                    .borrow_mut()
+                    .run_action_outcome(&action_clone);
+                report_outcome(outcome);
             });
         } else {
-            launcher.borrow_mut().run_action(&action);
+            let outcome = launcher.borrow_mut().run_action_outcome(&action);
+            report_outcome(outcome);
         }
         return;
     }
 
-    let title = action.risk.label().to_string();
+    let risk = action.risk;
+    let title = format!("{}?", risk.label());
     let detail = action_confirmation_detail(&action);
     let launcher = Rc::clone(launcher);
     let hold = Rc::clone(hold);
     let finish_window = window.clone();
     let audited = action.clone();
-    crate::ui::confirm_action_panel(window, &audited, &title, &detail, move || {
-        finish_interaction(&finish_window, &hold);
-        if action.category == "Window" {
-            let action_clone = action.clone();
-            let launcher_clone = Rc::clone(&launcher);
-            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
-                launcher_clone
-                    .borrow_mut()
-                    .run_action_confirmed(&action_clone);
-            });
-        } else {
-            launcher.borrow_mut().run_action_confirmed(&action);
-        }
-    });
+    crate::ui::confirm_action_panel(
+        window,
+        &audited,
+        &title,
+        &detail,
+        risk.confirm_label(),
+        move || {
+            finish_interaction(&finish_window, &hold);
+            if action.category == "Window" {
+                let action_clone = action.clone();
+                let launcher_clone = Rc::clone(&launcher);
+                gtk::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(50),
+                    move || {
+                        let outcome = launcher_clone
+                            .borrow_mut()
+                            .run_action_confirmed_outcome(&action_clone);
+                        report_outcome(outcome);
+                    },
+                );
+            } else {
+                let outcome = launcher.borrow_mut().run_action_confirmed_outcome(&action);
+                report_outcome(outcome);
+            }
+        },
+    );
 }
 
-pub(crate) fn action_confirmation_detail(action: &Action) -> String {
-    let value = action.value();
-    if value == action.title {
-        format!("{}: {}", action.category, action.title)
-    } else {
-        format!("{}: {}\n{}", action.category, action.title, value)
-    }
-}
-
+// R3.1: runs a fixed helper command and reports a failure as an error toast
+// instead of dropping it.
 pub(crate) fn run_command_request<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let _ = crate::action::execute(
+    report_outcome(crate::action::execute_outcome(
         crate::action::ExecutionRequest::Command(crate::action::ProcessCommand::new(
             program,
             args.into_iter()
@@ -435,15 +221,53 @@ where
                 .collect(),
         )),
         &crate::action::ExecutionTicket::confirmed(),
-    );
+    ));
 }
 
+// R3.1: shell counterpart of run_command_request.
 pub(crate) fn run_shell_request(command: &str) {
-    let _ = crate::action::execute(
+    report_outcome(crate::action::execute_outcome(
         crate::action::ExecutionRequest::Shell {
             command: crate::action::ShellCommand::new(command),
         },
         &crate::action::ExecutionTicket::confirmed(),
+    ));
+}
+
+/// R2.7: like `run_secondary_action_or_confirm`, but for secondary actions
+/// that leave the palette (Run, Open Containing Folder, Run in Terminal):
+/// the palette hides before the action runs, exactly as `run_action_or_confirm`
+/// does for Enter on a result row, so focus returns to the previous window.
+pub(crate) fn run_secondary_action_and_close(
+    window: &ApplicationWindow,
+    launcher: &Rc<RefCell<Zeshicast>>,
+    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
+    action: Action,
+    kind: SecondaryActionKind,
+) {
+    let risk = secondary_action_risk(&action, kind);
+    if !risk.requires_confirmation() {
+        finish_interaction(window, hold);
+        run_secondary_action(launcher, &action, kind);
+        return;
+    }
+
+    let title = format!("{}?", risk.label());
+    let detail = secondary_action_confirmation_detail(&action, kind);
+    let launcher = Rc::clone(launcher);
+    let hold = Rc::clone(hold);
+    let finish_window = window.clone();
+    let audited = action.clone();
+    crate::ui::confirm_action_panel(
+        window,
+        &audited,
+        &title,
+        &detail,
+        risk.confirm_label(),
+        move || {
+            finish_interaction(&finish_window, &hold);
+            run_secondary_action_confirmed(&launcher, &action, kind);
+        },
     );
 }
 
@@ -463,24 +287,61 @@ pub(crate) fn run_secondary_action_or_confirm<F>(
         return;
     }
 
-    let title = risk.label().to_string();
+    let title = format!("{}?", risk.label());
     let detail = secondary_action_confirmation_detail(&action, kind);
     let launcher = Rc::clone(launcher);
     let audited = action.clone();
-    crate::ui::confirm_action_panel(window, &audited, &title, &detail, move || {
-        run_secondary_action_confirmed(&launcher, &action, kind);
-        on_done();
-    });
+    crate::ui::confirm_action_panel(
+        window,
+        &audited,
+        &title,
+        &detail,
+        risk.confirm_label(),
+        move || {
+            run_secondary_action_confirmed(&launcher, &action, kind);
+            on_done();
+        },
+    );
 }
 
+// R3.1: the one place a run outcome becomes a toast. An Ok from an ordinary
+// action is silent (the action itself is the feedback); failures and refusals
+// are shown in the error style.
+pub(crate) fn report_outcome(outcome: crate::action::Outcome) {
+    match outcome {
+        crate::action::Outcome::Ok(_) => {}
+        crate::action::Outcome::Failed(reason) | crate::action::Outcome::Denied(reason) => {
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+        }
+    }
+}
+
+// R3.1: secondary-action counterpart of report_outcome.
+pub(crate) fn report_secondary_outcome(outcome: std::io::Result<crate::app::SecondaryOutcome>) {
+    match outcome {
+        Ok(crate::app::SecondaryOutcome::Ran(outcome)) => report_outcome(outcome),
+        Ok(crate::app::SecondaryOutcome::NeedsConfirmation(_)) => {}
+        Err(error) => {
+            crate::ui::show_toast_osd(
+                None,
+                crate::ui::ToastKind::Error,
+                &format!("Could not run the action: {error}"),
+            );
+        }
+    }
+}
+
+// R3.1: runs a secondary action and reports its outcome (used by the and_close
+// path that already hid the palette).
 pub(crate) fn run_secondary_action(
     launcher: &Rc<RefCell<Zeshicast>>,
     action: &Action,
     kind: SecondaryActionKind,
 ) {
-    if let Err(error) = launcher.borrow_mut().run_secondary_action(action, kind) {
-        eprintln!("failed to run secondary action: {error}");
-    }
+    let outcome = launcher
+        .borrow_mut()
+        .run_secondary_action_outcome(action, kind);
+    report_secondary_outcome(outcome);
 }
 
 fn run_secondary_action_confirmed(
@@ -488,12 +349,10 @@ fn run_secondary_action_confirmed(
     action: &Action,
     kind: SecondaryActionKind,
 ) {
-    if let Err(error) = launcher
+    let outcome = launcher
         .borrow_mut()
-        .run_secondary_action_confirmed(action, kind)
-    {
-        eprintln!("failed to run secondary action: {error}");
-    }
+        .run_secondary_action_confirmed_outcome(action, kind);
+    report_secondary_outcome(outcome);
 }
 
 fn secondary_action_confirmation_detail(action: &Action, kind: SecondaryActionKind) -> String {
@@ -560,33 +419,42 @@ pub(crate) fn paste_clipboard_row(
     } else {
         launcher.borrow_mut().paste_action(action)
     };
-    if outcome == crate::app::PasteOutcome::CopiedOnly {
-        crate::ui::show_toast_osd(None, "✓ Copied — install wtype to paste automatically");
+    match outcome {
+        crate::app::PasteOutcome::Pasted => {}
+        crate::app::PasteOutcome::CopiedOnly => {
+            crate::ui::show_toast_osd(
+                None,
+                crate::ui::ToastKind::Success,
+                "✓ Copied — install wtype to paste automatically",
+            );
+        }
+        crate::app::PasteOutcome::Failed(reason) => {
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+        }
     }
 }
 
-pub(crate) fn finish_interaction(
-    window: &ApplicationWindow,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-) {
-    if hold.borrow().is_some() {
-        window.hide();
-    } else {
-        window.close();
-    }
-}
-
-pub(crate) fn copy_selected(list: &ListBox, results: &Rc<RefCell<Vec<Action>>>) {
+pub(crate) fn copy_selected(list: &ListBox, results: &Rc<RefCell<Results>>) {
     if let Some(action) = selected_action(list, results) {
-        action.copy_value();
-        crate::ui::show_toast_osd(None, "✓ Copied to clipboard");
+        match action.copy_value() {
+            crate::action::Outcome::Ok(_) => {
+                crate::ui::show_toast_osd(
+                    None,
+                    crate::ui::ToastKind::Success,
+                    "✓ Copied to clipboard",
+                );
+            }
+            crate::action::Outcome::Failed(reason) | crate::action::Outcome::Denied(reason) => {
+                crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+            }
+        }
     }
 }
 
 pub(crate) fn run_secondary_for_selected(
     launcher: &Rc<RefCell<Zeshicast>>,
     list: &ListBox,
-    results: &Rc<RefCell<Vec<Action>>>,
+    results: &Rc<RefCell<Results>>,
     kind: SecondaryActionKind,
 ) {
     if let Some(action) = selected_action(list, results) {
@@ -599,8 +467,15 @@ pub(crate) fn run_secondary_for_selected(
             return;
         }
 
-        if let Err(error) = launcher.borrow_mut().run_secondary_action(&action, kind) {
-            eprintln!("failed to run secondary action: {error}");
+        let outcome = launcher
+            .borrow_mut()
+            .run_secondary_action_outcome(&action, kind);
+        if kind == SecondaryActionKind::CopyValue
+            && let Ok(crate::app::SecondaryOutcome::Ran(crate::action::Outcome::Ok(_))) = outcome
+        {
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "✓ Copied to clipboard");
+            return;
         }
+        report_secondary_outcome(outcome);
     }
 }

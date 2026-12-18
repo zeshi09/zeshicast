@@ -16,7 +16,7 @@ Zeshicast stores data under the current user's home directory.
 | `~/.config/zeshicast/extensions/*/extension.toml` | Local extension metadata, version, capabilities, and command/script file lists. |
 | `~/.config/zeshicast/extensions/*/` | Local extension command TOMLs and scripts referenced by extension manifests. |
 | `~/.config/zeshicast/quicklinks.txt` | User quicklinks. |
-| `~/.config/zeshicast/snippets.txt` | Snippets written before SQLite; imported once, then ignored and no longer written. |
+| `~/.config/zeshicast/snippets.txt` | Snippets written before SQLite; imported once, then ignored and no longer written. A migrated file is marked `*.migrated`. |
 | `~/.config/zeshicast/aliases.txt` | User aliases. |
 | `~/.config/zeshicast/pins.txt` | User pins. |
 | `~/.config/zeshicast/calc_history.json` | Recent calculator results. |
@@ -45,14 +45,37 @@ it: a notification says so. Restore the key, or start over with
 `zeshicast --reset-encrypted-data`, which deletes clipboard history,
 snippets and the key.
 
+A keyring that is only locked or not answering yet is reported as
+unavailable, not as a lost key: the data stays as it is, the message does
+not suggest `--reset-encrypted-data`, and the daemon retries (with a growing
+delay, and on the first show of the palette) until the key store answers,
+then loads the history and snippets. While the history is locked, neither
+rows nor cached images are pruned against it.
+
 `--export --include-history` puts the key into the archive next to the
 database, so the history restores on another machine; such an archive is as
 sensitive as the history itself. A safe export carries neither.
 
+The archive is written with `0600`, the database is snapshotted with
+`VACUUM INTO` (a consistent copy, not the live file), and `--include-secrets`
+does not change what the history filter exports: history still requires
+`--include-history`. A key kept in the keyring is pulled into the archive
+only with `--include-secrets`.
+
 Not encrypted: the image files under `~/.cache/zeshicast/clipboard/`, usage
 history, the file index, the extension permission log, and legacy files
-from before SQLite (`clipboard.txt`, `recent.txt`, `frequencies.txt`),
-which zeshicast reads once and never deletes; remove them by hand.
+from before SQLite (`clipboard.txt`, `recent.txt`, `frequencies.txt`,
+`snippets.txt`). A legacy file is imported once and then renamed to
+`<name>.migrated`; it is never read again, so clearing the history or
+deleting every snippet does not bring the old contents back. Remove the
+`*.migrated` files by hand when you no longer need them.
+
+Usage history stores a keyed HMAC (the database key) instead of the value
+for clipboard, snippet and calculator entries, so no clipboard text, snippet
+content or calculator result is kept there in plaintext; without a key it
+keeps only the category. Deleting a clipboard entry or clearing the history
+removes its usage rows, and private mode records no clipboard usage. The
+table is capped at 5000 rows (oldest dropped first).
 
 ## Clipboard History
 
@@ -146,9 +169,14 @@ machine.
 keys removed by default. Keys ending in `_api_key` or containing `secret`,
 `token`, or `password` are excluded.
 
-Use `zeshicast --export [file] --include-secrets` only when the destination is a
-trusted backup location. Import validates archive paths and rejects symlinks
-before replacing the config directory.
+`--include-history` exports clipboard/usage history (`zeshicast.db`,
+`calc_history.json`) and their key; `--include-secrets` exports secret-like
+preference values and a key kept in the keyring. Neither flag implies the
+other. Use them only when the destination is a trusted backup location. Import
+validates archive paths and rejects symlinks before replacing the config
+directory, keeps the replaced config as `.zeshicast-backup-*` (the newest
+three are kept), and restores the local history when the imported archive
+carried none.
 
 ## File Permissions
 

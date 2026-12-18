@@ -11,6 +11,10 @@ pub(crate) struct NamedValue {
     pub(crate) name: String,
     pub(crate) value: String,
     pub(crate) tags: Vec<String>,
+    /// Set for snippets stored in the database; quicklinks and legacy files
+    /// leave this None.
+    pub(crate) id: Option<i64>,
+    pub(crate) prefix: String,
 }
 
 impl NamedValue {
@@ -51,6 +55,8 @@ pub(crate) fn parse_named_value(line: &str) -> Option<NamedValue> {
         name: name.to_string(),
         value: value.trim().to_string(),
         tags,
+        id: None,
+        prefix: String::new(),
     })
 }
 
@@ -98,11 +104,13 @@ pub(crate) fn search_named_values(
                 ActionTarget::OpenUrl => tagged_subtitle(&value, &entry.tags),
                 ActionTarget::CopyText => tagged_subtitle(&clipboard_preview(&value), &entry.tags),
             };
-            Some(
-                Action::new(category, &entry.name, kind, score + 80)
-                    .with_subtitle(subtitle)
-                    .with_icon(icon_name),
-            )
+            let mut action = Action::new(category, &entry.name, kind, score + 80)
+                .with_subtitle(subtitle)
+                .with_icon(icon_name);
+            if category == "Snippet" {
+                action = action.with_snippet_origin(entry.id, entry.prefix.clone());
+            }
+            Some(action)
         })
         .collect()
 }

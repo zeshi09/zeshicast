@@ -9,6 +9,12 @@ ExecStart=@BIN@/zeshicast-gtk --daemon
 Restart=on-failure
 RestartSec=2
 
+# R1.2: applications launched from the palette are children of the daemon.
+# Without this, `systemctl --user restart zeshicast` or a daemon crash sends
+# SIGTERM to the whole cgroup and closes the user's windows. A per-application
+# transient scope (R5.1) will replace this stop-gap.
+KillMode=process
+
 # Hardening (P4.1, вариант B). Здесь мало намеренно: systemd применяет эти
 # директивы и к потомкам демона, а демон запускает приложения пользователя --
 # mount namespace, seccomp, W^X и границы capabilities наследуются через

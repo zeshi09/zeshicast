@@ -2,10 +2,13 @@
 // reach them, which is not the same as them being dead. Gating each one on
 // `gui` would scatter `#[cfg]` over a dozen modules; P5.5 tracks shrinking the
 // set instead.
+#[cfg(feature = "desktop")]
+pub(crate) mod app_hold;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub mod audio;
 #[cfg(feature = "gui")]
 pub mod audio_events;
+pub mod backup;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub mod battery;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -19,6 +22,7 @@ pub mod compositor;
 pub(crate) mod crypto;
 pub(crate) mod db_key;
 pub mod extension_protocol;
+pub(crate) mod http;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub mod local_ai;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]

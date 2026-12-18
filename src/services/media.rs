@@ -194,6 +194,11 @@ mod mpris {
             return Vec::new();
         };
 
+        players_from_reply(&reply)
+    }
+
+    /// The MPRIS names in a `ListNames` reply (`(as,)`).
+    fn players_from_reply(reply: &glib::Variant) -> Vec<String> {
         let names = reply.child_value(0);
         (0..names.n_children())
             .filter_map(|i| names.child_value(i).str().map(str::to_string))
@@ -259,17 +264,26 @@ mod mpris {
             match playback_status(conn, dest) {
                 Ok(status) => {
                     book.record(dest, false, now);
-                    if status.as_deref() == Some("Playing") {
+                    if consider(&mut fallback, dest, status.as_deref()) {
                         return Some(dest.clone());
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(dest.clone());
                     }
                 }
                 Err(error) => book.record(dest, is_timeout(&error), now),
             }
         }
         fallback
+    }
+
+    /// One step of the player choice: `true` when `dest` is Playing (the
+    /// search ends), otherwise remember the first player as the fallback.
+    fn consider(fallback: &mut Option<String>, dest: &str, status: Option<&str>) -> bool {
+        if status == Some("Playing") {
+            return true;
+        }
+        if fallback.is_none() {
+            *fallback = Some(dest.to_string());
+        }
+        false
     }
 
     /// Friendly player name: the `Identity` property, else the bus-name suffix.
@@ -361,7 +375,25 @@ mod mpris {
         }
     }
 
+    /// Send `control` to the active player without ever blocking a running
+    /// main loop. On the loop's own thread (the GTK UI) the whole chain
+    /// (ListNames, status probes, the call) runs as futures; elsewhere (a
+    /// worker, or the headless CLI, where no loop spins to drive a future)
+    /// the blocking path is the right one and costs no UI frame. The app is
+    /// held until the call went out (M2): without a daemon, closing the
+    /// palette would otherwise end the loop before the player is asked.
     pub fn control(control: MediaControl) {
+        if glib::MainContext::default().is_owner() {
+            crate::services::app_hold::spawn_held(
+                gio::Application::default(),
+                control_async(control),
+            );
+        } else {
+            control_blocking(control);
+        }
+    }
+
+    fn control_blocking(control: MediaControl) {
         let Some(conn) = session_bus() else { return };
         let players = list_players(&conn);
         let dest = {
@@ -377,7 +409,7 @@ mod mpris {
 
         let (method, params) = control_call(control);
 
-        let _ = conn.call_sync(
+        if let Err(error) = conn.call_sync(
             Some(&dest),
             OBJECT_PATH,
             PLAYER_IFACE,
@@ -387,7 +419,104 @@ mod mpris {
             gio::DBusCallFlags::NONE,
             CALL_TIMEOUT_MS,
             gio::Cancellable::NONE,
-        );
+        ) {
+            log::warn!("media: {method} on {dest} failed: {error}");
+        }
+    }
+
+    async fn control_async(control: MediaControl) {
+        let Ok(conn) = gio::bus_get_future(gio::BusType::Session).await else {
+            return;
+        };
+        let players = match conn
+            .call_future(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "ListNames",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+            )
+            .await
+        {
+            Ok(reply) => players_from_reply(&reply),
+            Err(error) => {
+                log::warn!("media: ListNames failed: {error}");
+                return;
+            }
+        };
+        let now = Instant::now();
+        if let Ok(mut book) = health_book().lock() {
+            book.retain(&players);
+        }
+        // The book is locked only around each lookup/record, never across an
+        // await, so a slow player cannot hold the poller's lock.
+        let mut fallback = None;
+        let mut chosen = None;
+        for dest in &players {
+            if !health_book()
+                .lock()
+                .is_ok_and(|book| book.should_query(dest, now))
+            {
+                continue;
+            }
+            let status = get_prop_async(&conn, dest, PLAYER_IFACE, "PlaybackStatus").await;
+            let timed_out = status.as_ref().err().is_some_and(is_timeout);
+            if let Ok(mut book) = health_book().lock() {
+                book.record(dest, timed_out, now);
+            }
+            if let Ok(status) = status {
+                let status = status.and_then(|value| value.str().map(str::to_string));
+                if consider(&mut fallback, dest, status.as_deref()) {
+                    chosen = Some(dest.clone());
+                    break;
+                }
+            }
+        }
+        let Some(dest) = chosen.or(fallback) else {
+            return;
+        };
+
+        let (method, params) = control_call(control);
+        if let Err(error) = conn
+            .call_future(
+                Some(&dest),
+                OBJECT_PATH,
+                PLAYER_IFACE,
+                method,
+                params.as_ref(),
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+            )
+            .await
+        {
+            log::warn!("media: {method} on {dest} failed: {error}");
+        }
+    }
+
+    async fn get_prop_async(
+        conn: &gio::DBusConnection,
+        dest: &str,
+        iface: &str,
+        prop: &str,
+    ) -> Result<Option<glib::Variant>, glib::Error> {
+        let params = (iface, prop).to_variant();
+        let reply = conn
+            .call_future(
+                Some(dest),
+                OBJECT_PATH,
+                PROPS_IFACE,
+                "Get",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+            )
+            .await?;
+        Ok(reply.child_value(0).as_variant())
     }
 
     /// The D-Bus method a control maps to, and its arguments. Split out so the
@@ -407,6 +536,33 @@ mod mpris {
         use super::*;
 
         #[test]
+        fn only_mpris_names_are_players() {
+            let reply = (vec![
+                "org.freedesktop.DBus",
+                "org.mpris.MediaPlayer2.mpv",
+                ":1.42",
+                "org.mpris.MediaPlayer2.spotify",
+            ],)
+                .to_variant();
+            assert_eq!(
+                players_from_reply(&reply),
+                [
+                    "org.mpris.MediaPlayer2.mpv",
+                    "org.mpris.MediaPlayer2.spotify"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_playing_player_beats_the_first_paused_one() {
+            let mut fallback = None;
+            assert!(!consider(&mut fallback, "a", Some("Paused")));
+            assert!(!consider(&mut fallback, "b", None));
+            assert_eq!(fallback.as_deref(), Some("a"), "first player is kept");
+            assert!(consider(&mut fallback, "c", Some("Playing")));
+        }
+
+        #[test]
         fn every_control_maps_to_the_mpris_method_it_claims() {
             assert_eq!(control_call(MediaControl::PlayPause).0, "PlayPause");
             assert_eq!(control_call(MediaControl::Next).0, "Next");
@@ -424,7 +580,7 @@ mod mpris {
         #[test]
         fn stuck_player_is_skipped_after_two_timeouts() {
             let mut book = HealthBook::default();
-            let now = Instant::now();
+            let now = crate::clock::origin();
             let player = "org.mpris.MediaPlayer2.stuck";
 
             assert!(book.should_query(player, now));
@@ -461,7 +617,7 @@ mod mpris {
         #[test]
         fn players_that_left_the_bus_are_forgotten() {
             let mut book = HealthBook::default();
-            let now = Instant::now();
+            let now = crate::clock::origin();
             book.record("gone", true, now);
             book.retain(&[]);
 

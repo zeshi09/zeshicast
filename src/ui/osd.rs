@@ -83,6 +83,7 @@ fn build_osd(app: &Application) -> Osd {
         .resizable(false)
         .build();
     window.add_css_class("osd-window");
+    keep_cached(&window, || LAYOUT_OSD.with(drop_cached));
     super::layer_shell::configure_osd(&window);
 
     let label = Label::new(None);
@@ -109,6 +110,59 @@ fn build_osd(app: &Application) -> Osd {
         revealer,
         generation: 0,
     }
+}
+
+/// Closing a cached OSD must hide it, not destroy it: the thread-local cache
+/// keeps pointing at the window and the next show would resurrect a dead
+/// widget (G5). If the window is destroyed anyway (the application quitting,
+/// `destroy_cached_windows`), `reset` empties the cache so the next show
+/// builds a fresh one.
+fn keep_cached(window: &Window, reset: impl Fn() + 'static) {
+    window.connect_close_request(|window| {
+        window.set_visible(false);
+        glib::Propagation::Stop
+    });
+    window.connect_destroy(move |_| reset());
+}
+
+/// Empty a cache slot. `try_borrow_mut`: a destroy that arrives while the slot
+/// is borrowed (a show in progress) leaves the stale entry for the next
+/// `destroy_cached_windows`/show to replace instead of panicking.
+fn drop_cached<T>(cell: &RefCell<Option<T>>) {
+    if let Ok(mut slot) = cell.try_borrow_mut() {
+        slot.take();
+    }
+}
+
+/// Non-daemon mode: when the launcher is gone nothing else should keep the
+/// process alive, and the cached OSD windows are registered with the
+/// application (G6). Destroy them so GTK can exit.
+pub fn destroy_cached_windows() {
+    fn destroy<T>(cell: &RefCell<Option<T>>, window: impl Fn(&T) -> Window) {
+        let taken = cell.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+        if let Some(osd) = taken {
+            window(&osd).destroy();
+        }
+    }
+    LAYOUT_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
+    LEVEL_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
+    TOAST_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
+    NOTIFICATION_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
+}
+
+/// How long a `--volume`/`--brightness` process that is the whole app lingers
+/// after its last key press: the level OSD's dwell plus its fade.
+const KEY_PRESS_LINGER: Duration = Duration::from_millis(LEVEL_VISIBLE_MS + 800);
+
+/// When a process without a daemon may leave: [`KEY_PRESS_LINGER`] after the
+/// *last* key press, so holding the key down does not cut the OSD short.
+pub fn exit_deadline(last_press: std::time::Instant) -> std::time::Instant {
+    last_press + KEY_PRESS_LINGER
+}
+
+/// Whether the exit timer that just fired is the one for the last press.
+pub fn exit_is_due(deadline: std::time::Instant, now: std::time::Instant) -> bool {
+    now >= deadline
 }
 
 // ── Level OSD (volume, microphone, brightness) ───────────────────────────────
@@ -265,7 +319,17 @@ thread_local! {
 /// Whether a level reported by the watcher is new to the user: not the one
 /// a volume key showed a moment ago.
 pub(crate) fn is_new_level(last: Option<(Level, std::time::Instant)>, level: Level) -> bool {
-    !matches!(last, Some((shown, at)) if shown == level && at.elapsed() < Duration::from_millis(1500))
+    is_new_level_at(last, level, std::time::Instant::now())
+}
+
+/// [`is_new_level`] with the time passed in.
+fn is_new_level_at(
+    last: Option<(Level, std::time::Instant)>,
+    level: Level,
+    now: std::time::Instant,
+) -> bool {
+    !matches!(last, Some((shown, at)) if shown == level
+        && now.saturating_duration_since(at) < Duration::from_millis(1500))
 }
 
 /// A level that changed outside zeshicast (pavucontrol, a headset button,
@@ -314,6 +378,53 @@ pub fn install_audio_watcher() {
         .ok();
 }
 
+/// Latest-wins bookkeeping for key-press bursts: every press takes a
+/// generation, and only the newest one may reconcile the OSD, so a slow
+/// earlier read-back cannot overwrite a later level.
+#[derive(Default)]
+struct RequestGeneration(std::cell::Cell<u64>);
+
+impl RequestGeneration {
+    fn begin(&self) -> u64 {
+        let next = self.0.get().wrapping_add(1);
+        self.0.set(next);
+        next
+    }
+
+    fn is_latest(&self, generation: u64) -> bool {
+        self.0.get() == generation
+    }
+}
+
+thread_local! {
+    static VOLUME_REQUESTS: RequestGeneration = RequestGeneration::default();
+    static BRIGHTNESS_REQUESTS: RequestGeneration = RequestGeneration::default();
+    /// The percent the newest `SetBrightness` is aiming for, until it lands.
+    static PENDING_BRIGHTNESS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turn a relative brightness request into an absolute one based on `base`
+/// (the last requested percent, else the current one), so a burst of key
+/// presses steps from where the previous press is heading instead of from a
+/// sysfs value that has not been written yet. Returns the request to send and
+/// the percent it aims for.
+pub(crate) fn resolve_brightness(
+    base: Option<u8>,
+    request: crate::services::brightness::BrightnessRequest,
+) -> (crate::services::brightness::BrightnessRequest, Option<u8>) {
+    use crate::services::brightness::{BrightnessRequest, MIN_PERCENT};
+    let Some(base) = base else {
+        return (request, None);
+    };
+    let percent = match request {
+        BrightnessRequest::Up(step) => i32::from(base) + i32::from(step),
+        BrightnessRequest::Down(step) => i32::from(base) - i32::from(step),
+        BrightnessRequest::Set(value) => i32::from(value),
+    }
+    .clamp(i32::from(MIN_PERCENT), 100) as u8;
+    (BrightnessRequest::Set(percent), Some(percent))
+}
+
 /// `--brightness …` (B2): change the laptop backlight through logind and
 /// show the new level. Without a backlight (a desktop) say so once per
 /// press instead of doing nothing.
@@ -321,20 +432,41 @@ pub fn change_brightness(
     app: &Application,
     request: crate::services::brightness::BrightnessRequest,
 ) {
-    match crate::services::brightness::apply(request) {
-        Ok(backlight) => show_level_osd(
-            Some(app),
-            Level {
-                kind: LevelKind::Brightness,
-                percent: u16::from(backlight.percent()),
-                muted: false,
-            },
-        ),
-        Err(reason) => {
-            log::warn!("brightness: {reason}");
-            show_toast_osd(Some(app), &format!("Brightness: {reason}"));
+    let app = app.clone();
+    let generation = BRIGHTNESS_REQUESTS.with(RequestGeneration::begin);
+    let base = PENDING_BRIGHTNESS.with(std::cell::Cell::get).or_else(|| {
+        crate::services::brightness::find_backlight(std::path::Path::new("/sys/class/backlight"))
+            .map(|backlight| backlight.percent())
+    });
+    let (request, aimed) = resolve_brightness(base, request);
+    PENDING_BRIGHTNESS.with(|pending| pending.set(aimed));
+    // logind answers asynchronously; the OSD follows from the callback.
+    crate::services::brightness::apply(request, move |result| {
+        let latest = BRIGHTNESS_REQUESTS.with(|requests| requests.is_latest(generation));
+        if latest {
+            // The write landed (or failed): sysfs is the truth again.
+            PENDING_BRIGHTNESS.with(|pending| pending.set(None));
         }
-    }
+        match result {
+            Ok(_) if !latest => {}
+            Ok(backlight) => show_level_osd(
+                Some(&app),
+                Level {
+                    kind: LevelKind::Brightness,
+                    percent: u16::from(backlight.percent()),
+                    muted: false,
+                },
+            ),
+            Err(reason) => {
+                log::warn!("brightness: {reason}");
+                show_toast_osd(
+                    Some(&app),
+                    ToastKind::Error,
+                    &format!("Brightness: {reason}"),
+                );
+            }
+        }
+    });
 }
 
 /// Watch the backlight on a thread (B1): a change the firmware keys or
@@ -356,33 +488,82 @@ pub fn install_brightness_watcher() {
         .ok();
 }
 
-/// `--volume …` / `--mic-mute` (O2): change the level with `wpctl` and show
-/// the result at once, without waiting for the poller.
-pub fn change_volume(app: &Application, request: crate::services::audio::VolumeRequest) {
-    use crate::services::audio::{DEFAULT_VOLUME_MAX, VolumeRequest, apply_volume_request};
-    let max = crate::config::load_global_preferences(
-        &crate::config::home_dir().join(".config/zeshicast"),
-    )
-    .get("volume_max")
-    .and_then(|value| value.trim().parse::<u8>().ok())
-    .unwrap_or(DEFAULT_VOLUME_MAX);
-    let Some(device) = apply_volume_request(request, max) else {
-        log::warn!("wpctl could not apply {request:?}");
-        return;
-    };
+/// The level the OSD should show at once for `request`, from the cached
+/// audio snapshot; `None` when nothing is cached yet (a one-shot process).
+pub(crate) fn predicted_level(
+    request: crate::services::audio::VolumeRequest,
+    cached: &crate::services::audio::AudioSnapshot,
+    max: u8,
+) -> Option<Level> {
+    let device = request.predict(request.device_in(cached)?, max);
+    Some(device_level(request, &device))
+}
+
+fn device_level(
+    request: crate::services::audio::VolumeRequest,
+    device: &crate::services::audio::AudioDeviceSnapshot,
+) -> Level {
     let kind = match request {
-        VolumeRequest::ToggleMicMute => LevelKind::Microphone,
+        crate::services::audio::VolumeRequest::ToggleMicMute => LevelKind::Microphone,
         _ => LevelKind::Volume,
     };
-    show_level_osd(
-        Some(app),
-        Level {
-            kind,
-            percent: u16::from(device.volume_percent),
-            muted: device.muted,
+    Level {
+        kind,
+        percent: u16::from(device.volume_percent),
+        muted: device.muted,
+    }
+}
+
+/// The level to show once `wpctl` has answered: the real one when the
+/// prediction was not shown or was wrong, nothing when it already matches.
+pub(crate) fn reconcile_level(shown: Option<Level>, actual: Level) -> Option<Level> {
+    (shown != Some(actual)).then_some(actual)
+}
+
+/// `--volume …` / `--mic-mute` (O2): the OSD shows the predicted level at
+/// once; `wpctl` runs on a worker (a stuck WirePlumber must not freeze the
+/// loop) and its answer corrects the OSD if the guess was off (R4.3).
+pub fn change_volume(app: &Application, request: crate::services::audio::VolumeRequest) {
+    use crate::services::audio::{
+        DEFAULT_VOLUME_MAX, apply_volume_request, cached_volume_max, remember_volume_max,
+        volume_max_from_preferences,
+    };
+    let guess_max = cached_volume_max().unwrap_or(DEFAULT_VOLUME_MAX);
+    let shown = predicted_level(
+        request,
+        &crate::services::poll_cache::cached_audio_snapshot(),
+        guess_max,
+    );
+    if let Some(level) = shown {
+        show_level_osd(Some(app), level);
+    }
+    let app = app.clone();
+    let generation = VOLUME_REQUESTS.with(RequestGeneration::begin);
+    super::worker::spawn_blocking_then(
+        move || {
+            // Read fresh here, off the main thread: a preferences change
+            // applies to the very next key press.
+            let max = volume_max_from_preferences(&crate::config::load_global_preferences(
+                &crate::config::home_dir().join(".config/zeshicast"),
+            ));
+            remember_volume_max(max);
+            apply_volume_request(request, max)
+        },
+        move |result| {
+            let Some(device) = result else {
+                log::warn!("wpctl could not apply {request:?}");
+                show_toast_osd(Some(&app), ToastKind::Error, "Could not change the volume");
+                return;
+            };
+            // An older press answering after a newer one must not move the OSD
+            // back: only the latest request reconciles.
+            let latest = VOLUME_REQUESTS.with(|requests| requests.is_latest(generation));
+            if latest && let Some(level) = reconcile_level(shown, device_level(request, &device)) {
+                show_level_osd(Some(&app), level);
+            }
+            crate::services::poll_cache::refresh_now();
         },
     );
-    crate::services::poll_cache::refresh_now();
 }
 
 fn build_level_osd(app: &Application) -> LevelOsd {
@@ -392,6 +573,7 @@ fn build_level_osd(app: &Application) -> LevelOsd {
         .resizable(false)
         .build();
     window.add_css_class("osd-window");
+    keep_cached(&window, || LEVEL_OSD.with(drop_cached));
     super::layer_shell::configure_level_osd(&window);
 
     let icon = gtk::Image::from_icon_name("audio-volume-medium-symbolic");
@@ -509,11 +691,39 @@ struct ToastOsd {
     generation: u64,
 }
 
+/// R3.1: how a toast reads at a glance: neutral information, a success, or an
+/// error (the last one is drawn in `@ac_red`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Neutral,
+    Success,
+    Error,
+}
+
+/// R3.1: how long a toast stays fully shown: 1.2 s plus 50 ms per character,
+/// capped at 5 s, so a longer message is readable without a wall of text
+/// hanging around.
+pub(crate) fn toast_duration_ms(text: &str) -> u64 {
+    (1200 + 50 * text.chars().count() as u64).min(5000)
+}
+
 thread_local! {
     static TOAST_OSD: RefCell<Option<ToastOsd>> = const { RefCell::new(None) };
 }
 
-pub fn show_toast_osd(app: Option<&Application>, message: &str) {
+/// R3.1: show a toast with a kind; a default duration derived from its length.
+pub fn show_toast_osd(app: Option<&Application>, kind: ToastKind, message: &str) {
+    show_toast_for(app, kind, message, None);
+}
+
+/// R3.1: like [`show_toast_osd`], with a fixed duration (e.g. 5 s for a toast
+/// that offers Ctrl+Z undo).
+pub fn show_toast_for(
+    app: Option<&Application>,
+    kind: ToastKind,
+    message: &str,
+    duration_ms: Option<u64>,
+) {
     let message = message.trim();
     if message.is_empty() {
         return;
@@ -525,17 +735,25 @@ pub fn show_toast_osd(app: Option<&Application>, message: &str) {
         return;
     };
 
+    let visible_ms = duration_ms.unwrap_or_else(|| toast_duration_ms(message));
     let generation = TOAST_OSD.with(|cell| {
         let mut slot = cell.borrow_mut();
         let osd = slot.get_or_insert_with(|| build_toast_osd(&app));
         osd.generation = osd.generation.wrapping_add(1);
         osd.label.set_text(message);
+        osd.label.remove_css_class("success");
+        osd.label.remove_css_class("error");
+        match kind {
+            ToastKind::Neutral => {}
+            ToastKind::Success => osd.label.add_css_class("success"),
+            ToastKind::Error => osd.label.add_css_class("error"),
+        }
         osd.window.set_visible(true);
         osd.revealer.set_reveal_child(true);
         osd.generation
     });
 
-    glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+    glib::timeout_add_local_once(Duration::from_millis(visible_ms), move || {
         let still_current = TOAST_OSD.with(|cell| {
             if let Some(osd) = cell.borrow().as_ref()
                 && osd.generation == generation
@@ -567,10 +785,13 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
         .resizable(false)
         .build();
     window.add_css_class("osd-window");
+    keep_cached(&window, || TOAST_OSD.with(drop_cached));
     super::layer_shell::configure_osd(&window);
 
     let label = Label::new(None);
     label.add_css_class("osd-toast-label");
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_max_width_chars(48);
 
     let pill = GtkBox::new(Orientation::Horizontal, 0);
     pill.add_css_class("osd-toast-pill");
@@ -600,13 +821,41 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
 struct NotificationOsd {
     window: Window,
     revealer: Revealer,
+    card: GtkBox,
     icon_box: GtkBox,
     app_label: Label,
     summary_label: Label,
     body_label: Label,
+    overflow_label: Label,
     generation: u64,
     is_hovered: std::rc::Rc<std::cell::Cell<bool>>,
+    /// R3.7: the notification currently on screen (0 = none).
+    current_id: u32,
+    /// R3.7: a `timeout 0` notification never auto-dismisses; hover/leave must
+    /// not start a timer for it.
+    sticky: bool,
+    /// R3.7: what is stacked behind the visible card, newest last.
+    stack: Vec<NotificationToast>,
+    /// R3.7: how many more arrived after the stack was full (the `+N` badge).
+    overflow: u32,
 }
+
+/// R3.7: one notification on its way to the toast. The same shape is used for
+/// the card on screen and for the ones waiting behind it.
+#[derive(Clone)]
+pub struct NotificationToast {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub app_icon: String,
+    pub expire_timeout_ms: i32,
+    pub critical: bool,
+}
+
+/// R3.7: how many notification toasts can stack; more are counted in a `+N`
+/// badge on the visible card.
+const MAX_NOTIFICATION_STACK: usize = 3;
 
 thread_local! {
     static NOTIFICATION_OSD: RefCell<Option<NotificationOsd>> = const { RefCell::new(None) };
@@ -622,80 +871,211 @@ pub fn show_notification_osd(
     app_icon: &str,
     expire_timeout_ms: i32,
 ) {
+    show_notification_toast(
+        app,
+        NotificationToast {
+            id: 0,
+            app_name: app_name.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            app_icon: app_icon.to_string(),
+            expire_timeout_ms,
+            critical: false,
+        },
+    );
+}
+
+/// R3.7: show a notification with its server id and urgency. A replacement of
+/// the notification already on screen updates the same card; every other new
+/// one waits its turn (up to [`MAX_NOTIFICATION_STACK`] on screen at once, the
+/// rest counted in a `+N` badge).
+pub fn show_notification_toast(app: Option<&Application>, entry: NotificationToast) {
     let default_app = gio::Application::default().and_then(|a| a.downcast::<Application>().ok());
     let app = app.or(default_app.as_ref());
+    let id = entry.id;
+    let expire_timeout_ms = entry.expire_timeout_ms;
 
+    let decision = NOTIFICATION_OSD.with(|cell| -> Option<(u64, Option<u64>)> {
+        let mut slot = cell.borrow_mut();
+        let osd = slot.get_or_insert_with(|| build_notification_osd(app));
+        if osd.revealer.reveals_child() {
+            if id != 0 && osd.current_id == id {
+                let generation = present_notification_entry(osd, &entry);
+                return Some((generation, notification_dwell_ms(expire_timeout_ms)));
+            }
+            if id != 0
+                && let Some(position) = osd.stack.iter().position(|waiting| waiting.id == id)
+            {
+                osd.stack[position] = entry;
+                update_badge(osd);
+                return None;
+            }
+            if osd.stack.len() < MAX_NOTIFICATION_STACK - 1 {
+                osd.stack.push(entry);
+            } else {
+                osd.overflow = osd.overflow.saturating_add(1);
+            }
+            update_badge(osd);
+            return None;
+        }
+        let generation = present_notification_entry(osd, &entry);
+        Some((generation, notification_dwell_ms(expire_timeout_ms)))
+    });
+    if let Some((generation, dwell_ms)) = decision {
+        schedule_dismiss(generation, dwell_ms);
+    }
+}
+
+/// R3.7: the badge on the visible card: how many notifications wait behind it.
+fn notification_badge(waiting: usize, overflow: u32) -> Option<String> {
+    let total = waiting as u32 + overflow;
+    (total > 0).then(|| format!("+{total}"))
+}
+
+fn notification_dwell_ms(expire_timeout_ms: i32) -> Option<u64> {
     // freedesktop: 0 means "the notification never expires on its own" (the
     // server would be free to choose a timeout); a negative value means the
     // server decides. Used to treat 0 as 8 s, which silently dismissed
     // notifications the sender asked to keep.
-    let dwell_ms = match expire_timeout_ms {
+    match expire_timeout_ms {
         ms if ms > 0 => Some((ms as u64).clamp(1500, 30_000)),
         0 => None,
         _ => Some(4_500),
+    }
+}
+
+fn update_badge(osd: &mut NotificationOsd) {
+    match notification_badge(osd.stack.len(), osd.overflow) {
+        Some(text) => {
+            osd.overflow_label.set_text(&text);
+            osd.overflow_label.set_visible(true);
+        }
+        None => osd.overflow_label.set_visible(false),
+    }
+}
+
+fn present_notification_entry(osd: &mut NotificationOsd, entry: &NotificationToast) -> u64 {
+    osd.generation = osd.generation.wrapping_add(1);
+    osd.current_id = entry.id;
+    osd.sticky = entry.expire_timeout_ms == 0;
+
+    let app_display = if entry.app_name.trim().is_empty() {
+        "Notification"
+    } else {
+        entry.app_name.trim()
     };
+    osd.app_label.set_text(app_display);
 
-    let generation = NOTIFICATION_OSD.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let osd = slot.get_or_insert_with(|| build_notification_osd(app));
-        osd.generation = osd.generation.wrapping_add(1);
+    let summary_trimmed = entry.summary.trim();
+    osd.summary_label.set_text(summary_trimmed);
+    osd.summary_label.set_visible(!summary_trimmed.is_empty());
 
-        let app_display = if app_name.trim().is_empty() {
-            "Notification"
-        } else {
-            app_name.trim()
-        };
-        osd.app_label.set_text(app_display);
+    let body_trimmed = entry.body.trim();
+    osd.body_label.set_text(body_trimmed);
+    osd.body_label.set_visible(!body_trimmed.is_empty());
 
-        let summary_trimmed = summary.trim();
-        osd.summary_label.set_text(summary_trimmed);
-        osd.summary_label.set_visible(!summary_trimmed.is_empty());
+    if entry.critical {
+        osd.card.add_css_class("critical");
+    } else {
+        osd.card.remove_css_class("critical");
+    }
+    update_badge(osd);
 
-        let body_trimmed = body.trim();
-        osd.body_label.set_text(body_trimmed);
-        osd.body_label.set_visible(!body_trimmed.is_empty());
-
-        // The toast's own counter, after this show() bumped it.
-        let toast_generation = osd.generation;
-        update_icon(&osd.icon_box, app_name, app_icon, move || {
-            is_current_notification_generation(toast_generation)
-        });
-
-        osd.window.set_visible(true);
-        osd.revealer.set_reveal_child(true);
-        osd.generation
+    // The toast's own counter, after this show() bumped it.
+    let toast_generation = osd.generation;
+    update_icon(&osd.icon_box, &entry.app_name, &entry.app_icon, move || {
+        is_current_notification_generation(toast_generation)
     });
 
-    schedule_dismiss(generation, dwell_ms);
+    osd.window.set_visible(true);
+    osd.revealer.set_reveal_child(true);
+    osd.generation
+}
+
+fn fade_out(osd: &mut NotificationOsd) -> u64 {
+    osd.generation = osd.generation.wrapping_add(1);
+    osd.revealer.set_reveal_child(false);
+    osd.is_hovered.set(false);
+    osd.sticky = false;
+    osd.current_id = 0;
+    osd.generation
+}
+
+fn advance_notification(osd: &mut NotificationOsd) -> Option<(u64, Option<u64>)> {
+    if osd.stack.is_empty() {
+        osd.overflow = 0;
+        update_badge(osd);
+        osd.window.set_visible(false);
+        return None;
+    }
+    let next = osd.stack.remove(0);
+    let generation = present_notification_entry(osd, &next);
+    Some((generation, notification_dwell_ms(next.expire_timeout_ms)))
+}
+
+/// R3.7: tell the server a visible notification was closed (expired, dismissed
+/// by the user) and move on to the next waiting one.
+fn close_visible_notification(reason: Option<crate::services::notifications::CloseReason>) {
+    let visible = NOTIFICATION_OSD.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let osd = slot.as_mut()?;
+        if !osd.revealer.reveals_child() {
+            return None;
+        }
+        let id = osd.current_id;
+        let generation = fade_out(osd);
+        Some((id, generation))
+    });
+    let Some((id, generation)) = visible else {
+        return;
+    };
+    if let Some(reason) = reason {
+        crate::services::notifications::notify_notification_closed(id, reason);
+        crate::services::notifications::drop_transient(id);
+    }
+    glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
+        let next = NOTIFICATION_OSD.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let osd = slot.as_mut()?;
+            if osd.generation != generation {
+                return None;
+            }
+            advance_notification(osd)
+        });
+        if let Some((next_generation, dwell_ms)) = next {
+            schedule_dismiss(next_generation, dwell_ms);
+        }
+    });
 }
 
 /// Dismiss the currently displayed notification toast with a smooth crossfade.
+/// The user closing the toast counts as dismissed (reason 2).
 pub fn dismiss_notification_osd() {
-    let generation = NOTIFICATION_OSD.with(|cell| {
-        if let Some(osd) = cell.borrow_mut().as_mut() {
-            if !osd.revealer.reveals_child() {
-                return 0;
-            }
-            osd.generation = osd.generation.wrapping_add(1);
-            osd.revealer.set_reveal_child(false);
-            osd.is_hovered.set(false);
-            osd.generation
-        } else {
-            0
+    close_visible_notification(Some(crate::services::notifications::CloseReason::Dismissed));
+}
+
+/// R3.7: hide the toast of notification `id` only: a `CloseNotification` for
+/// another id (or another sender's notification) must leave the card alone.
+/// The close signal was already sent by the store.
+pub fn hide_notification_toast(id: u32) {
+    let on_screen = NOTIFICATION_OSD.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|osd| osd.revealer.reveals_child() && osd.current_id == id)
+    });
+    if on_screen {
+        close_visible_notification(None);
+        return;
+    }
+    NOTIFICATION_OSD.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(osd) = slot.as_mut()
+            && let Some(position) = osd.stack.iter().position(|waiting| waiting.id == id)
+        {
+            osd.stack.remove(position);
+            update_badge(osd);
         }
     });
-
-    if generation > 0 {
-        glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
-            NOTIFICATION_OSD.with(|cell| {
-                if let Some(osd) = cell.borrow().as_ref()
-                    && osd.generation == generation
-                {
-                    osd.window.set_visible(false);
-                }
-            });
-        });
-    }
 }
 
 fn schedule_dismiss(generation: u64, delay_ms: Option<u64>) {
@@ -717,23 +1097,7 @@ fn schedule_dismiss(generation: u64, delay_ms: Option<u64>) {
             return;
         }
 
-        NOTIFICATION_OSD.with(|cell| {
-            if let Some(osd) = cell.borrow().as_ref()
-                && osd.generation == generation
-            {
-                osd.revealer.set_reveal_child(false);
-            }
-        });
-
-        glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
-            NOTIFICATION_OSD.with(|cell| {
-                if let Some(osd) = cell.borrow().as_ref()
-                    && osd.generation == generation
-                {
-                    osd.window.set_visible(false);
-                }
-            });
-        });
+        close_visible_notification(Some(crate::services::notifications::CloseReason::Expired));
     });
 }
 
@@ -870,6 +1234,47 @@ fn update_icon(
     icon_box.append(&letter);
 }
 
+/// The card's box as an integer rectangle that covers it fully.
+pub(crate) fn input_rect(x: f32, y: f32, width: f32, height: f32) -> (i32, i32, i32, i32) {
+    let left = x.floor() as i32;
+    let top = y.floor() as i32;
+    let right = (x + width).ceil() as i32;
+    let bottom = (y + height).ceil() as i32;
+    (left, top, (right - left).max(0), (bottom - top).max(0))
+}
+
+/// The card's CSS margin and shadow are transparent but still part of the
+/// window: without an input region they swallow clicks meant for what is
+/// underneath. Restrict input to the card, re-applied after every layout.
+fn keep_input_on_card(window: &Window, card: &GtkBox) {
+    fn apply(window: &Window, card: &GtkBox) {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let Some(bounds) = card.compute_bounds(window) else {
+            return;
+        };
+        let (x, y, w, h) = input_rect(bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        let region =
+            gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(x, y, w, h));
+        surface.set_input_region(Some(&region));
+    }
+    let card = card.clone();
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let window = window.clone();
+        let card = card.clone();
+        surface.connect_layout(move |_, _, _| {
+            // After the layout pass, so the card's allocation is current.
+            let window = window.clone();
+            let card = card.clone();
+            glib::idle_add_local_once(move || apply(&window, &card));
+        });
+    });
+}
+
 fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
     let mut builder = Window::builder().decorated(false).resizable(false);
     if let Some(app) = app {
@@ -878,6 +1283,7 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
     let window = builder.build();
     window.set_default_size(1, 1);
     window.add_css_class("osd-window");
+    keep_cached(&window, || NOTIFICATION_OSD.with(drop_cached));
     super::layer_shell::configure_notification(&window);
 
     let card = GtkBox::new(Orientation::Horizontal, 12);
@@ -909,6 +1315,7 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
         .halign(Align::End)
         .build();
     close_btn.add_css_class("osd-notification-close");
+    crate::ui::a11y::name(&close_btn, "Dismiss notification", None);
     close_btn.connect_clicked(|_| {
         dismiss_notification_osd();
     });
@@ -917,12 +1324,20 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
     header_row.append(&close_btn);
     text_col.append(&header_row);
 
+    let title_row = GtkBox::new(Orientation::Horizontal, 6);
     let summary_label = Label::new(None);
     summary_label.add_css_class("osd-notification-title");
     summary_label.set_xalign(0.0);
+    summary_label.set_hexpand(true);
     summary_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     summary_label.set_max_width_chars(38);
-    text_col.append(&summary_label);
+    let overflow_label = Label::new(None);
+    overflow_label.add_css_class("osd-notification-badge");
+    overflow_label.set_valign(Align::Center);
+    overflow_label.set_visible(false);
+    title_row.append(&summary_label);
+    title_row.append(&overflow_label);
+    text_col.append(&title_row);
 
     let body_label = Label::new(None);
     body_label.add_css_class("osd-notification-body");
@@ -954,10 +1369,17 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
         let is_hovered = is_hovered.clone();
         motion.connect_leave(move |_| {
             is_hovered.set(false);
-            let current_generation = NOTIFICATION_OSD
-                .with(|cell| cell.borrow().as_ref().map(|o| o.generation).unwrap_or(0));
-            if current_generation > 0 {
-                schedule_dismiss(current_generation, Some(1800));
+            // R3.7: a `timeout 0` notification never auto-dismisses, so leaving
+            // it must not start a timer — only a normal one resumes its dwell.
+            let current = NOTIFICATION_OSD.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .filter(|o| !o.sticky)
+                    .map(|o| o.generation)
+                    .unwrap_or(0)
+            });
+            if current > 0 {
+                schedule_dismiss(current, Some(1800));
             }
         });
     }
@@ -973,22 +1395,102 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
     revealer.set_valign(Align::Start);
 
     window.set_child(Some(&revealer));
+    keep_input_on_card(&window, &card);
 
     NotificationOsd {
         window,
         revealer,
+        card,
         icon_box,
         app_label,
         summary_label,
         body_label,
+        overflow_label,
         generation: 0,
         is_hovered,
+        current_id: 0,
+        sticky: false,
+        stack: Vec::new(),
+        overflow: 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_request_may_reconcile() {
+        let requests = RequestGeneration::default();
+        let first = requests.begin();
+        let second = requests.begin();
+        assert!(!requests.is_latest(first));
+        assert!(requests.is_latest(second));
+    }
+
+    #[test]
+    fn a_brightness_burst_steps_from_the_last_requested_value() {
+        use crate::services::brightness::BrightnessRequest::{Down, Set, Up};
+        // sysfs still says 50 while two presses are in flight.
+        let (first, aimed) = resolve_brightness(Some(50), Up(10));
+        assert_eq!((first, aimed), (Set(60), Some(60)));
+        let (second, aimed) = resolve_brightness(aimed, Up(10));
+        assert_eq!((second, aimed), (Set(70), Some(70)));
+        // Bounds hold, and no base leaves the request as it was.
+        assert_eq!(resolve_brightness(Some(3), Down(10)).0, Set(1));
+        assert_eq!(resolve_brightness(Some(95), Up(10)).0, Set(100));
+        assert_eq!(resolve_brightness(None, Up(10)), (Up(10), None));
+    }
+
+    #[test]
+    fn the_input_region_covers_the_card_exactly_and_never_goes_negative() {
+        assert_eq!(input_rect(40.0, 40.0, 320.5, 80.2), (40, 40, 321, 81));
+        assert_eq!(input_rect(40.4, 40.0, 100.0, 50.0), (40, 40, 101, 50));
+        assert_eq!(input_rect(0.0, 0.0, -5.0, 0.0), (0, 0, 0, 0));
+    }
+    use crate::services::audio::{AudioDeviceSnapshot, AudioSnapshot, VolumeRequest};
+
+    fn cached(volume_percent: u8, muted: bool) -> AudioSnapshot {
+        AudioSnapshot {
+            output: Some(AudioDeviceSnapshot {
+                name: None,
+                volume_percent,
+                muted,
+            }),
+            ..AudioSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn the_osd_shows_the_target_volume_before_wpctl_answers() {
+        assert_eq!(
+            predicted_level(VolumeRequest::Up(5), &cached(40, false), 100),
+            Some(volume(45, false))
+        );
+        assert_eq!(
+            predicted_level(VolumeRequest::ToggleMute, &cached(40, false), 100),
+            Some(volume(40, true))
+        );
+        assert_eq!(
+            predicted_level(VolumeRequest::Up(5), &AudioSnapshot::default(), 100),
+            None,
+            "nothing cached: wait for the reply instead of guessing"
+        );
+    }
+
+    #[test]
+    fn the_reply_corrects_the_osd_only_when_the_guess_was_off() {
+        let guess = Some(volume(45, false));
+        assert_eq!(reconcile_level(guess, volume(45, false)), None);
+        assert_eq!(
+            reconcile_level(guess, volume(44, false)),
+            Some(volume(44, false))
+        );
+        assert_eq!(
+            reconcile_level(None, volume(44, false)),
+            Some(volume(44, false))
+        );
+    }
 
     fn volume(percent: u16, muted: bool) -> Level {
         Level {
@@ -999,21 +1501,28 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_stays_longer_for_longer_text_and_never_more_than_five_seconds() {
+        assert_eq!(toast_duration_ms("short"), 1450);
+        assert_eq!(toast_duration_ms("x".repeat(10).as_str()), 1700);
+        assert_eq!(toast_duration_ms("x".repeat(200).as_str()), 5000);
+    }
+
+    #[test]
     fn a_level_a_key_just_showed_is_not_shown_again() {
         let level = volume(45, false);
-        let now = std::time::Instant::now();
-        assert!(is_new_level(None, level));
+        let now = crate::clock::origin() + Duration::from_secs(10);
+        assert!(is_new_level_at(None, level, now));
         assert!(
-            !is_new_level(Some((level, now)), level),
+            !is_new_level_at(Some((level, now)), level, now),
             "the echo of our own change"
         );
         assert!(
-            is_new_level(Some((level, now)), volume(50, false)),
+            is_new_level_at(Some((level, now)), volume(50, false), now),
             "a different level"
         );
         let long_ago = now - Duration::from_secs(5);
         assert!(
-            is_new_level(Some((level, long_ago)), level),
+            is_new_level_at(Some((level, long_ago)), level, now),
             "the same level later is news"
         );
     }
@@ -1054,20 +1563,10 @@ mod tests {
         assert_eq!(light.icon_name(), "display-brightness-symbolic");
     }
 
-    fn icon_fixture_dir(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "zeshicast-icons-{name}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn app_icon_outside_icon_dirs_is_ignored() {
-        let root = icon_fixture_dir("outside");
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().to_path_buf();
         let icons = root.join("icons");
         std::fs::create_dir_all(&icons).unwrap();
         let inside = icons.join("app.png");
@@ -1099,8 +1598,33 @@ mod tests {
         );
         assert!(safe_icon_path_in(&dirs, &a_directory.to_string_lossy()).is_none());
         assert!(safe_icon_path_in(&dirs, "/etc/hostname").is_none());
-        let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn the_exit_timer_is_pushed_back_by_every_key_press() {
+        let first = crate::clock::origin();
+        let held = first + Duration::from_millis(900);
+        assert!(exit_deadline(held) > exit_deadline(first));
+        // The timer armed by the first press fires before the second press's
+        // deadline: it must not quit.
+        assert!(!exit_is_due(exit_deadline(held), exit_deadline(first)));
+        assert!(exit_is_due(exit_deadline(held), exit_deadline(held)));
+        assert!(
+            exit_deadline(first) - first >= Duration::from_millis(LEVEL_VISIBLE_MS),
+            "the OSD is never cut short"
+        );
+    }
+
+    #[test]
+    fn dropping_a_cache_slot_empties_it_and_tolerates_a_borrowed_one() {
+        let cell = RefCell::new(Some(1));
+        drop_cached(&cell);
+        assert!(cell.borrow().is_none());
+        let cell = RefCell::new(Some(1));
+        let _held = cell.borrow();
+        drop_cached(&cell);
+        assert!(_held.is_some(), "a borrowed slot is left alone, no panic");
+    }
+
     #[test]
     fn an_icon_load_is_refused_when_its_toast_is_gone() {
         // No OSD has been built in this process (building one needs a display),

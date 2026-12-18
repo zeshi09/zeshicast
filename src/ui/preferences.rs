@@ -360,6 +360,90 @@ fn filter_settings(
     }
 }
 
+/// A section's widgets and the text a search matches each one against.
+type SearchRows = Vec<(gtk::Widget, String)>;
+
+/// The About section: version, OS and architecture.
+fn append_about(fields_box: &GtkBox, rows: &mut SearchRows) {
+    let about_text = format!(
+        "zeshicast  v{}\nRaycast-inspired launcher for Wayland / Niri\n\nBuilt with Rust + GTK4\nOS: {}\nArch: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::var("PRETTY_NAME")
+            .or_else(|_| std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .and_then(|s| s
+                    .lines()
+                    .find(|l| l.starts_with("PRETTY_NAME"))
+                    .and_then(|l| l.split('=').nth(1))
+                    .map(|v| v.trim_matches('"').to_string()))
+                .ok_or(std::env::VarError::NotPresent))
+            .unwrap_or_else(|_| "Linux".to_string()),
+        std::env::consts::ARCH,
+    );
+    let lbl = Label::new(Some(&about_text));
+    lbl.add_css_class("result-subtitle");
+    lbl.set_xalign(0.0);
+    lbl.set_wrap(true);
+    lbl.set_selectable(true);
+    lbl.set_margin_start(14);
+    lbl.set_margin_top(14);
+    fields_box.append(&lbl);
+    rows.push((lbl.upcast(), format!("about version {about_text}")));
+}
+
+/// The Keyboard section.
+fn append_keyboard_cheat_sheet(fields_box: &GtkBox, rows: &mut SearchRows) {
+    // R2.14: generated from the shortcut table, not written by hand.
+    for (key, desc) in crate::ui::shortcuts::cheat_sheet() {
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.add_css_class("pref-field-row");
+        let lbl = Label::new(Some(desc));
+        lbl.add_css_class("pref-field-label");
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        row.append(&lbl);
+        let kbd = Label::new(Some(key));
+        kbd.add_css_class("ctrl-k-hint");
+        kbd.set_xalign(1.0);
+        row.append(&kbd);
+        fields_box.append(&row);
+        rows.push((row.upcast(), format!("{desc} {key} shortcut")));
+    }
+}
+
+/// The Privacy section's fixed notes; its keys follow as ordinary fields.
+fn append_privacy_notes(fields_box: &GtkBox, rows: &mut SearchRows) {
+    let privacy_rows = [
+        (
+            "Clipboard history",
+            "Stores last 100 clipboard entries locally (configurable)",
+        ),
+        (
+            "Usage frequency",
+            "Tracks launch frequency for frecency scoring",
+        ),
+        ("No telemetry", "Zero data sent to remote servers"),
+        ("Config location", "~/.config/zeshicast/"),
+    ];
+    for (name, detail) in privacy_rows {
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.add_css_class("pref-field-row");
+        let text = GtkBox::new(Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let name_lbl = Label::new(Some(name));
+        name_lbl.add_css_class("pref-field-label");
+        name_lbl.set_xalign(0.0);
+        let detail_lbl = Label::new(Some(detail));
+        detail_lbl.add_css_class("result-subtitle");
+        detail_lbl.set_xalign(0.0);
+        text.append(&name_lbl);
+        text.append(&detail_lbl);
+        row.append(&text);
+        fields_box.append(&row);
+        rows.push((row.upcast(), format!("{name} {detail}")));
+    }
+}
+
 pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     let outer = super::panel_root(0, 0);
     outer.set_vexpand(true);
@@ -387,7 +471,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     let mut searchable: Vec<SearchableSection> = Vec::new();
 
     for section in PREFERENCE_SECTIONS {
-        let mut rows: Vec<(gtk::Widget, String)> = Vec::new();
+        let mut rows: SearchRows = Vec::new();
         let sidebar_row = gtk::ListBoxRow::new();
         sidebar_row.add_css_class("pref-sidebar-row");
         let sidebar_label = Label::new(Some(section.name));
@@ -404,97 +488,10 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
 
         // Special static sections
         match section.name {
-            "About" => {
-                let about_text = format!(
-                    "zeshicast  v{}\nRaycast-inspired launcher for Wayland / Niri\n\nBuilt with Rust + GTK4\nOS: {}\nArch: {}",
-                    env!("CARGO_PKG_VERSION"),
-                    std::env::var("PRETTY_NAME")
-                        .or_else(|_| std::fs::read_to_string("/etc/os-release")
-                            .ok()
-                            .and_then(|s| s
-                                .lines()
-                                .find(|l| l.starts_with("PRETTY_NAME"))
-                                .and_then(|l| l.split('=').nth(1))
-                                .map(|v| v.trim_matches('"').to_string()))
-                            .ok_or(std::env::VarError::NotPresent))
-                        .unwrap_or_else(|_| "Linux".to_string()),
-                    std::env::consts::ARCH,
-                );
-                let lbl = Label::new(Some(&about_text));
-                lbl.add_css_class("result-subtitle");
-                lbl.set_xalign(0.0);
-                lbl.set_wrap(true);
-                lbl.set_selectable(true);
-                lbl.set_margin_start(14);
-                lbl.set_margin_top(14);
-                fields_box.append(&lbl);
-                rows.push((lbl.upcast(), format!("about version {about_text}")));
-            }
-            "Keyboard" => {
-                let shortcuts = [
-                    ("Super+Space", "Open launcher"),
-                    ("Escape", "Close / go back / clear"),
-                    ("↑ / ↓", "Navigate results"),
-                    ("Enter", "Launch selected"),
-                    ("Tab", "Jump to AI Chat"),
-                    ("Ctrl+K", "Open Action Panel"),
-                    ("Ctrl+D", "Dashboard"),
-                    ("Ctrl+T", "System Monitor"),
-                    ("Ctrl+I", "AI Chat"),
-                    ("Ctrl+M", "Media"),
-                    ("Ctrl+O", "Audio"),
-                    ("Ctrl+N", "Network"),
-                    ("Ctrl+H", "Clipboard"),
-                    ("Ctrl+B", "Extensions"),
-                    ("Ctrl+,", "Preferences"),
-                    ("=", "Calculator mode"),
-                ];
-                for (key, desc) in shortcuts {
-                    let row = GtkBox::new(Orientation::Horizontal, 10);
-                    row.add_css_class("pref-field-row");
-                    let lbl = Label::new(Some(desc));
-                    lbl.add_css_class("pref-field-label");
-                    lbl.set_xalign(0.0);
-                    lbl.set_hexpand(true);
-                    row.append(&lbl);
-                    let kbd = Label::new(Some(key));
-                    kbd.add_css_class("ctrl-k-hint");
-                    kbd.set_xalign(1.0);
-                    row.append(&kbd);
-                    fields_box.append(&row);
-                    rows.push((row.upcast(), format!("{desc} {key} shortcut")));
-                }
-            }
+            "About" => append_about(&fields_box, &mut rows),
+            "Keyboard" => append_keyboard_cheat_sheet(&fields_box, &mut rows),
             "Privacy" => {
-                let privacy_rows = [
-                    (
-                        "Clipboard history",
-                        "Stores last 100 clipboard entries locally (configurable)",
-                    ),
-                    (
-                        "Usage frequency",
-                        "Tracks launch frequency for frecency scoring",
-                    ),
-                    ("No telemetry", "Zero data sent to remote servers"),
-                    ("Config location", "~/.config/zeshicast/"),
-                ];
-                for (name, detail) in privacy_rows {
-                    let row = GtkBox::new(Orientation::Horizontal, 10);
-                    row.add_css_class("pref-field-row");
-                    let text = GtkBox::new(Orientation::Vertical, 2);
-                    text.set_hexpand(true);
-                    let name_lbl = Label::new(Some(name));
-                    name_lbl.add_css_class("pref-field-label");
-                    name_lbl.set_xalign(0.0);
-                    let detail_lbl = Label::new(Some(detail));
-                    detail_lbl.add_css_class("result-subtitle");
-                    detail_lbl.set_xalign(0.0);
-                    text.append(&name_lbl);
-                    text.append(&detail_lbl);
-                    row.append(&text);
-                    fields_box.append(&row);
-                    rows.push((row.upcast(), format!("{name} {detail}")));
-                }
+                append_privacy_notes(&fields_box, &mut rows);
                 // Dynamic keys of this section (e.g. export_include_secrets)
                 // render through the same auto-saving field mechanism as the
                 // generic sections so the toggle actually exists in the UI.
@@ -584,7 +581,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     outer.append(&paned);
 
     // No Save/Cancel buttons (not in the mockup): changes auto-save, wired in
-    // launcher.rs against each field's `changed` signal.
+    // ui/launcher/wire/preferences.rs against each field's `changed` signal.
     PreferencesView {
         root: outer,
         fields,

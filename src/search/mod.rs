@@ -29,8 +29,8 @@ pub(crate) const MAX_RESULTS: usize = 40;
 
 use crate::action::{Action, ActionKind};
 use crate::placeholders::PlaceholderContext;
-use crate::search::apps::{AppEntry, search_apps};
-use crate::search::clipboard::search_clipboard;
+use crate::search::apps::{AppEntry, TerminalPick, search_apps};
+use crate::search::clipboard::{ClipboardSnapshot, search_clipboard_snapshot};
 use crate::search::commands::{CommandEntry, search_commands};
 use crate::search::files::{FileEntry, is_file_query, search_files};
 use crate::search::media::search_media_actions;
@@ -56,11 +56,13 @@ pub(crate) trait SearchProvider {
 
 pub(crate) struct AppsProvider<'a> {
     pub(crate) apps: &'a [AppEntry],
+    /// The `default_terminal` preference, for `Terminal=true` apps.
+    pub(crate) terminal: Option<&'a str>,
 }
 
 impl SearchProvider for AppsProvider<'_> {
     fn search(&self, context: &SearchContext<'_>) -> Vec<Action> {
-        search_apps(self.apps, context.query)
+        search_apps(self.apps, context.query, &TerminalPick::new(self.terminal))
     }
 }
 
@@ -210,7 +212,7 @@ impl SearchProvider for WebProvider {
 }
 
 pub(crate) struct ClipboardProvider<'a> {
-    pub(crate) entries: &'a [String],
+    pub(crate) entries: &'a ClipboardSnapshot,
 }
 
 impl SearchProvider for ClipboardProvider<'_> {
@@ -222,9 +224,9 @@ impl SearchProvider for ClipboardProvider<'_> {
                 .split_once(' ')
                 .map(|(_, value)| value.trim())
                 .unwrap_or_default();
-            search_clipboard(self.entries, needle, true)
+            search_clipboard_snapshot(self.entries, needle, true)
         } else if query.trim().len() >= 3 {
-            search_clipboard(self.entries, query, false)
+            search_clipboard_snapshot(self.entries, query, false)
         } else {
             Vec::new()
         }
@@ -338,10 +340,16 @@ pub(crate) fn fuzzy_score_lower(text_lower: &str, query: &str) -> Option<i32> {
 }
 
 fn is_subsequence(text_lower: &str, query: &str) -> bool {
-    let mut text = text_lower.chars();
-    query
-        .chars()
-        .all(|wanted| text.by_ref().any(|actual| actual == wanted))
+    // `str::find(char)` is a vectorised scan for ASCII, much faster than
+    // walking the haystack char by char: clipboard entries are up to 20 KB.
+    let mut rest = text_lower;
+    query.chars().all(|wanted| match rest.find(wanted) {
+        Some(at) => {
+            rest = &rest[at + wanted.len_utf8()..];
+            true
+        }
+        None => false,
+    })
 }
 
 fn char_count(text: &str) -> i32 {
@@ -383,16 +391,28 @@ fn substring_score(text_lower: &str, query: &str) -> Option<i32> {
 /// `true` when every query character is the first letter of consecutive-or-
 /// later words, in order, and the query names at least two words.
 fn is_acronym(text_lower: &str, query: &str) -> bool {
-    let mut previous: Option<char> = None;
-    let mut initials = text_lower.chars().filter(move |&c| {
-        let starts_word = !is_word_separator(c) && previous.is_none_or(is_word_separator);
-        previous = Some(c);
-        starts_word
-    });
+    // Finds each query character with a vectorised `find` and checks the
+    // character before it, instead of walking every character of the text:
+    // a 20 KB clipboard entry made this the hottest loop of a keystroke (R4.8).
+    let mut rest_start = 0;
     let mut matched = 0;
     for wanted in query.chars().filter(|c| !c.is_whitespace()) {
-        if !initials.any(|initial| initial == wanted) {
+        if is_word_separator(wanted) {
             return false;
+        }
+        loop {
+            let Some(at) = text_lower[rest_start..].find(wanted) else {
+                return false;
+            };
+            let at = rest_start + at;
+            rest_start = at + wanted.len_utf8();
+            if text_lower[..at]
+                .chars()
+                .next_back()
+                .is_none_or(is_word_separator)
+            {
+                break;
+            }
         }
         matched += 1;
     }
@@ -407,10 +427,28 @@ fn is_acronym(text_lower: &str, query: &str) -> bool {
 fn subsequence_score(text_lower: &str, query: &str) -> Option<i32> {
     const MAX_STARTS: usize = 8;
 
-    let text: Vec<char> = text_lower.chars().collect();
     let wanted: Vec<char> = query.chars().collect();
     let first = *wanted.first()?;
     let max_span = wanted.len() * 3 + 6;
+
+    // Only the first MAX_STARTS starts and `max_span` characters after the
+    // last of them can matter, so a 20 KB clipboard entry is not turned into
+    // 80 KB of `char`s for every keystroke (R4.8).
+    let mut text: Vec<char> = Vec::new();
+    let mut starts = 0;
+    let mut stop_at = usize::MAX;
+    for c in text_lower.chars() {
+        text.push(c);
+        if c == first && starts < MAX_STARTS {
+            starts += 1;
+            if starts == MAX_STARTS {
+                stop_at = text.len() + max_span;
+            }
+        }
+        if text.len() >= stop_at {
+            break;
+        }
+    }
 
     text.iter()
         .enumerate()
@@ -513,6 +551,63 @@ fn blocked_extension_row(name: &str, reason: &str, query: &str) -> Option<Action
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The char-by-char definitions the faster versions replaced (R4.8).
+    fn is_acronym_slow(text_lower: &str, query: &str) -> bool {
+        let mut previous: Option<char> = None;
+        let mut initials = text_lower.chars().filter(move |&c| {
+            let starts_word = !is_word_separator(c) && previous.is_none_or(is_word_separator);
+            previous = Some(c);
+            starts_word
+        });
+        let mut matched = 0;
+        for wanted in query.chars().filter(|c| !c.is_whitespace()) {
+            if !initials.any(|initial| initial == wanted) {
+                return false;
+            }
+            matched += 1;
+        }
+        matched >= 2
+    }
+
+    fn is_subsequence_slow(text_lower: &str, query: &str) -> bool {
+        let mut text = text_lower.chars();
+        query
+            .chars()
+            .all(|wanted| text.by_ref().any(|actual| actual == wanted))
+    }
+
+    #[test]
+    fn the_fast_matchers_agree_with_the_char_walk() {
+        let texts = [
+            "visual studio code",
+            "visual-studio_code",
+            "привет мир как дела",
+            "a b c",
+            "firefox",
+            "the quick brown fox",
+            "x - y",
+            "",
+        ];
+        let queries = [
+            "vsc", "v s c", "pmk", "пмк", "ab", "abc", "ff", "tqb", "-", "x-", "x y", "q", "zz",
+            "fx", "ск",
+        ];
+        for text in texts {
+            for query in queries {
+                assert_eq!(
+                    is_acronym(text, query),
+                    is_acronym_slow(text, query),
+                    "acronym {text:?} / {query:?}"
+                );
+                assert_eq!(
+                    is_subsequence(text, query),
+                    is_subsequence_slow(text, query),
+                    "subsequence {text:?} / {query:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_extension_refused_for_its_protocol_shows_why_without_running() {

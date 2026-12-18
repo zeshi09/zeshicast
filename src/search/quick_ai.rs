@@ -7,56 +7,9 @@
 
 use std::collections::HashMap;
 
+pub use crate::action::quick_ai::QuickAiTask;
 use crate::action::{Action, ActionKind, HttpRequest};
 use crate::search::fuzzy_score;
-
-/// Longest selection sent; a longer one is cut (a model would truncate it
-/// anyway, and a stray select-all should not upload a whole document).
-pub(crate) const MAX_SELECTION_CHARS: usize = 20_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuickAiTask {
-    Fix,
-    Translate(String),
-    Summarize,
-}
-
-impl QuickAiTask {
-    fn title(&self) -> String {
-        match self {
-            Self::Fix => "AI: Fix Selected Text".to_string(),
-            Self::Translate(language) => format!("AI: Translate Selection to {language}"),
-            Self::Summarize => "AI: Summarize Selected Text".to_string(),
-        }
-    }
-
-    fn keywords(&self) -> &'static str {
-        match self {
-            Self::Fix => "fix correct spelling grammar typo rewrite selection",
-            Self::Translate(_) => "translate translation selection",
-            Self::Summarize => "summarize summary tldr shorten selection",
-        }
-    }
-
-    /// The prompt for `selection`, cut to [`MAX_SELECTION_CHARS`].
-    pub(crate) fn prompt(&self, selection: &str) -> String {
-        let text: String = selection.chars().take(MAX_SELECTION_CHARS).collect();
-        let instruction = match self {
-            Self::Fix => "Fix the spelling, grammar and punctuation of the text below. Keep its \
-                          language, meaning, tone and line breaks. Reply with the corrected text \
-                          only, without quotes or comments."
-                .to_string(),
-            Self::Translate(language) => format!(
-                "Translate the text below into {language}. Keep its meaning, tone and line \
-                 breaks. Reply with the translation only, without quotes or comments."
-            ),
-            Self::Summarize => "Summarize the text below in a few sentences, in the same \
-                                language. Reply with the summary only."
-                .to_string(),
-        };
-        format!("{instruction}\n\n{text}")
-    }
-}
 
 /// The request for the configured endpoint, with an empty query to fill in
 /// at run time; why not, when AI is not set up enough to answer.
@@ -90,18 +43,6 @@ pub(crate) fn request_template(
         model,
         query: String::new(),
     })
-}
-
-/// `template` with `prompt` as its query.
-pub(crate) fn with_prompt(template: &HttpRequest, prompt: String) -> HttpRequest {
-    let mut request = template.clone();
-    match &mut request {
-        HttpRequest::AiChat { query, .. } | HttpRequest::LocalAiGenerate { query, .. } => {
-            *query = prompt;
-        }
-        HttpRequest::Translate { text, .. } => *text = prompt,
-    }
-    request
 }
 
 fn model_of(request: &HttpRequest) -> &str {
@@ -165,6 +106,7 @@ pub(crate) fn search_quick_ai(query: &str, preferences: &HashMap<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::quick_ai::{MAX_SELECTION_CHARS, with_prompt};
 
     fn prefs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -240,7 +182,7 @@ mod tests {
     fn rows_name_the_task_not_the_text() {
         let preferences = prefs(&[("ollama_model", "m"), ("translate_target", "German")]);
         let rows = search_quick_ai("translate", &preferences);
-        assert_eq!(rows[0].title, "AI: Translate Selection to German");
+        assert_eq!(rows[0].title, "AI: Translate selection to German");
         // Searching never reads the selection: the row holds an empty query.
         let ActionKind::QuickAi { task, request } = &rows[0].kind else {
             panic!("a runnable row");

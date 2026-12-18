@@ -12,8 +12,59 @@ pub struct MetricGraph {
     pub values: Rc<RefCell<Vec<f64>>>,
 }
 
-/// A history line in the theme's accent: the one coloured thing in the
-/// monitor, so it reads as the moment and nothing around it competes.
+/// Cairo has no CSS, so drawn views read their colours from the widget's
+/// style: the foreground for data and the semantic tokens for warnings. This
+/// keeps them correct in both themes (a hardcoded white vanishes on light).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeColors {
+    pub fg: (f64, f64, f64),
+    pub accent: (f64, f64, f64),
+    pub amber: (f64, f64, f64),
+    pub red: (f64, f64, f64),
+}
+
+impl ThemeColors {
+    pub fn of(widget: &impl IsA<gtk::Widget>) -> Self {
+        #[allow(deprecated)] // `StyleContext` colour lookup is the GTK 4 way to read theme colours
+        let context = widget.style_context();
+        let rgb = |c: gtk::gdk::RGBA| (c.red() as f64, c.green() as f64, c.blue() as f64);
+        #[allow(deprecated)]
+        let fg = rgb(context.color());
+        #[allow(deprecated)]
+        let lookup = |name: &str, fallback: (f64, f64, f64)| {
+            context.lookup_color(name).map(rgb).unwrap_or(fallback)
+        };
+        Self {
+            fg,
+            accent: lookup("accent_color", fg),
+            amber: lookup("ac_amber", (0.96, 0.65, 0.14)),
+            red: lookup("ac_red", (1.0, 0.42, 0.37)),
+        }
+    }
+
+    pub fn fg_alpha(&self, alpha: f64) -> (f64, f64, f64, f64) {
+        (self.fg.0, self.fg.1, self.fg.2, alpha)
+    }
+
+    /// Bar colour for a usage fraction: neutral foreground, amber from `warn`,
+    /// red from `danger` (the palette's semantic tones, never decoration).
+    pub fn usage(&self, fraction: f64, warn: f64, danger: f64) -> (f64, f64, f64, f64) {
+        if fraction > danger {
+            (self.red.0, self.red.1, self.red.2, 1.0)
+        } else if fraction > warn {
+            (self.amber.0, self.amber.1, self.amber.2, 1.0)
+        } else {
+            self.fg_alpha(0.55)
+        }
+    }
+}
+
+pub fn set_source(cr: &cairo::Context, color: (f64, f64, f64, f64)) {
+    cr.set_source_rgba(color.0, color.1, color.2, color.3);
+}
+
+/// A history line in the theme's neutral foreground: data is not a selection,
+/// so it never takes the accent.
 pub fn metric_graph() -> MetricGraph {
     let area = DrawingArea::new();
     area.add_css_class("metric-graph");
@@ -24,17 +75,7 @@ pub fn metric_graph() -> MetricGraph {
     let draw_values = Rc::clone(&values);
     area.set_draw_func(move |area, cr, width, height| {
         let values = draw_values.borrow();
-        #[allow(deprecated)] // `WidgetExt::color` needs GTK 4.10
-        let context = area.style_context();
-        #[allow(deprecated)]
-        let accent = context
-            .lookup_color("accent_color")
-            .unwrap_or_else(|| context.color());
-        let (r, g, b) = (
-            accent.red() as f64,
-            accent.green() as f64,
-            accent.blue() as f64,
-        );
+        let (r, g, b) = ThemeColors::of(area).fg;
         let w = width as f64;
         let h = height as f64;
         let pad_x = 5.0;
@@ -165,6 +206,23 @@ pub fn push_metric_graph(graph: &MetricGraph, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn colors() -> ThemeColors {
+        ThemeColors {
+            fg: (0.1, 0.1, 0.1),
+            accent: (0.0, 0.4, 0.8),
+            amber: (0.7, 0.3, 0.0),
+            red: (0.9, 0.1, 0.1),
+        }
+    }
+
+    #[test]
+    fn usage_color_is_neutral_then_amber_then_red_from_the_theme() {
+        let c = colors();
+        assert_eq!(c.usage(0.2, 0.6, 0.8), (0.1, 0.1, 0.1, 0.55));
+        assert_eq!(c.usage(0.7, 0.6, 0.8), (0.7, 0.3, 0.0, 1.0));
+        assert_eq!(c.usage(0.9, 0.6, 0.8), (0.9, 0.1, 0.1, 1.0));
+    }
 
     #[test]
     fn test_control_points_flat_segment() {

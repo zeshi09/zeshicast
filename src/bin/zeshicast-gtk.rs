@@ -7,6 +7,9 @@ use gtk::glib;
 use gtk::prelude::*;
 
 const APP_ID: &str = "dev.zeshi.Zeshicast";
+/// How long shutdown waits for queued history writes: enough for a burst of
+/// copies, short enough that systemd stop (90 s) never has to kill us.
+const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // GLib's `glib-unix.h` signal sources are not exposed by the `glib` crate
 // (0.22 binds neither `g_unix_signal_add` nor `unix_signal_add_local`), so bind
@@ -174,6 +177,7 @@ fn main() -> glib::ExitCode {
 
     app.connect_startup(|_| {
         zeshicast::ui::install_css();
+        zeshicast::ui::install_action_feedback();
         // M-9: reap finished fire-and-forget children (launched apps, shell
         // commands, wtype) instead of letting them pile up as <defunct>.
         zeshicast::ui::install_child_reaper();
@@ -181,6 +185,7 @@ fn main() -> glib::ExitCode {
     {
         let state = Rc::clone(&state);
         let hold = Rc::clone(&hold);
+        let exit_deadline = Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
         app.connect_command_line(move |app, command_line| {
             let args: Vec<String> = command_line
                 .arguments()
@@ -206,10 +211,19 @@ fn main() -> glib::ExitCode {
                 if state.borrow().is_none() {
                     // No daemon was running, so this process is the app:
                     // leave once the OSD is gone instead of staying resident.
+                    // Every key press pushes the deadline back; the timers of
+                    // earlier presses find it in the future and do nothing.
+                    let deadline = zeshicast::ui::exit_deadline(std::time::Instant::now());
+                    exit_deadline.set(Some(deadline));
                     let app = app.clone();
                     let state = Rc::clone(&state);
-                    glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
-                        if state.borrow().is_none() {
+                    let exit_deadline = Rc::clone(&exit_deadline);
+                    let linger = deadline.saturating_duration_since(std::time::Instant::now());
+                    glib::timeout_add_local_once(linger, move || {
+                        let due = exit_deadline.get().is_none_or(|deadline| {
+                            zeshicast::ui::exit_is_due(deadline, std::time::Instant::now())
+                        });
+                        if due && state.borrow().is_none() {
                             app.quit();
                         }
                     });
@@ -235,7 +249,10 @@ fn main() -> glib::ExitCode {
                 zeshicast::ui::configure_launcher,
             );
 
-            if !daemon && let Some(state) = state.borrow().as_ref() {
+            // A clone, so no borrow of `state` is held while the request runs:
+            // closing the palette from here must be able to clear it (R5.6).
+            let gui = state.borrow().clone();
+            if !daemon && let Some(state) = gui.as_ref() {
                 // Already validated by the invoking process; an error here
                 // means the configuration changed in between.
                 let outcome = if let Some(Ok(CmdRequest::Run(id))) = parse_cmd(&args) {
@@ -263,7 +280,12 @@ fn main() -> glib::ExitCode {
     // P2-4 graceful shutdown: systemd stop / Ctrl-C must not kill us between
     // writes; turn the signals into the ordinary quit path instead.
     install_termination_handlers(&app);
-    app.connect_shutdown(|_| zeshicast::trace::summary());
+    app.connect_shutdown(|_| {
+        // R4.2 queues clipboard and usage writes to the storage worker; let
+        // them land before the process (daemon or not) exits with them.
+        zeshicast::flush_pending_storage(SHUTDOWN_FLUSH_WAIT);
+        zeshicast::trace::summary();
+    });
 
     app.run()
 }
@@ -411,7 +433,7 @@ In the window:
   system / sys            System actions (lock, suspend, reboot, power off)
   audio / vol / volume    Audio/brightness actions
   media / player / mpris   MPRIS playback controls over D-Bus
-  notify / dnd            Notification history and DND (built-in D-Bus server)
+  notify / dnd            Notification history and Do not disturb (built-in D-Bus server)
   net / wifi / network    Network actions
   niri                    Niri compositor actions
   clip / clipboard        Search clipboard history
@@ -505,8 +527,13 @@ mod tests {
     fn toggle_hides_a_visible_palette_and_shows_a_hidden_one() {
         use zeshicast::ui::{LauncherToggle, launcher_toggle_action};
 
-        assert_eq!(launcher_toggle_action(true), LauncherToggle::Hide);
-        assert_eq!(launcher_toggle_action(false), LauncherToggle::Show);
+        assert_eq!(launcher_toggle_action(true, false), LauncherToggle::Hide);
+        assert_eq!(launcher_toggle_action(false, false), LauncherToggle::Show);
+        assert_eq!(
+            launcher_toggle_action(true, true),
+            LauncherToggle::HideWithPanels,
+            "a panel open on top is closed together with the palette"
+        );
     }
 
     #[test]

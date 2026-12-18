@@ -1,6 +1,5 @@
 use std::io::{BufRead, BufReader};
 use std::process::Command;
-use std::sync::mpsc::{Receiver, Sender};
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSnapshot {
@@ -177,17 +176,30 @@ fn keyboard_layout_sway() -> Option<String> {
 }
 
 /// Spawn a background watcher that pushes a layout code (e.g. "ru") whenever the
-/// active keyboard layout *changes*. Returns a receiver to drain on the main
-/// thread. Uses niri's push-based event stream for instant feedback; on other
-/// compositors the watcher simply produces nothing.
-pub fn layout_change_receiver() -> Receiver<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || watch_layout_niri(tx));
-    rx
+/// active keyboard layout *changes*. `emit` returns `false` once nobody is
+/// listening, which stops the watcher. Uses niri's push-based event stream for
+/// instant feedback; on other compositors the watcher simply produces nothing.
+pub fn watch_layout_changes(emit: impl Fn(String) -> bool + Send + 'static) {
+    // Without NIRI_SOCKET `niri msg` fails at once; do not even start a loop
+    // that would only respawn it (C19).
+    if std::env::var_os("NIRI_SOCKET").is_none_or(|value| value.is_empty()) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut backoff = crate::clock::Backoff::for_watchers();
+        crate::clock::supervise(
+            &crate::clock::SystemClock,
+            &mut backoff,
+            || watch_layout_niri_once(&emit),
+            std::thread::sleep,
+        );
+    });
 }
 
-fn watch_layout_niri(tx: Sender<String>) {
-    loop {
+/// One `niri msg event-stream` run. Returns `false` when watching should stop
+/// for good (niri missing, or nobody listens any more).
+fn watch_layout_niri_once(emit: &impl Fn(String) -> bool) -> bool {
+    {
         let child = match crate::process::die_with_parent(&mut Command::new("niri"))
             .args(["msg", "--json", "event-stream"])
             .stdout(std::process::Stdio::piped())
@@ -195,13 +207,13 @@ fn watch_layout_niri(tx: Sender<String>) {
         {
             Ok(child) => child,
             // niri isn't running (or isn't the compositor) — nothing to watch.
-            Err(_) => return,
+            Err(_) => return false,
         };
         // The guard kills the stream when this thread stops watching, so a
         // daemon restart cannot leave an orphaned `niri msg` behind (M-9).
         let mut child = crate::process::ChildGuard::new(child);
         let Some(stdout) = child.child_mut().stdout.take() else {
-            return;
+            return false;
         };
 
         let mut names: Vec<String> = Vec::new();
@@ -223,26 +235,23 @@ fn watch_layout_niri(tx: Sender<String>) {
                         .collect();
                 }
                 let idx = layouts["current_idx"].as_u64().map(|i| i as usize);
-                emit_layout_change(&tx, &names, &mut last_idx, idx);
+                emit_layout_change(emit, &names, &mut last_idx, idx);
             } else if let Some(payload) = event.get("KeyboardLayoutSwitched") {
                 let idx = payload["idx"].as_u64().map(|i| i as usize);
-                emit_layout_change(&tx, &names, &mut last_idx, idx);
+                emit_layout_change(emit, &names, &mut last_idx, idx);
             }
         }
 
         let _ = child.child_mut().wait();
-        // Stream ended (niri restarted / reloaded); reconnect after a beat. The
-        // empty probe is ignored by the consumer but tells us whether anyone is
-        // still listening — if not, stop the thread.
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        if tx.send(String::new()).is_err() {
-            return;
-        }
+        // Stream ended (niri restarted / reloaded). The empty probe is ignored
+        // by the consumer but tells us whether anyone is still listening; the
+        // supervisor then waits out the backoff before reconnecting.
+        emit(String::new())
     }
 }
 
 fn emit_layout_change(
-    tx: &Sender<String>,
+    emit: &impl Fn(String) -> bool,
     names: &[String],
     last_idx: &mut Option<usize>,
     idx: Option<usize>,
@@ -252,7 +261,7 @@ fn emit_layout_change(
     let changed = last_idx.is_some_and(|prev| prev != idx);
     *last_idx = Some(idx);
     if changed && let Some(name) = names.get(idx) {
-        let _ = tx.send(layout_short_code(name));
+        let _ = emit(layout_short_code(name));
     }
 }
 
@@ -299,6 +308,29 @@ pub enum WindowSnapPosition {
     RightTwoThirds,
 }
 
+impl WindowSnapPosition {
+    /// R3.6: the human label for the status line, never the Rust variant name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LeftHalf => "Left half",
+            Self::RightHalf => "Right half",
+            Self::TopHalf => "Top half",
+            Self::BottomHalf => "Bottom half",
+            Self::Fullscreen => "Fullscreen",
+            Self::Center => "Center",
+            Self::TopLeftQuarter => "Top-left quarter",
+            Self::TopRightQuarter => "Top-right quarter",
+            Self::BottomLeftQuarter => "Bottom-left quarter",
+            Self::BottomRightQuarter => "Bottom-right quarter",
+            Self::FirstThird => "Left third",
+            Self::CenterThird => "Middle third",
+            Self::RightThird => "Right third",
+            Self::LeftTwoThirds => "Left two thirds",
+            Self::RightTwoThirds => "Right two thirds",
+        }
+    }
+}
+
 pub fn snap_window(pos: WindowSnapPosition) -> bool {
     snap_niri(pos)
         .or_else(|| snap_hyprland(pos))
@@ -322,8 +354,14 @@ fn snap_niri(pos: WindowSnapPosition) -> Option<bool> {
         _ => &["msg", "action", "set-column-width", "50%"],
     };
 
-    let output = Command::new("niri").args(args).output().ok()?;
-    Some(output.status.success())
+    snap_status(Command::new("niri").args(args))
+}
+
+/// Run one snap command with the shared tool timeout; `None` when it could
+/// not run (missing, hung), `Some(false)` on a non-zero exit.
+fn snap_status(command: &mut Command) -> Option<bool> {
+    let run = crate::process::run_tool(command, crate::process::TOOL_TIMEOUT).ok()?;
+    Some(run.status.success())
 }
 
 fn snap_hyprland(pos: WindowSnapPosition) -> Option<bool> {
@@ -341,8 +379,7 @@ fn snap_hyprland(pos: WindowSnapPosition) -> Option<bool> {
         _ => &["dispatch", "centerwindow"],
     };
 
-    let output = Command::new("hyprctl").args(args).output().ok()?;
-    Some(output.status.success())
+    snap_status(Command::new("hyprctl").args(args))
 }
 
 fn snap_sway(pos: WindowSnapPosition) -> Option<bool> {
@@ -355,12 +392,15 @@ fn snap_sway(pos: WindowSnapPosition) -> Option<bool> {
         _ => &["move", "left"],
     };
 
-    let output = Command::new("swaymsg").args(args).output().ok()?;
-    Some(output.status.success())
+    snap_status(Command::new("swaymsg").args(args))
 }
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = crate::process::run_tool(
+        Command::new(program).args(args),
+        crate::process::TOOL_TIMEOUT,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -416,5 +456,35 @@ mod tests {
         assert_eq!(positions.len(), 15);
         // snap_window graceful fallback when no compositor CLI is active in test environment
         let _ = snap_window(WindowSnapPosition::LeftHalf);
+    }
+
+    #[test]
+    fn snap_position_labels_are_plain_words_not_variant_names() {
+        let labels: Vec<&str> = [
+            WindowSnapPosition::LeftHalf,
+            WindowSnapPosition::RightHalf,
+            WindowSnapPosition::TopHalf,
+            WindowSnapPosition::BottomHalf,
+            WindowSnapPosition::Fullscreen,
+            WindowSnapPosition::Center,
+            WindowSnapPosition::FirstThird,
+            WindowSnapPosition::CenterThird,
+            WindowSnapPosition::RightThird,
+            WindowSnapPosition::LeftTwoThirds,
+            WindowSnapPosition::RightTwoThirds,
+            WindowSnapPosition::TopLeftQuarter,
+            WindowSnapPosition::TopRightQuarter,
+            WindowSnapPosition::BottomLeftQuarter,
+            WindowSnapPosition::BottomRightQuarter,
+        ]
+        .into_iter()
+        .map(WindowSnapPosition::label)
+        .collect();
+        assert_eq!(labels.len(), 15);
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        assert!(labels.contains(&"Left half"), "{labels:?}");
+        assert!(labels.contains(&"Bottom-right quarter"), "{labels:?}");
+        // The status line never shows a Rust variant name (R3.6).
+        assert!(!labels.iter().any(|label| label.contains("Half")));
     }
 }

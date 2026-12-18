@@ -298,18 +298,31 @@ const SCRIPT_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[cfg(feature = "gui")]
 const SCRIPT_CAPTURE_STDOUT_LIMIT_BYTES: usize = 1024 * 1024;
 
-/// Run a script with arguments and return its stdout. `gui`, not `desktop`: the
-/// capture feeds a result view, which only the palette has (P5.1).
+/// Everything one script run produced: stdout, stderr and the exit status
+/// (R3.5). A non-zero exit or stderr must reach the result view instead of
+/// closing silently.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptRun {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) timed_out: bool,
+}
+
+/// Run a script with arguments and capture stdout, stderr and the exit status.
+/// `gui`, not `desktop`: the capture feeds a result view, which only the
+/// palette has (P5.1).
 ///
 /// Both the direct exec and the interpreter fallback go through
 /// [`crate::process::run_capped`], so a hung script is killed at the deadline
 /// instead of holding its worker forever, and large output is drained rather
 /// than left to fill the pipe.
 #[cfg(feature = "gui")]
-pub(crate) fn run_script_stdout_with_args(
+pub(crate) fn run_script_with_args(
     path: &std::path::Path,
     args: &[String],
-) -> std::io::Result<String> {
+) -> std::io::Result<ScriptRun> {
     let mut direct = crate::process::program_command(path);
     direct.args(args);
     match run_script_capped(&mut direct) {
@@ -330,17 +343,19 @@ pub(crate) fn run_script_stdout_with_args(
 }
 
 #[cfg(feature = "gui")]
-fn run_script_capped(command: &mut std::process::Command) -> std::io::Result<String> {
+fn run_script_capped(command: &mut std::process::Command) -> std::io::Result<ScriptRun> {
     let run = crate::process::run_capped(
         command,
         SCRIPT_CAPTURE_TIMEOUT,
         SCRIPT_CAPTURE_STDOUT_LIMIT_BYTES,
         8 * 1024,
     )?;
-    if run.timed_out {
-        return Err(std::io::Error::other("script timed out"));
-    }
-    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+    Ok(ScriptRun {
+        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        exit_code: run.status.code(),
+        timed_out: run.timed_out,
+    })
 }
 
 pub(crate) fn search_scripts(entries: &[ScriptEntry], query: &str) -> Vec<Action> {
@@ -464,7 +479,6 @@ mod tests {
     use crate::extensions::ExtensionManifest;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     const SCRIPT_BODY: &str = "#!/bin/sh\n\
         # @raycast.schemaVersion 1\n\
@@ -473,14 +487,12 @@ mod tests {
         # @raycast.packageName test.scripts\n";
 
     fn test_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        tempfile::Builder::new()
+            .prefix("zeshicast-scripts-")
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "zeshicast-scripts-{name}-{}-{nanos}",
-            std::process::id()
-        ))
+            .keep()
+            .join(name)
     }
 
     fn write_script(dir: &Path, name: &str) -> PathBuf {
@@ -817,13 +829,33 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).unwrap();
 
-        let output =
-            run_script_stdout_with_args(&path, &["Zeshi".to_string(), "Zeshicast".to_string()])
-                .expect("script execution succeeded");
+        let output = run_script_with_args(&path, &["Zeshi".to_string(), "Zeshicast".to_string()])
+            .expect("script execution succeeded");
 
-        assert_eq!(output.trim(), "Hello Zeshi, welcome to Zeshicast!");
+        assert_eq!(output.stdout.trim(), "Hello Zeshi, welcome to Zeshicast!");
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stderr.trim().is_empty());
+        assert!(!output.timed_out);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R3.5: a non-zero exit and stderr must be reported instead of looking
+    /// like an empty successful run.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn run_script_reports_exit_code_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fail.sh");
+        fs::write(&script, "#!/bin/sh\necho partial\necho boom >&2\nexit 3\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = run_script_with_args(&script, &[]).expect("script ran");
+        assert_eq!(run.exit_code, Some(3));
+        assert_eq!(run.stdout.trim(), "partial");
+        assert_eq!(run.stderr.trim(), "boom");
+        assert!(!run.timed_out);
     }
 
     #[test]
@@ -868,8 +900,12 @@ curl "wttr.in/$1?format=$2"
         std::fs::write(&script, "#!/bin/sh\nseq 1 30000\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let stdout = super::run_script_stdout_with_args(&script, &[]).expect("run script");
-        assert!(stdout.ends_with("30000\n"), "got {} bytes", stdout.len());
+        let run = super::run_script_with_args(&script, &[]).expect("run script");
+        assert!(
+            run.stdout.ends_with("30000\n"),
+            "got {} bytes",
+            run.stdout.len()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

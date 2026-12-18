@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::action::{Action, ActionKind, ActionRisk};
 
@@ -37,7 +38,7 @@ impl BrowserTab {
         };
 
         Action {
-            category: "Browser Tab".to_string(),
+            category: "Browser tab".to_string(),
             title: self.title.clone(),
             subtitle,
             icon_name: self.icon.clone(),
@@ -47,6 +48,9 @@ impl BrowserTab {
             score,
             capabilities: crate::action::CapabilitySet::trusted(),
             origin: None,
+            snippet_id: None,
+            snippet_prefix: String::new(),
+            runs_in_terminal: false,
         }
     }
 }
@@ -59,6 +63,43 @@ type TabCache = Mutex<Option<(Instant, Vec<BrowserTab>)>>;
 fn tab_cache() -> &'static TabCache {
     static CACHE: OnceLock<TabCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// A session file's parse, valid while its mtime and size stay put (R4.8).
+type ParsedTabs = HashMap<PathBuf, ((SystemTime, u64), Vec<BrowserTab>)>;
+
+fn parsed_cache() -> &'static Mutex<ParsedTabs> {
+    static CACHE: OnceLock<Mutex<ParsedTabs>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// The tabs `parse` finds in `path`, re-read and re-parsed only when the file
+/// changed. Decompressing and parsing a large `recovery.jsonlz4` is the cost
+/// of the TTL refresh; an untouched session file costs one `stat`. A file
+/// that cannot be stamped is parsed every time.
+fn tabs_from_file_cached<F>(cache: &Mutex<ParsedTabs>, path: &Path, parse: F) -> Vec<BrowserTab>
+where
+    F: FnOnce() -> Vec<BrowserTab>,
+{
+    let Some(stamp) = file_stamp(path) else {
+        return parse();
+    };
+    if let Ok(cache) = cache.lock()
+        && let Some((cached, tabs)) = cache.get(path)
+        && *cached == stamp
+    {
+        return tabs.clone();
+    }
+    let tabs = parse();
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(path.to_path_buf(), (stamp, tabs.clone()));
+    }
+    tabs
 }
 
 /// Open tabs, cached for [`TAB_CACHE_TTL`] (M-8).
@@ -148,10 +189,8 @@ pub fn collect_open_tabs() -> Vec<BrowserTab> {
     if let Ok(entries) = fs::read_dir(&firefox_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir()
-                && let Some(content) = read_session_store(&path.join("sessionstore-backups"))
-            {
-                tabs.extend(parse_firefox_json(&content));
+            if path.is_dir() {
+                tabs.extend(firefox_profile_tabs(parsed_cache(), &path));
             }
         }
     }
@@ -176,14 +215,34 @@ pub fn collect_open_tabs() -> Vec<BrowserTab> {
     ];
 
     for (browser, icon, path_str) in chromium_paths {
-        if Path::new(&path_str).is_file()
-            && let Ok(content) = fs::read_to_string(&path_str)
-        {
-            tabs.extend(parse_chromium_bookmarks(&content, browser, icon));
+        let path = Path::new(&path_str);
+        if path.is_file() {
+            tabs.extend(tabs_from_file_cached(parsed_cache(), path, || {
+                fs::read_to_string(path)
+                    .map(|content| parse_chromium_bookmarks(&content, browser, icon))
+                    .unwrap_or_default()
+            }));
         }
     }
 
     tabs
+}
+
+/// Tabs of one Firefox profile, keyed by the mtime of the session file that
+/// [`read_session_store`] would read (`recovery.jsonlz4`, else `recovery.js`).
+fn firefox_profile_tabs(cache: &Mutex<ParsedTabs>, profile: &Path) -> Vec<BrowserTab> {
+    let backups = profile.join("sessionstore-backups");
+    let compressed = backups.join("recovery.jsonlz4");
+    let file = if compressed.is_file() {
+        compressed
+    } else {
+        backups.join("recovery.js")
+    };
+    tabs_from_file_cached(cache, &file, || {
+        read_session_store(&backups)
+            .map(|content| parse_firefox_json(&content))
+            .unwrap_or_default()
+    })
 }
 
 /// Read a Firefox session store, preferring the format current Firefox writes.
@@ -381,5 +440,44 @@ mod tests {
         assert_eq!(calls.get(), 1, "the profile walk happens once per TTL");
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1, "the cached tabs are reused");
+    }
+
+    #[test]
+    fn an_unchanged_session_file_is_not_parsed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("sessionstore-backups");
+        fs::create_dir_all(&backups).unwrap();
+        let session = backups.join("recovery.js");
+        let json = |title: &str| {
+            format!(
+                r#"{{"windows":[{{"tabs":[{{"entries":[{{"title":"{title}","url":"https://example.invalid"}}]}}]}}]}}"#
+            )
+        };
+        fs::write(&session, json("first")).unwrap();
+        let cache = Mutex::new(HashMap::new());
+
+        let first = firefox_profile_tabs(&cache, dir.path());
+        assert_eq!(first[0].title, "first");
+
+        // Same mtime and size: the cached parse is served even though the
+        // bytes differ, which proves the file was not read again.
+        let stamp = fs::metadata(&session).unwrap().modified().unwrap();
+        fs::write(&session, json("other")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&session)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(firefox_profile_tabs(&cache, dir.path())[0].title, "first");
+
+        // A new mtime invalidates it.
+        fs::File::options()
+            .write(true)
+            .open(&session)
+            .unwrap()
+            .set_modified(stamp + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(firefox_profile_tabs(&cache, dir.path())[0].title, "other");
     }
 }

@@ -1,7 +1,9 @@
 mod action;
 mod app;
 mod audit;
+mod calc;
 pub mod cli;
+mod clock;
 mod config;
 pub mod deeplink;
 pub mod dmenu;
@@ -10,6 +12,8 @@ pub mod extension_lint;
 mod extensions;
 pub mod logging;
 mod placeholders;
+#[cfg(test)]
+mod privacy_tests;
 mod process;
 mod search;
 mod services;
@@ -22,7 +26,7 @@ pub fn reap_finished_children() -> usize {
     process::reap_finished()
 }
 
-pub use action::{Action, ActionRisk, ExecutionDecision, SecondaryActionKind};
+pub use action::{Action, ActionRisk, ExecutionDecision, Outcome, SecondaryActionKind};
 pub use app::Zeshicast;
 pub use services::audio::VolumeRequest;
 pub use services::brightness::BrightnessRequest;
@@ -31,10 +35,13 @@ pub use services::brightness::BrightnessRequest;
 pub fn reset_encrypted_data(config_dir: &std::path::Path) -> Result<(), String> {
     services::storage::reset_encrypted_data(config_dir).map_err(|error| error.to_string())
 }
-pub use config::{
-    export_config_with_options, import_config, load_global_preferences, resolve_include_history,
-    resolve_include_secrets,
-};
+/// Wait up to `wait` for queued history writes to reach the database
+/// (shutdown of the GUI); `false` when some did not finish in time.
+pub fn flush_pending_storage(wait: std::time::Duration) -> bool {
+    services::storage::flush_all(wait)
+}
+pub use config::{load_global_preferences, resolve_include_history, resolve_include_secrets};
+pub use services::backup::{export_config_with_options, import_config};
 
 #[cfg(test)]
 mod tests {
@@ -316,23 +323,24 @@ mod tests {
     #[test]
     fn secondary_actions_include_pin_for_unpinned_action() {
         let app = crate::app::Zeshicast {
-            apps: Vec::new(),
+            apps: std::sync::Arc::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
+            snippets: std::sync::Arc::default(),
+            commands: std::sync::Arc::default(),
             clipboard_history: Vec::new(),
-            scripts: Vec::new(),
+            scripts: std::sync::Arc::default(),
             clipboard_timestamps: HashMap::new(),
             calc_history: Vec::new(),
-            preferences: HashMap::new(),
+            preferences: std::sync::Arc::default(),
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: std::sync::Arc::default(),
+            extensions: std::sync::Arc::default(),
             files: Default::default(),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir: PathBuf::from("/tmp/zeshicast-test"),
         };
         let action = crate::action::Action::new(
@@ -355,23 +363,24 @@ mod tests {
     #[test]
     fn clipboard_secondary_actions_include_delete_and_clear() {
         let app = crate::app::Zeshicast {
-            apps: Vec::new(),
+            apps: std::sync::Arc::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
+            snippets: std::sync::Arc::default(),
+            commands: std::sync::Arc::default(),
             clipboard_history: vec!["secret".to_string()],
-            scripts: Vec::new(),
+            scripts: std::sync::Arc::default(),
             clipboard_timestamps: HashMap::new(),
             calc_history: Vec::new(),
-            preferences: HashMap::new(),
+            preferences: std::sync::Arc::default(),
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: std::sync::Arc::default(),
+            extensions: std::sync::Arc::default(),
             files: Default::default(),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir: PathBuf::from("/tmp/zeshicast-test"),
         };
         let action = crate::action::Action::new(
@@ -1107,14 +1116,14 @@ DEPLOY_TOKEN = "{{pref:token}}"
     #[test]
     fn system_actions_hide_hazardous_entries_without_explicit_prefix() {
         let regular = crate::search::system::search_system_actions("power");
-        assert!(regular.iter().all(|action| action.title != "Power Off"));
+        assert!(regular.iter().all(|action| action.title != "Power off"));
 
         let explicit = crate::search::system::search_system_actions("system power");
-        assert!(explicit.iter().any(|action| action.title == "Power Off"));
+        assert!(explicit.iter().any(|action| action.title == "Power off"));
         assert_eq!(
             explicit
                 .iter()
-                .find(|action| action.title == "Power Off")
+                .find(|action| action.title == "Power off")
                 .map(|action| action.risk),
             Some(crate::action::ActionRisk::SystemPower)
         );
@@ -1153,14 +1162,14 @@ DEPLOY_TOKEN = "{{pref:token}}"
     fn media_actions_show_on_media_prefix() {
         let results = crate::search::media::search_media_actions("media");
         assert!(!results.is_empty());
-        assert!(results.iter().any(|a| a.title == "Play/Pause"));
-        assert!(results.iter().any(|a| a.title == "Next Track"));
+        assert!(results.iter().any(|a| a.title == "Play/pause"));
+        assert!(results.iter().any(|a| a.title == "Next track"));
     }
 
     #[test]
     fn media_actions_fuzzy_match_without_prefix() {
         let results = crate::search::media::search_media_actions("pause");
-        assert!(results.iter().any(|a| a.title == "Play/Pause"));
+        assert!(results.iter().any(|a| a.title == "Play/pause"));
     }
 
     #[test]
@@ -1168,35 +1177,36 @@ DEPLOY_TOKEN = "{{pref:token}}"
         let results = crate::search::notifications::search_notification_actions("notify");
         assert!(!results.is_empty());
         assert!(results.iter().all(|a| a.category == "Notifications"));
-        assert!(results.iter().any(|a| a.title == "Toggle Do Not Disturb"));
+        assert!(results.iter().any(|a| a.title == "Toggle do not disturb"));
     }
 
     #[test]
     fn notification_actions_match_dnd_prefix() {
         let results = crate::search::notifications::search_notification_actions("dnd");
-        assert!(results.iter().any(|a| a.title == "Toggle Do Not Disturb"));
+        assert!(results.iter().any(|a| a.title == "Toggle do not disturb"));
     }
 
     #[test]
     fn launcher_commands_are_searchable() {
         let app = crate::app::Zeshicast {
-            apps: Vec::new(),
+            apps: std::sync::Arc::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
+            snippets: std::sync::Arc::default(),
+            commands: std::sync::Arc::default(),
             clipboard_history: Vec::new(),
-            scripts: Vec::new(),
+            scripts: std::sync::Arc::default(),
             clipboard_timestamps: HashMap::new(),
             calc_history: Vec::new(),
-            preferences: HashMap::new(),
+            preferences: std::sync::Arc::default(),
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: std::sync::Arc::default(),
+            extensions: std::sync::Arc::default(),
             files: Default::default(),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir: PathBuf::from("/tmp/zeshicast-test"),
         };
 
@@ -1246,23 +1256,24 @@ DEPLOY_TOKEN = "{{pref:token}}"
         preferences.insert("ai_enabled".to_string(), "false".to_string());
 
         let app = crate::app::Zeshicast {
-            apps: Vec::new(),
+            apps: std::sync::Arc::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
+            snippets: std::sync::Arc::default(),
+            commands: std::sync::Arc::default(),
             clipboard_history: Vec::new(),
-            scripts: Vec::new(),
+            scripts: std::sync::Arc::default(),
             clipboard_timestamps: HashMap::new(),
             calc_history: Vec::new(),
-            preferences,
+            preferences: preferences.into(),
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: std::sync::Arc::default(),
+            extensions: std::sync::Arc::default(),
             files: Default::default(),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir: PathBuf::from("/tmp/zeshicast-test"),
         };
 

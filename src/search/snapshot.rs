@@ -11,14 +11,16 @@
 //! builds it, and a missing field would not compile.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::action::{Action, ActionKind, LauncherCommand, ShellCommand};
-use crate::app::CalcHistoryEntry;
-use crate::app::preference_enabled_value;
 use crate::config::normalize_alias;
+use crate::config::preference_enabled_value;
 use crate::extensions::ExtensionManifest;
 use crate::placeholders::PlaceholderContext;
-use crate::search::apps::{AppEntry, app_action};
+use crate::search::apps::{AppEntry, TerminalPick, app_action};
+use crate::search::calculator::CalcHistoryEntry;
+use crate::search::clipboard::ClipboardSnapshot;
 use crate::search::commands::CommandEntry;
 use crate::search::files;
 use crate::search::files::FileEntry;
@@ -43,18 +45,22 @@ const WRONG_LAYOUT_PENALTY: i32 = 50;
 /// Everything `search` reads from the application.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchData {
-    pub apps: Vec<AppEntry>,
+    pub apps: Arc<Vec<AppEntry>>,
     pub quicklinks: Vec<NamedValue>,
-    pub snippets: Vec<NamedValue>,
-    pub commands: Vec<CommandEntry>,
-    pub scripts: Vec<ScriptEntry>,
-    pub clipboard_history: Vec<String>,
-    pub preferences: HashMap<String, String>,
+    pub snippets: Arc<Vec<NamedValue>>,
+    pub commands: Arc<Vec<CommandEntry>>,
+    pub scripts: Arc<Vec<ScriptEntry>>,
+    /// Shared and pre-lowercased (R4.8).
+    pub clipboard_history: std::sync::Arc<ClipboardSnapshot>,
+    pub preferences: Arc<HashMap<String, String>>,
     pub aliases: HashMap<String, String>,
     pub pins: HashSet<String>,
     pub recent: Vec<String>,
-    pub frequencies: HashMap<String, u32>,
-    pub extensions: Vec<ExtensionManifest>,
+    pub frequencies: Arc<HashMap<String, u32>>,
+    /// The database cipher, for the keyed `usage` identity of clipboard,
+    /// snippet and calculator rows (R1.7); `None` without a key.
+    pub usage_cipher: Option<std::sync::Arc<crate::services::crypto::Cipher>>,
+    pub extensions: Arc<Vec<ExtensionManifest>>,
     pub files: std::sync::Arc<Vec<FileEntry>>,
     pub calc_history: Vec<CalcHistoryEntry>,
 }
@@ -152,7 +158,10 @@ impl SearchData {
         };
 
         let mut providers: Vec<Box<dyn SearchProvider + '_>> = vec![
-            Box::new(AppsProvider { apps: &self.apps }),
+            Box::new(AppsProvider {
+                apps: &self.apps,
+                terminal: self.preferences.get("default_terminal").map(String::as_str),
+            }),
             Box::new(NamedValuesProvider {
                 category: "Quicklink",
                 entries: &self.quicklinks,
@@ -263,7 +272,9 @@ impl SearchData {
             placeholders: context,
         };
 
-        actions.extend(self.apps.iter().map(|app| app_action(app, 20)));
+        let terminal =
+            TerminalPick::new(self.preferences.get("default_terminal").map(String::as_str));
+        actions.extend(self.apps.iter().map(|app| app_action(app, 20, &terminal)));
         actions.extend(self.launcher_actions(""));
         actions.extend(search_system_actions("system"));
         actions.extend(search_audio_actions("audio"));
@@ -318,7 +329,7 @@ impl SearchData {
     fn launcher_actions(&self, query: &str) -> Vec<Action> {
         let candidates = [
             (
-                "AI Chat",
+                "AI chat",
                 "Ask a local Ollama-compatible model",
                 "system-search-symbolic",
                 "ai chat assistant ollama local model",
@@ -326,7 +337,7 @@ impl SearchData {
                 "ai_enabled",
             ),
             (
-                "Audio Mixer",
+                "Audio mixer",
                 "Open output, input and application volumes",
                 "audio-volume-high-symbolic",
                 "audio mixer volume output input microphone applications pipewire wpctl",
@@ -342,7 +353,7 @@ impl SearchData {
                 "dashboard_enabled",
             ),
             (
-                "System Monitor",
+                "System monitor",
                 "Open detailed system status",
                 "utilities-system-monitor-symbolic",
                 "system monitor processes cpu memory disk load status",
@@ -374,7 +385,7 @@ impl SearchData {
                 "notifications_enabled",
             ),
             (
-                "Emoji Picker",
+                "Emoji picker",
                 "Browse and copy emoji by category",
                 "face-smile-symbolic",
                 "emoji picker emoticons symbols faces",
@@ -382,7 +393,7 @@ impl SearchData {
                 "dashboard_enabled",
             ),
             (
-                "Font Browser",
+                "Font browser",
                 "Browse installed system fonts with live preview",
                 "applications-fonts-symbolic",
                 "fonts typography typeface preview system",
@@ -390,7 +401,7 @@ impl SearchData {
                 "dashboard_enabled",
             ),
             (
-                "Window Grid",
+                "Window grid",
                 "Tile and snap active window across monitor",
                 "view-grid-symbolic",
                 "window grid tile snap split resize left right fullscreen thirds",
@@ -428,16 +439,20 @@ impl SearchData {
         let mut score = 0;
         let title_lower = action.title.to_lowercase();
         let identity_lower = action.identity().to_lowercase();
+        let usage_lower = match crate::services::crypto::usage_identity(
+            &action.category,
+            &action.value(),
+            self.usage_cipher.as_deref(),
+        ) {
+            Some(identity) => identity.to_lowercase(),
+            None => identity_lower.clone(),
+        };
 
         if self.pins.contains(&title_lower) || self.pins.contains(&identity_lower) {
             score += 700;
         }
 
-        if let Some(index) = self
-            .recent
-            .iter()
-            .position(|entry| entry == &identity_lower)
-        {
+        if let Some(index) = self.recent.iter().position(|entry| entry == &usage_lower) {
             score += if query.is_empty() {
                 650 - index as i32
             } else {
@@ -445,7 +460,7 @@ impl SearchData {
             };
         }
 
-        if let Some(&count) = self.frequencies.get(&identity_lower) {
+        if let Some(&count) = self.frequencies.get(&usage_lower) {
             let freq_score = ((count as f32).ln() * 15.0).min(100.0) as i32;
             score += if query.is_empty() {
                 freq_score
@@ -473,6 +488,7 @@ impl SearchData {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn data_matching_everywhere() -> SearchData {
         let app = crate::search::apps::parse_desktop_content(
@@ -480,18 +496,21 @@ mod tests {
         )
         .expect("valid desktop entry");
         SearchData {
-            apps: vec![app],
+            apps: Arc::new(vec![app]),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
-            scripts: Vec::new(),
-            clipboard_history: vec!["invoice for march".to_string()],
-            preferences: HashMap::new(),
+            snippets: Arc::default(),
+            commands: Arc::default(),
+            scripts: Arc::default(),
+            clipboard_history: Arc::new(ClipboardSnapshot::new(vec![
+                "invoice for march".to_string(),
+            ])),
+            preferences: Arc::default(),
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: Arc::default(),
+            usage_cipher: None,
+            extensions: Arc::default(),
             files: std::sync::Arc::new(vec![FileEntry::new(
                 "invoice.pdf",
                 PathBuf::from("/home/user/Downloads/invoice.pdf"),
@@ -591,7 +610,7 @@ mod tests {
     #[test]
     fn files_in_root_can_be_turned_off() {
         let mut data = data_matching_everywhere();
-        data.preferences
+        Arc::make_mut(&mut data.preferences)
             .insert("files_in_root".to_string(), "false".to_string());
         assert!(
             !titles(&data, "invoice")
@@ -608,6 +627,7 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use std::sync::Arc;
 
     fn data(apps: &[&str], clipboard: &[&str]) -> SearchData {
         SearchData {
@@ -620,18 +640,22 @@ mod layout_tests {
                     ))
                     .expect("valid desktop entry")
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
-            scripts: Vec::new(),
-            clipboard_history: clipboard.iter().map(|text| (*text).to_string()).collect(),
-            preferences: HashMap::new(),
+            snippets: Arc::default(),
+            commands: Arc::default(),
+            scripts: Arc::default(),
+            clipboard_history: Arc::new(ClipboardSnapshot::new(
+                clipboard.iter().map(|text| (*text).to_string()).collect(),
+            )),
+            preferences: Arc::default(),
             aliases: HashMap::new(),
             pins: HashSet::new(),
             recent: Vec::new(),
-            frequencies: HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: Arc::default(),
+            usage_cipher: None,
+            extensions: Arc::default(),
             files: Default::default(),
             calc_history: Vec::new(),
         }

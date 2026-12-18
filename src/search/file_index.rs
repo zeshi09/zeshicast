@@ -78,6 +78,52 @@ pub(crate) struct FileIndex {
     gitignores: GitIgnores,
     limit: usize,
     entries: HashMap<PathBuf, Indexed>,
+    /// parent → indexed children, so a rescan or a removal looks at one
+    /// folder's entries instead of every entry (R4.8). Kept in step with
+    /// `entries` by `add` and `take`.
+    children: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// Entries `make_room_for` may evict, deepest first (then by path), kept
+    /// in step with `entries` by `add` and `take` so a full index finds its
+    /// victim without scanning every entry per added file.
+    evictable: BTreeSet<(std::cmp::Reverse<usize>, PathBuf)>,
+    /// Test probe: eviction candidates examined by `make_room_for`.
+    #[cfg(test)]
+    eviction_probes: usize,
+}
+
+/// Index fill above which a rebuild is wanted (R5.5).
+const REBUILD_FILL: f64 = 0.95;
+/// A rebuild is due this long after the last one…
+const REBUILD_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// …and a full index is rebuilt at most this often.
+const REBUILD_MIN_GAP: Duration = Duration::from_secs(60 * 60);
+/// How often the watcher thread wakes up to consider a rebuild.
+const REBUILD_CHECK: Duration = Duration::from_secs(10 * 60);
+
+/// Whether the index should be rebuilt from scratch (R5.5). Pure: the caller
+/// supplies the time since the last rebuild (`None` when this run has not
+/// rebuilt yet) and the fill ratio.
+///
+/// Live additions only ever add and evict; a periodic walk drops stale
+/// entries and re-balances the priority roots. A nearly full index is
+/// rebuilt on its own, but not more often than [`REBUILD_MIN_GAP`].
+///
+/// `fill_after_last` is the fill the previous rebuild ended with: when even a
+/// fresh walk left the index above the threshold, another walk would not help
+/// and only the daily cadence applies (otherwise `$HOME` is re-walked hourly).
+pub(crate) fn rebuild_due(
+    since_last: Option<Duration>,
+    fill: f64,
+    fill_after_last: Option<f64>,
+) -> bool {
+    let walk_can_help = fill_after_last.is_none_or(|after| after <= REBUILD_FILL);
+    match since_last {
+        Some(since) => {
+            since >= REBUILD_EVERY
+                || (fill > REBUILD_FILL && walk_can_help && since >= REBUILD_MIN_GAP)
+        }
+        None => fill > REBUILD_FILL && walk_can_help,
+    }
 }
 
 /// `.gitignore` rules for repositories below the catch-all root.
@@ -101,7 +147,7 @@ impl FileIndex {
     /// A full walk, as the index was built before Q6.1.
     pub(crate) fn build(roots: Vec<PathBuf>, excludes: Excludes) -> Self {
         let walked = load_file_index_excluding(&roots, MAX_INDEXED_FILES, &excludes);
-        let entries = walked
+        let entries: Vec<_> = walked
             .into_iter()
             .map(|file| {
                 let mtime = if file.is_dir {
@@ -118,39 +164,127 @@ impl FileIndex {
                 )
             })
             .collect();
-        Self {
-            gitignores: gitignores_for(&roots),
-            roots,
-            excludes,
-            limit: LIVE_LIMIT,
-            entries,
-        }
-    }
-
-    /// The index as the database stored it, minus rows that are no longer
-    /// under a root or are excluded now.
-    pub(crate) fn from_rows(roots: Vec<PathBuf>, excludes: Excludes, rows: Vec<FileRow>) -> Self {
         let mut index = Self {
             gitignores: gitignores_for(&roots),
             roots,
             excludes,
             limit: LIVE_LIMIT,
             entries: HashMap::new(),
+            children: HashMap::new(),
+            evictable: BTreeSet::new(),
+            #[cfg(test)]
+            eviction_probes: 0,
         };
+        index.add_all(entries);
+        index
+    }
+
+    fn add_all(&mut self, entries: impl IntoIterator<Item = (PathBuf, Indexed)>) {
+        for (path, entry) in entries {
+            self.add(path, entry);
+        }
+    }
+
+    /// The one way to insert into `entries`, so `children` cannot drift.
+    fn add(&mut self, path: PathBuf, entry: Indexed) {
+        if let Some(parent) = path.parent() {
+            self.children
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(path.clone());
+        }
+        if self.may_evict(&path) {
+            self.evictable.insert(Self::eviction_key(&path));
+        }
+        self.entries.insert(path, entry);
+    }
+
+    /// The one way to remove from `entries`.
+    fn take(&mut self, path: &Path) -> Option<Indexed> {
+        let entry = self.entries.remove(path)?;
+        self.evictable.remove(&Self::eviction_key(path));
+        if let Some(parent) = path.parent()
+            && let Some(siblings) = self.children.get_mut(parent)
+        {
+            siblings.remove(path);
+            if siblings.is_empty() {
+                self.children.remove(parent);
+            }
+        }
+        Some(entry)
+    }
+
+    fn eviction_key(path: &Path) -> (std::cmp::Reverse<usize>, PathBuf) {
+        (
+            std::cmp::Reverse(path.components().count()),
+            path.to_path_buf(),
+        )
+    }
+
+    /// Only the catch-all root holds it, and it is not a top-level entry.
+    fn may_evict(&self, path: &Path) -> bool {
+        self.priority_root_of(path).is_none() && self.depth_of(path).is_some_and(|depth| depth > 1)
+    }
+
+    /// Indexed children of `dir`, sorted for a stable order.
+    fn children_of(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut children: Vec<_> = self
+            .children
+            .get(dir)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        children.sort();
+        children
+    }
+
+    /// How full the index is, `0.0..=1.0+`.
+    pub(crate) fn fill_ratio(&self) -> f64 {
+        self.entries.len() as f64 / self.limit.max(1) as f64
+    }
+
+    /// The index as the database stored it, minus rows that are no longer
+    /// under a root or are excluded now.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_rows(roots: Vec<PathBuf>, excludes: Excludes, rows: Vec<FileRow>) -> Self {
+        Self::from_rows_partitioned(roots, excludes, rows).0
+    }
+
+    /// [`Self::from_rows`], plus the stored paths that no longer belong to the
+    /// index: those are dropped from the `files` table by `load_or_build`
+    /// (R1.8).
+    pub(crate) fn from_rows_partitioned(
+        roots: Vec<PathBuf>,
+        excludes: Excludes,
+        rows: Vec<FileRow>,
+    ) -> (Self, Vec<PathBuf>) {
+        let mut index = Self {
+            gitignores: gitignores_for(&roots),
+            roots,
+            excludes,
+            limit: LIVE_LIMIT,
+            entries: HashMap::new(),
+            children: HashMap::new(),
+            evictable: BTreeSet::new(),
+            #[cfg(test)]
+            eviction_probes: 0,
+        };
+        let mut dropped = Vec::new();
         // Files share folders: judge each folder once, not once per file.
         let mut folders = HashMap::new();
         for row in rows {
             if index.keeps_in(&row.path, row.is_dir, &mut folders) {
-                index.entries.insert(
+                index.add(
                     row.path,
                     Indexed {
                         is_dir: row.is_dir,
                         mtime: row.mtime,
                     },
                 );
+            } else {
+                dropped.push(row.path);
             }
         }
-        index
+        (index, dropped)
     }
 
     #[cfg(test)]
@@ -310,15 +444,15 @@ impl FileIndex {
         stale
     }
 
+    /// Remove `top` and everything indexed below it. Walks the parent →
+    /// children map, so it touches only that subtree (R4.8).
     fn remove_tree(&mut self, top: &Path, changes: &mut Changes) {
-        let doomed: Vec<_> = self
-            .entries
-            .keys()
-            .filter(|path| path.starts_with(top))
-            .cloned()
-            .collect();
-        for path in doomed {
-            if let Some(entry) = self.entries.remove(&path) {
+        let mut stack = vec![top.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            if let Some(children) = self.children.get(&path) {
+                stack.extend(children.iter().cloned());
+            }
+            if let Some(entry) = self.take(&path) {
                 if entry.is_dir {
                     changes.dirs_removed.push(path.clone());
                 }
@@ -344,13 +478,7 @@ impl FileIndex {
         let meta = fs::symlink_metadata(dir).ok().filter(fs::Metadata::is_dir);
         let Some(meta) = meta else {
             if is_root {
-                let children: Vec<_> = self
-                    .entries
-                    .keys()
-                    .filter(|path| path.parent() == Some(dir))
-                    .cloned()
-                    .collect();
-                for child in children {
+                for child in self.children_of(dir) {
                     self.remove_tree(&child, &mut changes);
                 }
             } else {
@@ -370,13 +498,8 @@ impl FileIndex {
         }
 
         let present = self.list(dir);
-        let indexed_children: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(path, _)| path.parent() == Some(dir))
-            .map(|(path, entry)| (path.clone(), entry.is_dir))
-            .collect();
-        for (child, is_dir) in indexed_children {
+        for child in self.children_of(dir) {
+            let is_dir = self.entries.get(&child).is_some_and(|entry| entry.is_dir);
             if present.get(&child) != Some(&is_dir) {
                 self.remove_tree(&child, &mut changes);
             }
@@ -421,9 +544,35 @@ impl FileIndex {
             .collect()
     }
 
+    /// The priority root (every root but the catch-all) `path` is under.
+    fn priority_root_of(&self, path: &Path) -> Option<&PathBuf> {
+        let (_, priority) = self.roots.split_last()?;
+        priority.iter().find(|root| path.starts_with(root))
+    }
+
+    /// A full index still takes a file from a priority folder such as
+    /// `~/Downloads` (R5.5): the deepest entry that only the catch-all root
+    /// holds is evicted for it. Top-level entries of a root stay, and a
+    /// catch-all path never evicts anything. `false` when nothing may go.
+    fn make_room_for(&mut self, path: &Path, changes: &mut Changes) -> bool {
+        if self.priority_root_of(path).is_none() {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.eviction_probes += 1;
+        }
+        let victim = self.evictable.first().map(|(_, path)| path.clone());
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.remove_tree(&victim, changes);
+        true
+    }
+
     /// Add one path; `false` once the index is full.
     fn insert(&mut self, path: &Path, is_dir: bool, changes: &mut Changes) -> bool {
-        if self.entries.len() >= self.limit {
+        if self.entries.len() >= self.limit && !self.make_room_for(path, changes) {
             return false;
         }
         let mtime = if is_dir {
@@ -431,8 +580,7 @@ impl FileIndex {
         } else {
             0
         };
-        self.entries
-            .insert(path.to_path_buf(), Indexed { is_dir, mtime });
+        self.add(path.to_path_buf(), Indexed { is_dir, mtime });
         changes.upserted.push(path.to_path_buf());
         if is_dir {
             changes.dirs_added.push(path.to_path_buf());
@@ -462,6 +610,39 @@ impl FileIndex {
                 }
             }
         }
+    }
+
+    /// Walk the roots afresh and bring the index to what the walk finds, as
+    /// the first scan would (R5.5). Returns the difference, so the watcher,
+    /// the database and the published snapshot follow like after a rescan.
+    pub(crate) fn rebuild(&mut self) -> Changes {
+        self.gitignores.forget();
+        let fresh = Self::build(self.roots.clone(), self.excludes.clone());
+        let mut changes = Changes::default();
+        for (path, old) in &self.entries {
+            if !fresh.entries.contains_key(path) {
+                changes.removed.push(path.clone());
+                if old.is_dir {
+                    changes.dirs_removed.push(path.clone());
+                }
+            }
+        }
+        for (path, new) in &fresh.entries {
+            match self.entries.get(path) {
+                None => {
+                    changes.upserted.push(path.clone());
+                    if new.is_dir {
+                        changes.dirs_added.push(path.clone());
+                    }
+                }
+                Some(old) if old != new => changes.upserted.push(path.clone()),
+                Some(_) => {}
+            }
+        }
+        self.entries = fresh.entries;
+        self.children = fresh.children;
+        self.evictable = fresh.evictable;
+        changes
     }
 
     /// Rescan each folder, parents before children.
@@ -667,7 +848,12 @@ pub(crate) fn load_or_build(
         save(config_dir, &index, &Changes::default(), true);
         return index;
     }
-    let mut index = FileIndex::from_rows(roots, excludes, rows);
+    let (mut index, dropped) = FileIndex::from_rows_partitioned(roots, excludes, rows);
+    if !dropped.is_empty()
+        && let Err(error) = storage::files_apply(config_dir, &[], &dropped, false)
+    {
+        log::warn!("could not drop excluded rows from the file index: {error}");
+    }
     let stale = index.stale_dirs();
     let changes = index.rescan_all(stale);
     save(config_dir, &index, &changes, false);
@@ -692,8 +878,19 @@ pub(crate) type Publish = Box<dyn Fn(Arc<Vec<FileEntry>>) -> bool + Send>;
 /// snapshots (it returns `false` once nobody listens). Runs on its own thread.
 pub(crate) fn watch_forever(
     config_dir: &Path,
+    index: FileIndex,
+    publish: impl Fn(Arc<Vec<FileEntry>>) -> bool,
+) {
+    watch_until_ready(config_dir, index, publish, || {});
+}
+
+/// [`watch_forever`] that calls `ready` once every watch is in place, so a
+/// caller (a test) can change the disk knowing the change will be seen.
+fn watch_until_ready(
+    config_dir: &Path,
     mut index: FileIndex,
     publish: impl Fn(Arc<Vec<FileEntry>>) -> bool,
+    ready: impl FnOnce(),
 ) {
     let mut watcher = match Watcher::new() {
         Ok(watcher) => watcher,
@@ -708,14 +905,23 @@ pub(crate) fn watch_forever(
         }
     }
     log::info!(
-        "file index: {} entries, {} folders watched",
+        "file index: {} entries ({:.0}% of the limit), {} folders watched",
         index.len(),
+        index.fill_ratio() * 100.0,
         watcher.len()
     );
+    ready();
 
     let mut debouncer = Debouncer::default();
+    // Counted from the start, so the daily rebuild is due 24 h after launch.
+    let mut last_rebuild: Option<Instant> = Some(Instant::now());
+    let mut fill_after_rebuild: Option<f64> = None;
     loop {
-        let events = match watcher.wait(debouncer.wait_for(Instant::now())) {
+        // Wake up now and then even when nothing changes, to consider a rebuild.
+        let timeout = debouncer
+            .wait_for(Instant::now())
+            .map_or(REBUILD_CHECK, |wait| wait.min(REBUILD_CHECK));
+        let events = match watcher.wait(Some(timeout)) {
             Ok(events) => events,
             Err(error) => {
                 log::warn!("file index: inotify failed ({error}); live updates stop");
@@ -733,10 +939,24 @@ pub(crate) fn watch_forever(
                 }
             }
         }
-        let Some(dirs) = debouncer.take(Instant::now()) else {
+        let dirs = debouncer.take(Instant::now());
+        let since_last = last_rebuild.map(|at| at.elapsed());
+        let changes = if rebuild_due(since_last, index.fill_ratio(), fill_after_rebuild) {
+            // The walk sees everything the pending rescans would.
+            let changes = index.rebuild();
+            last_rebuild = Some(Instant::now());
+            fill_after_rebuild = Some(index.fill_ratio());
+            log::info!(
+                "file index: rebuilt, {} entries ({:.0}% of the limit)",
+                index.len(),
+                index.fill_ratio() * 100.0
+            );
+            changes
+        } else if let Some(dirs) = dirs {
+            index.rescan_all(dirs)
+        } else {
             continue;
         };
-        let changes = index.rescan_all(dirs);
         if changes.is_empty() {
             continue;
         }
@@ -793,6 +1013,10 @@ mod tests {
             excludes: Excludes::parse("~/Documents/secret, build", home),
             limit: LIVE_LIMIT,
             entries: HashMap::new(),
+            children: HashMap::new(),
+            evictable: BTreeSet::new(),
+            #[cfg(test)]
+            eviction_probes: 0,
         };
         let paths = [
             "/home/u",
@@ -906,7 +1130,7 @@ mod tests {
 
     #[test]
     fn the_debounce_waits_for_quiet_but_not_forever() {
-        let start = Instant::now();
+        let start = crate::clock::origin();
         let ms = Duration::from_millis;
         let mut debouncer = Debouncer::new(ms(400), ms(3000));
         assert_eq!(debouncer.wait_for(start), None);
@@ -988,8 +1212,13 @@ mod tests {
         assert_eq!(index.stale_dirs(), roots);
 
         // A file saved while the daemon was down is found on the next start.
-        std::thread::sleep(Duration::from_millis(20));
         touch(&home.join("Documents/notes/c.md"));
+        // A fixed future mtime, so the folder differs from the stored one even
+        // when the filesystem's timestamps are too coarse to tell.
+        fs::File::open(home.join("Documents/notes"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(4_000_000_000))
+            .unwrap();
         let index = FileIndex::from_rows(
             roots.clone(),
             Excludes::default(),
@@ -1033,6 +1262,33 @@ mod tests {
             rows,
         );
         assert_eq!(names(&index), vec!["notes.md"]);
+
+        // R1.8: the rows already stored in the database go away on the next
+        // start, not only from the in-memory index.
+        let config = temp("exclude-later-config");
+        touch(&home.join("Videos/a.mkv"));
+        touch(&home.join("notes.md"));
+        let roots = vec![home.to_path_buf()];
+        let first = load_or_build(config.path(), roots.clone(), Excludes::default());
+        assert!(names(&first).contains(&"a.mkv".to_string()));
+        let second = load_or_build(config.path(), roots, Excludes::parse("Videos", home));
+        assert_eq!(names(&second), vec!["notes.md"]);
+        let stored: Vec<PathBuf> = storage::files_load(config.path())
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        assert!(
+            stored.iter().any(|path| path.ends_with("notes.md")),
+            "{stored:?}"
+        );
+        assert!(
+            !stored.iter().any(|path| path.ends_with("Videos")),
+            "{stored:?}"
+        );
+        assert!(
+            !stored.iter().any(|path| path.ends_with("a.mkv")),
+            "{stored:?}"
+        );
     }
 
     #[test]
@@ -1045,16 +1301,22 @@ mod tests {
         let index = load_or_build(config.path(), roots, Excludes::default());
 
         let (sender, receiver) = std::sync::mpsc::channel();
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
         let config_dir = config.path().to_path_buf();
         std::thread::spawn(move || {
-            watch_forever(
+            watch_until_ready(
                 &config_dir,
                 index,
-                Box::new(move |files| sender.send(files).is_ok()),
+                move |files| sender.send(files).is_ok(),
+                move || {
+                    let _ = ready_sender.send(());
+                },
             )
         });
-        // Let the watches be set up before the file appears.
-        std::thread::sleep(Duration::from_millis(200));
+        // The watches must be set up before the file appears.
+        ready_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watcher is set up");
         touch(&downloads.join("invoice.pdf"));
 
         let files = receiver
@@ -1088,5 +1350,165 @@ mod tests {
             events.contains(&WatchEvent::Dirty(home.path().to_path_buf())),
             "{events:?}"
         );
+    }
+
+    /// `children` must always be exactly the parent view of `entries`.
+    fn assert_children_consistent(index: &FileIndex) {
+        let mut expected: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        for path in index.entries.keys() {
+            expected
+                .entry(path.parent().unwrap().to_path_buf())
+                .or_default()
+                .insert(path.clone());
+        }
+        assert_eq!(index.children, expected);
+    }
+
+    #[test]
+    fn the_children_map_follows_additions_and_removals() {
+        let home = temp("children");
+        let home = home.path();
+        touch(&home.join("Code/a/b/one.txt"));
+        touch(&home.join("Code/a/two.txt"));
+        touch(&home.join("Downloads/x.pdf"));
+        let mut index = index_of(home);
+        assert_children_consistent(&index);
+
+        fs::remove_dir_all(home.join("Code/a")).unwrap();
+        touch(&home.join("Code/c/three.txt"));
+        index.rescan_all([home.join("Code")]);
+        assert_children_consistent(&index);
+        let found = names(&index);
+        assert!(!found.contains(&"one.txt".to_string()), "{found:?}");
+        assert!(found.contains(&"three.txt".to_string()), "{found:?}");
+
+        fs::remove_dir_all(home.join("Downloads")).unwrap();
+        index.rescan_all([home.join("Downloads"), home.to_path_buf()]);
+        assert_children_consistent(&index);
+        assert!(!names(&index).contains(&"x.pdf".to_string()));
+    }
+
+    #[test]
+    fn a_full_index_still_takes_a_file_from_downloads() {
+        let home = temp("evict");
+        let home = home.path();
+        touch(&home.join("Downloads/old.pdf"));
+        for n in 0..6 {
+            touch(&home.join(format!("Code/p{n}/src/deep/f{n}.rs")));
+        }
+        let mut index = index_of(home);
+        let limit = index.len();
+        index = index.with_limit(limit);
+        assert!(index.fill_ratio() >= 1.0);
+
+        touch(&home.join("Downloads/new.pdf"));
+        let changes = index.rescan_dir(&home.join("Downloads"));
+
+        let found = names(&index);
+        assert!(found.contains(&"new.pdf".to_string()), "{found:?}");
+        assert!(
+            found.contains(&"old.pdf".to_string()),
+            "priority entries stay"
+        );
+        assert_eq!(index.len(), limit, "one deep entry made room");
+        assert_eq!(changes.removed.len(), 1);
+        let evicted = &changes.removed[0];
+        assert!(evicted.starts_with(home.join("Code")), "{evicted:?}");
+        assert!(
+            evicted.components().count() >= home.join("Code/p0/src/deep").components().count(),
+            "the deepest catch-all entry goes first: {evicted:?}"
+        );
+        assert_children_consistent(&index);
+    }
+
+    #[test]
+    fn a_catch_all_file_does_not_evict_anything_from_a_full_index() {
+        let home = temp("no-evict");
+        let home = home.path();
+        touch(&home.join("Downloads/a.pdf"));
+        touch(&home.join("Code/p/src/f.rs"));
+        let mut index = index_of(home);
+        let limit = index.len();
+        index = index.with_limit(limit);
+
+        touch(&home.join("notes.txt"));
+        index.rescan_dir(home);
+
+        assert!(!names(&index).contains(&"notes.txt".to_string()));
+        assert_eq!(index.len(), limit);
+    }
+
+    #[test]
+    fn a_rebuild_reports_the_difference_to_the_walk() {
+        let home = temp("rebuild");
+        let home = home.path();
+        touch(&home.join("Downloads/keep.pdf"));
+        touch(&home.join("gone.txt"));
+        let mut index = index_of(home);
+        fs::remove_file(home.join("gone.txt")).unwrap();
+        touch(&home.join("Code/p/new.rs"));
+
+        let changes = index.rebuild();
+
+        let found = names(&index);
+        assert!(!found.contains(&"gone.txt".to_string()), "{found:?}");
+        assert!(found.contains(&"new.rs".to_string()), "{found:?}");
+        assert!(changes.removed.contains(&home.join("gone.txt")));
+        assert!(changes.upserted.contains(&home.join("Code/p/new.rs")));
+        assert!(changes.dirs_added.contains(&home.join("Code/p")));
+        assert_children_consistent(&index);
+    }
+
+    #[test]
+    fn rebuild_is_due_daily_or_when_nearly_full() {
+        let hour = Duration::from_secs(3600);
+        // Never rebuilt in this run: only a nearly full index asks for it.
+        assert!(!rebuild_due(None, 0.5, None));
+        assert!(rebuild_due(None, 0.96, None));
+        // Daily, whatever the fill.
+        assert!(!rebuild_due(Some(23 * hour), 0.5, None));
+        assert!(rebuild_due(Some(24 * hour), 0.1, None));
+        // Full: at most once an hour.
+        assert!(!rebuild_due(Some(hour / 2), 0.99, None));
+        assert!(rebuild_due(Some(hour), 0.99, None));
+        assert!(!rebuild_due(Some(2 * hour), 0.95, None));
+        // A rebuild that ended below the threshold may be followed by another.
+        assert!(rebuild_due(Some(hour), 0.99, Some(0.8)));
+    }
+
+    #[test]
+    fn a_rebuild_that_stays_full_falls_back_to_the_daily_cadence() {
+        let hour = Duration::from_secs(3600);
+        assert!(!rebuild_due(Some(2 * hour), 0.99, Some(0.97)));
+        assert!(!rebuild_due(Some(23 * hour), 0.99, Some(0.97)));
+        assert!(rebuild_due(Some(24 * hour), 0.99, Some(0.97)));
+    }
+
+    #[test]
+    fn adding_files_to_a_full_index_does_not_scan_it_per_file() {
+        let home = temp("evict-linear");
+        let home = home.path();
+        touch(&home.join("Downloads/seed.pdf"));
+        for n in 0..40 {
+            touch(&home.join(format!("Code/p{n}/src/f{n}.rs")));
+        }
+        let mut index = index_of(home);
+        let limit = index.len();
+        index = index.with_limit(limit);
+        let added = 20;
+        for n in 0..added {
+            touch(&home.join(format!("Downloads/new{n}.pdf")));
+        }
+        index.rescan_dir(&home.join("Downloads"));
+        assert_eq!(index.len(), limit);
+        // One candidate examined per added file, not one per indexed entry.
+        assert!(
+            index.eviction_probes <= added + 1,
+            "{} probes for {added} files in {limit} entries",
+            index.eviction_probes
+        );
+        let expected = index.entries.keys().filter(|p| index.may_evict(p)).count();
+        assert_eq!(index.evictable.len(), expected);
+        assert_children_consistent(&index);
     }
 }

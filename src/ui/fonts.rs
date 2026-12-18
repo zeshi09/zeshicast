@@ -56,7 +56,9 @@ pub fn ensure_fonts() {
         // on the startup thread; fonts land on disk synchronously above and
         // the cache refresh completes asynchronously.
         thread::spawn(move || {
-            let _ = Command::new("fc-cache").arg("-f").arg(&dir).status();
+            if let Err(error) = Command::new("fc-cache").arg("-f").arg(&dir).status() {
+                log::warn!("fc-cache failed: {error}");
+            }
         });
     }
 }
@@ -137,31 +139,19 @@ pub fn font_browser_view() -> FontBrowserView {
     }
 
     {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(list_system_fonts());
-        });
         let fonts = Rc::clone(&fonts);
         let list_c = list.clone();
         let search_c = search.clone();
         let preview_c = preview_entry.clone();
-        glib::timeout_add_local(
-            std::time::Duration::from_millis(100),
-            move || match receiver.try_recv() {
-                Ok(loaded) => {
-                    *fonts.borrow_mut() = loaded;
-                    populate_font_list(
-                        &list_c,
-                        &fonts.borrow(),
-                        &search_c.text(),
-                        &preview_c.text(),
-                    );
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            },
-        );
+        crate::ui::worker::spawn_blocking_then(list_system_fonts, move |loaded| {
+            *fonts.borrow_mut() = loaded;
+            populate_font_list(
+                &list_c,
+                &fonts.borrow(),
+                &search_c.text(),
+                &preview_c.text(),
+            );
+        });
     }
 
     FontBrowserView {

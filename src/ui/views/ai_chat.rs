@@ -62,6 +62,7 @@ pub fn ai_chat_view() -> AiChatView {
     refresh_models.add_css_class("ai-model-btn");
     refresh_models.set_valign(gtk::Align::Center);
     refresh_models.set_tooltip_text(Some("Refresh models"));
+    crate::ui::a11y::name(&refresh_models, "Refresh models", None);
     model_bar.append(&refresh_models);
 
     root.append(&model_bar);
@@ -137,7 +138,7 @@ pub fn ai_chat_view() -> AiChatView {
     let copy = Button::with_label("Copy");
     copy.add_css_class("action-bar-more");
 
-    let use_clipboard = Button::with_label("Use Clipboard");
+    let use_clipboard = Button::with_label("Use clipboard");
     use_clipboard.add_css_class("action-bar-more");
 
     let save = Button::with_label("Save");

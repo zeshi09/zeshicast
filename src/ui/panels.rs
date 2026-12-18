@@ -31,14 +31,20 @@ pub(crate) fn confirm_action_panel<F>(
     action: &Action,
     title: &str,
     subtitle: &str,
+    confirm_label: &str,
     on_confirm: F,
 ) where
     F: Fn() + 'static,
 {
     let cancelled = action.clone();
-    show_confirmation_panel_inner(parent, title, subtitle, "Confirm", on_confirm, move || {
-        cancelled.audit_cancelled()
-    });
+    show_confirmation_panel_inner(
+        parent,
+        title,
+        subtitle,
+        confirm_label,
+        on_confirm,
+        move || cancelled.audit_cancelled(),
+    );
 }
 
 fn show_confirmation_panel_inner<F, C>(
@@ -132,34 +138,95 @@ fn show_confirmation_panel_inner<F, C>(
     panel.present();
 }
 
+/// R2.11: one inline error line for a panel, hidden until there is something
+/// to say (the old code printed to the terminal where nobody sees it).
+pub(crate) fn panel_error_label() -> Label {
+    let label = Label::new(None);
+    label.add_css_class("panel-error");
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_visible(false);
+    label
+}
+
+pub(crate) fn show_panel_error(label: &Label, message: &str) {
+    label.set_text(message);
+    label.set_visible(true);
+}
+
 pub fn show_alias_panel(
     parent: &ApplicationWindow,
     launcher: &Rc<RefCell<Zeshicast>>,
     action: &Action,
 ) {
-    let Some(panel) = super::action_panel(parent, "Set Alias", 420, 130) else {
+    let Some(panel) = super::action_panel(parent, "Set alias", 420, 170) else {
         return;
     };
     let root = super::panel_root(10, 12);
     let label = super::panel_title(&format!("Alias for {}", action.title));
 
+    let existing_alias = launcher.borrow().alias_for_action(action);
     let entry = Entry::builder()
         .placeholder_text("Alias")
+        .text(existing_alias.as_deref().unwrap_or(""))
         .hexpand(true)
         .build();
     entry.add_css_class("search-entry");
 
-    {
-        let panel = panel.clone();
+    let error = panel_error_label();
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let remove = Button::with_label("Remove alias");
+    remove.set_visible(existing_alias.is_some());
+    let cancel = Button::with_label("Cancel");
+    let save = Button::with_label("Save");
+    save.add_css_class("suggested-action");
+    buttons.append(&remove);
+    buttons.append(&cancel);
+    buttons.append(&save);
+
+    let save_alias: Rc<dyn Fn()> = {
         let launcher = Rc::clone(launcher);
         let action = action.clone();
-        entry.connect_activate(move |entry| {
+        let entry = entry.clone();
+        let error = error.clone();
+        let panel = panel.clone();
+        Rc::new(move || {
             match launcher
                 .borrow_mut()
                 .set_alias_for_action(entry.text().as_str(), &action)
             {
                 Ok(_) => panel.close(),
-                Err(error) => eprintln!("failed to save alias: {error}"),
+                Err(error_message) => {
+                    show_panel_error(&error, &format!("Could not save alias: {error_message}"))
+                }
+            }
+        })
+    };
+    {
+        let save_alias = Rc::clone(&save_alias);
+        entry.connect_activate(move |_| save_alias());
+    }
+    {
+        let panel = panel.clone();
+        cancel.connect_clicked(move |_| panel.close());
+    }
+    {
+        let save_alias = Rc::clone(&save_alias);
+        save.connect_clicked(move |_| save_alias());
+    }
+    {
+        let panel = panel.clone();
+        let launcher = Rc::clone(launcher);
+        let action = action.clone();
+        let error = error.clone();
+        remove.connect_clicked(move |_| {
+            match launcher.borrow_mut().remove_alias_for_action(&action) {
+                Ok(()) => panel.close(),
+                Err(error_message) => {
+                    show_panel_error(&error, &format!("Could not remove alias: {error_message}"))
+                }
             }
         });
     }
@@ -179,6 +246,8 @@ pub fn show_alias_panel(
 
     root.append(&label);
     root.append(&entry);
+    root.append(&error);
+    root.append(&buttons);
     panel.set_child(Some(&root));
     entry.grab_focus();
     panel.present();
@@ -196,11 +265,11 @@ pub fn show_snippet_editor_panel<F>(
     F: Fn() + 'static,
 {
     let panel_title = if snippet_id.is_some() {
-        "Edit Snippet"
+        "Edit snippet"
     } else {
-        "New Snippet"
+        "New snippet"
     };
-    let Some(panel) = super::action_panel(parent, panel_title, 480, 260) else {
+    let Some(panel) = super::action_panel(parent, panel_title, 480, 340) else {
         return;
     };
     let root = super::panel_root(10, 12);
@@ -221,16 +290,34 @@ pub fn show_snippet_editor_panel<F>(
         .build();
     prefix_entry.add_css_class("search-entry");
 
-    let content_entry = Entry::builder()
-        .placeholder_text("Text; {{clipboard}} and {{date}} are filled in")
-        .text(initial_content)
+    // R2.11: snippet bodies can span lines, so the editor uses a TextView in a
+    // scrolled box instead of a single-line Entry.
+    let content_view = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .accepts_tab(false)
         .hexpand(true)
+        .vexpand(true)
         .build();
-    content_entry.add_css_class("search-entry");
+    content_view.set_size_request(-1, 120);
+    content_view.buffer().set_text(initial_content);
+    let content_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_height(120)
+        .child(&content_view)
+        .build();
+    let content_hint = Label::new(Some(
+        "{{clipboard}} and {{date}} are filled in when the snippet runs",
+    ));
+    content_hint.add_css_class("result-subtitle");
+    content_hint.set_xalign(0.0);
 
     root.append(&title_entry);
     root.append(&prefix_entry);
-    root.append(&content_entry);
+    root.append(&content_scroll);
+    root.append(&content_hint);
+
+    let error = panel_error_label();
 
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
@@ -241,6 +328,8 @@ pub fn show_snippet_editor_panel<F>(
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
+
+    root.append(&error);
     root.append(&buttons);
 
     let on_saved: Rc<dyn Fn()> = Rc::new(on_saved);
@@ -248,34 +337,72 @@ pub fn show_snippet_editor_panel<F>(
         let panel = panel.clone();
         cancel.connect_clicked(move |_| panel.close());
     }
-    {
+    let save_snippet: Rc<dyn Fn()> = {
         let panel = panel.clone();
         let launcher = Rc::clone(launcher);
         let on_saved = Rc::clone(&on_saved);
         let title_entry = title_entry.clone();
         let prefix_entry = prefix_entry.clone();
-        let content_entry = content_entry.clone();
-        save.connect_clicked(move |_| {
+        let content_view = content_view.clone();
+        let error = error.clone();
+        Rc::new(move || {
             let title = title_entry.text();
             let prefix = prefix_entry.text();
-            let content = content_entry.text();
-            if !title.trim().is_empty() && !content.trim().is_empty() {
-                if let Err(error) = launcher.borrow_mut().save_snippet(
-                    snippet_id,
-                    title.as_str(),
-                    prefix.as_str(),
-                    content.as_str(),
-                    &[],
-                ) {
-                    eprintln!("failed to save snippet: {error}");
-                } else {
+            let buffer = content_view.buffer();
+            let content = buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .to_string();
+            if title.trim().is_empty() || content.trim().is_empty() {
+                show_panel_error(&error, "Name and content are both required");
+                return;
+            }
+            match launcher.borrow_mut().save_snippet(
+                snippet_id,
+                title.as_str(),
+                prefix.as_str(),
+                content.as_str(),
+                &[],
+            ) {
+                Ok(()) => {
                     on_saved();
                     panel.close();
                 }
+                Err(error_message) => {
+                    show_panel_error(&error, &format!("Could not save snippet: {error_message}"))
+                }
+            }
+        })
+    };
+    {
+        let save_snippet = Rc::clone(&save_snippet);
+        save.connect_clicked(move |_| save_snippet());
+    }
+    {
+        let save_snippet = Rc::clone(&save_snippet);
+        title_entry.connect_activate(move |_| save_snippet());
+    }
+    {
+        let save_snippet = Rc::clone(&save_snippet);
+        prefix_entry.connect_activate(move |_| save_snippet());
+    }
+    {
+        // Ctrl+Enter saves from anywhere in the panel, including the body;
+        // plain Enter in the body inserts a newline as usual.
+        let save_snippet = Rc::clone(&save_snippet);
+        let key_controller = EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        key_controller.connect_key_pressed(move |_, key, _, state| {
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                && state.contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                save_snippet();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
         });
+        panel.add_controller(key_controller);
     }
-
     {
         let panel_for_keys = panel.clone();
         let key_controller = EventControllerKey::new();

@@ -56,6 +56,60 @@ thread_local! {
     static REGISTRATION: RefCell<Option<gio::RegistrationId>> = const { RefCell::new(None) };
 }
 
+/// R3.7: the live bus connection, so any path that closes a notification
+/// (Ctrl+Z, the history's ×, a Clear all) can emit `NotificationClosed`.
+static CLOSE_CONNECTION: std::sync::Mutex<Option<gio::DBusConnection>> =
+    std::sync::Mutex::new(None);
+
+fn emit_closed(id: u32, reason: crate::services::notifications::CloseReason) {
+    let connection = CLOSE_CONNECTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(connection) = connection {
+        let _ = connection.emit_signal(
+            None,
+            PATH,
+            IFACE,
+            "NotificationClosed",
+            Some(&(id, reason.wire()).to_variant()),
+        );
+    }
+}
+
+/// R3.7: read the `urgency` and `transient` hints out of `a{sv}`.
+fn hints_of(hints: Option<glib::Variant>) -> (bool, bool) {
+    let Some(hints) = hints else {
+        return (false, false);
+    };
+    let mut critical = false;
+    let mut transient = false;
+    for i in 0..hints.n_children() {
+        let entry = hints.child_value(i);
+        let key_variant = entry.child_value(0);
+        let key = key_variant.str().unwrap_or_default();
+        let value = entry.child_value(1).as_variant();
+        match key {
+            "urgency" => {
+                // The spec says a byte; some clients send an int32.
+                let level = value.as_ref().and_then(|v| {
+                    v.get::<u8>()
+                        .or_else(|| v.get::<i32>().map(|level| u8::try_from(level).unwrap_or(0)))
+                });
+                critical = level == Some(2);
+            }
+            "transient" => {
+                transient = value
+                    .as_ref()
+                    .and_then(|v| v.get::<bool>())
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    (critical, transient)
+}
+
 /// Acquire `org.freedesktop.Notifications` and start recording notifications.
 pub fn install_notification_server() {
     let owner = gio::bus_own_name(
@@ -96,7 +150,7 @@ fn report_name_owner(connection: &gio::DBusConnection) {
                 .and_then(|(pid,)| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
             let message = crate::services::notifications::name_conflict_message(owner.as_deref());
             log::warn!("notifications: {message}");
-            crate::ui::show_toast_osd(None, &message);
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
         },
     );
 }
@@ -113,6 +167,11 @@ fn register_object(connection: &gio::DBusConnection) {
         return;
     };
 
+    *CLOSE_CONNECTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(connection.clone());
+    crate::services::notifications::set_close_hook(emit_closed);
+
     match connection
         .register_object(PATH, &interface)
         .method_call(handle_method_call)
@@ -124,7 +183,7 @@ fn register_object(connection: &gio::DBusConnection) {
 }
 
 fn handle_method_call(
-    connection: gio::DBusConnection,
+    _connection: gio::DBusConnection,
     _sender: Option<&str>,
     _path: &str,
     _interface: Option<&str>,
@@ -166,23 +225,34 @@ fn handle_method_call(
             let app_icon = child_string(2);
             let summary = child_string(3);
             let body = child_string(4);
+            let hints = (params.n_children() > 6).then(|| params.child_value(6));
             let expire_timeout = child_i32(7);
-            let id = crate::services::notifications::push_notification_from(
-                &app_name,
-                &summary,
-                &body,
+            let (critical, transient) = hints_of(hints);
+            let request = crate::services::notifications::NotificationRequest {
+                app_name,
+                summary,
+                body,
                 replaces_id,
-                _sender,
-            );
+                critical,
+                transient,
+                expire_timeout,
+            };
+            let shown = request.clone();
+            let id = crate::services::notifications::push_request_from(request, _sender);
 
-            if !crate::services::notifications::is_dnd_enabled() {
-                super::osd::show_notification_osd(
+            // R3.7: a critical notification goes through Do Not Disturb.
+            if critical || !crate::services::notifications::is_dnd_enabled() {
+                super::osd::show_notification_toast(
                     None,
-                    &app_name,
-                    &summary,
-                    &body,
-                    &app_icon,
-                    expire_timeout,
+                    super::osd::NotificationToast {
+                        id,
+                        app_name: shown.app_name.clone(),
+                        summary: shown.summary.clone(),
+                        body: shown.body.clone(),
+                        app_icon: app_icon.clone(),
+                        expire_timeout_ms: expire_timeout,
+                        critical,
+                    },
                 );
             }
 
@@ -194,16 +264,14 @@ fn handle_method_call(
             } else {
                 0
             };
-            crate::services::notifications::close_notification_from(id, _sender);
-            super::osd::dismiss_notification_osd();
-            // reason 3 = closed by a call to CloseNotification.
-            let _ = connection.emit_signal(
-                None,
-                PATH,
-                IFACE,
-                "NotificationClosed",
-                Some(&(id, 3u32).to_variant()),
-            );
+            // R3.7: an unknown id or another sender's notification is ignored
+            // silently (no signal), and only the matching toast is hidden.
+            if crate::services::notifications::notification_owned_by(id, _sender) {
+                // close_notification_from emits NotificationClosed(id, 3)
+                // through the close hook.
+                crate::services::notifications::close_notification_from(id, _sender);
+                super::osd::hide_notification_toast(id);
+            }
             invocation.return_value(None);
         }
         "GetCapabilities" => {

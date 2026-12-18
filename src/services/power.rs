@@ -18,7 +18,7 @@ pub(crate) fn is_valid_profile(name: &str) -> bool {
 
 pub(crate) fn profile_label(name: &str) -> String {
     match name {
-        "power-saver" => "Power Saver".to_string(),
+        "power-saver" => "Power saver".to_string(),
         "balanced" => "Balanced".to_string(),
         "performance" => "Performance".to_string(),
         other => other.to_string(),

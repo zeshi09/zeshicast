@@ -1,5 +1,4 @@
 use crate::services::media::MediaSnapshot;
-use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Button, Image, Label, Orientation};
 use std::cell::RefCell;
@@ -255,6 +254,7 @@ fn media_ctrl_btn(icon_name: &str, tooltip: &str, css_class: &str) -> Button {
     let btn = Button::from_icon_name(icon_name);
     btn.add_css_class(css_class);
     btn.set_tooltip_text(Some(tooltip));
+    crate::ui::a11y::name(&btn, tooltip, None);
     let size = if css_class == "media-btn-seek" {
         36
     } else {
@@ -269,7 +269,8 @@ fn media_ctrl_btn(icon_name: &str, tooltip: &str, css_class: &str) -> Button {
 fn media_play_btn(_icon: &str) -> Button {
     let btn = Button::from_icon_name("media-playback-pause-symbolic");
     btn.add_css_class("media-btn-primary");
-    btn.set_tooltip_text(Some("Play / Pause"));
+    btn.set_tooltip_text(Some("Play or pause"));
+    crate::ui::a11y::name(&btn, "Play or pause", None);
     btn.set_size_request(48, 48);
     btn.set_halign(gtk::Align::Center);
     btn.set_valign(gtk::Align::Center);
@@ -296,21 +297,38 @@ fn update_media_art(view: &MediaView, art_url: Option<&str>) {
         return;
     };
 
-    let set_texture = |view: &MediaView, texture: &gtk::gdk::Texture| {
-        view.art_picture.set_property("paintable", texture);
-        view.art_picture.set_visible(true);
-        view.art_icon.set_visible(false);
-    };
-
     if url.starts_with("file://") {
         let Some(path) = crate::services::media::confine_art_path(url) else {
             show_placeholder(view);
             return;
         };
-        match gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(&path)) {
-            Ok(texture) => set_texture(view, &texture),
-            Err(_) => show_placeholder(view),
-        }
+        // Decoded off the main thread; skip the result if the track moved on.
+        let view_picture = view.art_picture.clone();
+        let view_icon = view.art_icon.clone();
+        let expected = url.to_string();
+        let art_url = Rc::clone(&view.art_url);
+        crate::ui::thumbnails::load_file_async(
+            path,
+            crate::services::media::ART_MAX_BYTES,
+            false,
+            move |loaded| {
+                if art_url.borrow().as_deref() != Some(expected.as_str()) {
+                    return;
+                }
+                match loaded {
+                    Some(loaded) => {
+                        view_picture.set_property("paintable", &loaded.texture);
+                        view_picture.set_visible(true);
+                        view_icon.set_visible(false);
+                    }
+                    None => {
+                        view_picture.clear();
+                        view_picture.set_visible(false);
+                        view_icon.set_visible(true);
+                    }
+                }
+            },
+        );
         return;
     }
 
@@ -321,47 +339,45 @@ fn update_media_art(view: &MediaView, art_url: Option<&str>) {
 
     // Remote art: fetch off-thread under a deadline and a size cap (N-7), then
     // deliver bytes back to the UI thread.
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
     let fetch_url = url.to_string();
-    std::thread::spawn(move || {
-        let bytes = ureq::get(&fetch_url)
-            .timeout(crate::services::media::ART_TIMEOUT)
-            .call()
-            .ok()
-            .and_then(|resp| {
-                let mut reader = resp.into_reader();
-                let buf = crate::services::media::read_capped(
-                    &mut reader,
-                    crate::services::media::ART_MAX_BYTES,
-                )
-                .ok()?;
-                (buf.len() as u64 <= crate::services::media::ART_MAX_BYTES).then_some(buf)
-            });
-        let _ = tx.send(bytes);
-    });
-
     let picture = view.art_picture.clone();
     let icon = view.art_icon.clone();
     let expected = url.to_string();
     let art_url = Rc::clone(&view.art_url);
-    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
-        match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Ok(Some(bytes)) => {
-                // Ignore if the track already moved on while we were fetching.
-                if art_url.borrow().as_deref() == Some(expected.as_str()) {
-                    let glib_bytes = glib::Bytes::from_owned(bytes);
-                    if let Ok(texture) = gtk::gdk::Texture::from_bytes(&glib_bytes) {
-                        picture.set_property("paintable", &texture);
+    crate::ui::worker::spawn_blocking_then(
+        move || {
+            ureq::get(&fetch_url)
+                .timeout(crate::services::media::ART_TIMEOUT)
+                .call()
+                .ok()
+                .and_then(|resp| {
+                    let mut reader = resp.into_reader();
+                    let buf = crate::services::media::read_capped(
+                        &mut reader,
+                        crate::services::media::ART_MAX_BYTES,
+                    )
+                    .ok()?;
+                    (buf.len() as u64 <= crate::services::media::ART_MAX_BYTES).then_some(buf)
+                })
+        },
+        move |bytes| {
+            let Some(bytes) = bytes else {
+                return;
+            };
+            // Ignore if the track already moved on while we were fetching.
+            if art_url.borrow().as_deref() == Some(expected.as_str()) {
+                let picture = picture.clone();
+                let icon = icon.clone();
+                crate::ui::thumbnails::load_bytes_async(bytes, move |loaded| {
+                    if let Some(loaded) = loaded {
+                        picture.set_property("paintable", &loaded.texture);
                         picture.set_visible(true);
                         icon.set_visible(false);
                     }
-                }
-                glib::ControlFlow::Break
+                });
             }
-            _ => glib::ControlFlow::Break,
-        }
-    });
+        },
+    );
 }
 
 fn fmt_secs(s: f64) -> String {
@@ -428,7 +444,7 @@ mod tests {
     #[test]
     fn a_snapshot_does_not_yank_the_scrubber_while_a_seek_is_in_flight() {
         let state = ScrubState::default();
-        let requested_at = Instant::now();
+        let requested_at = crate::clock::origin();
         state.requested(requested_at, 100.0);
 
         assert!(
@@ -448,7 +464,7 @@ mod tests {
     #[test]
     fn a_player_that_never_catches_up_does_not_freeze_the_scrubber() {
         let state = ScrubState::default();
-        let requested_at = Instant::now();
+        let requested_at = crate::clock::origin();
         state.requested(requested_at, 100.0);
 
         assert!(!state.accepts_snapshot(requested_at, 12.0));
@@ -461,6 +477,6 @@ mod tests {
     #[test]
     fn snapshots_are_accepted_when_nothing_is_pending() {
         let state = ScrubState::default();
-        assert!(state.accepts_snapshot(Instant::now(), 42.0));
+        assert!(state.accepts_snapshot(crate::clock::origin(), 42.0));
     }
 }

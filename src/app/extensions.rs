@@ -105,7 +105,7 @@ impl Zeshicast {
                 let manifest_has_shell = manifest_caps.iter().any(|c| c == SHELL);
                 let mut items = Vec::new();
 
-                for entry in &self.commands {
+                for entry in self.commands.iter() {
                     if entry.origin.as_ref().map(|o| &o.id) != Some(&origin.id) {
                         continue;
                     }
@@ -123,7 +123,7 @@ impl Zeshicast {
                     ));
                 }
 
-                for script in &self.scripts {
+                for script in self.scripts.iter() {
                     if script.origin.as_ref().map(|o| &o.id) != Some(&origin.id) {
                         continue;
                     }
@@ -219,9 +219,9 @@ binaries = ["bin/git-rpc"]
         let mut app = super::super::tests::test_app(config_dir, std::collections::HashMap::new());
         let (commands, scripts) =
             super::super::load_commands_and_scripts(dir, &[], std::slice::from_ref(&manifest));
-        app.commands = commands;
-        app.scripts = scripts;
-        app.extensions = vec![manifest];
+        app.commands = commands.into();
+        app.scripts = scripts.into();
+        app.extensions = vec![manifest].into();
         app
     }
 

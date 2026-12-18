@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 use super::action_panel_controller::*;
 use super::clipboard_capture::*;
 use super::keybindings::*;
@@ -15,7 +13,7 @@ use crate::ui::launcher_helpers::{
     ai_snippet_name, ask_ai_from_view, preference_duration_ms, preference_enabled, preference_list,
 };
 use crate::ui::launcher_views::{
-    run_launcher_command, show_ai_chat_view, show_audio_view, show_dashboard_view, show_emoji_view,
+    show_ai_chat_view, show_audio_view, show_dashboard_view, show_emoji_view,
     show_font_browser_view, show_media_view, show_network_view, show_notifications_view,
     show_script_output_view, show_system_monitor_view, show_window_grid_view,
 };
@@ -28,14 +26,21 @@ use gtk::{
 };
 
 mod build;
+mod context;
+mod dispatch;
+mod interaction;
 mod results;
 mod run;
 mod scripts;
 mod views;
+mod wire;
 
+pub(crate) use self::wire::action_bar::toggle_pin_selected;
 /// The split modules (P5.2). Everything they define is re-exported at
 /// `launcher::`, which is the path the rest of `ui` uses.
-pub(crate) use self::{build::*, results::*, run::*, scripts::*, views::*};
+pub(crate) use self::{
+    build::*, context::*, dispatch::*, interaction::*, results::*, run::*, scripts::*, views::*,
+};
 
 pub type WindowConfigurator = fn(&ApplicationWindow);
 
@@ -59,16 +64,10 @@ enum ClipboardFilter {
 
 #[derive(Clone)]
 pub struct GuiState {
-    launcher: Rc<RefCell<Zeshicast>>,
-    results: Rc<RefCell<Vec<Action>>>,
-    window: ApplicationWindow,
-    entry: Entry,
-    list: ListBox,
-    action_bar: GtkBox,
-    navigation: crate::ui::NavigationStack,
-    open_view: Rc<dyn Fn(&str) -> bool>,
-    run_action: Rc<dyn Fn(Action)>,
-    hint_label: Label,
+    ctx: LauncherContext,
+    /// R1.11: re-reads history and snippets after a key store that could not
+    /// answer yet; returns whether the data became readable.
+    retry_storage: Rc<dyn Fn() -> bool>,
 }
 
 pub fn ensure_ui(
@@ -82,16 +81,190 @@ pub fn ensure_ui(
         *hold.borrow_mut() = Some(app.hold());
     }
 
-    if state.borrow().is_none() {
-        let gui = build_ui(app, hold, configure_window);
-        if daemon {
-            gui.window.hide();
-            warm_up_when_idle(&gui);
-        } else {
-            present_launcher(&gui);
+    let built_before = UI_BUILT.with(std::cell::Cell::get);
+    match ui_build_decision(state.borrow().is_some(), built_before) {
+        UiBuild::Reuse => return,
+        UiBuild::Refuse => {
+            // R5.6 (M2): the palette of this process is gone and the process
+            // is on its way out. Building it again would start a second
+            // clipboard monitor, file index and layout watcher.
+            log::warn!("the palette was closed and the process is exiting; not rebuilding it");
+            return;
         }
-        *state.borrow_mut() = Some(gui);
+        UiBuild::Build => {}
     }
+    UI_BUILT.with(|built| built.set(true));
+    let gui = build_ui(app, hold, configure_window);
+    if daemon {
+        gui.ctx.window.hide();
+        warm_up_when_idle(&gui);
+    } else {
+        exit_when_closed(app, &gui.ctx.window, state, hold);
+        present_launcher(&gui);
+    }
+    *state.borrow_mut() = Some(gui);
+}
+
+thread_local! {
+    /// Whether this process has built its palette. The background services
+    /// `build_ui` starts are process-wide and must start once (R5.6).
+    static UI_BUILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `ensure_ui` does with the palette (R5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiBuild {
+    /// There is a palette: use it.
+    Reuse,
+    /// The first palette of this process.
+    Build,
+    /// The palette was built and destroyed: the process is quitting.
+    Refuse,
+}
+
+pub(crate) fn ui_build_decision(palette_exists: bool, built_before: bool) -> UiBuild {
+    match (palette_exists, built_before) {
+        (true, _) => UiBuild::Reuse,
+        (false, false) => UiBuild::Build,
+        (false, true) => UiBuild::Refuse,
+    }
+}
+
+/// How often a closed non-daemon palette checks whether the process may go.
+const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a process without a daemon does after its palette was hidden (G5/G6,
+/// R5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterClose {
+    /// The palette is back on screen, or a `--daemon` call made this process
+    /// the daemon: nothing to do.
+    Stay,
+    /// Still within the linger, or a toast/OSD is on screen: check again.
+    Wait,
+    /// Nothing is shown and the linger is over: quit.
+    Quit,
+}
+
+pub(crate) fn after_close_decision(
+    held: bool,
+    palette_visible: bool,
+    other_window_visible: bool,
+    linger_over: bool,
+) -> AfterClose {
+    if held || palette_visible {
+        AfterClose::Stay
+    } else if other_window_visible || !linger_over {
+        AfterClose::Wait
+    } else {
+        AfterClose::Quit
+    }
+}
+
+/// G5/G6 (R5.6, M2): without a daemon the palette is the process, but closing
+/// it must not end the process under a toast that reports how the action went
+/// (that toast's cached window used to keep the process alive, invisible,
+/// and the next invocation was forwarded to it and built a second palette).
+///
+/// So closing only hides the palette; the process quits once the toast/OSD
+/// linger ([`crate::ui::exit_deadline`]) is over and nothing is on screen. An
+/// invocation in between finds the hidden palette and shows it again. If the
+/// window is destroyed after all (shutdown), the state is cleared from an idle
+/// callback, when no handler up the stack still borrows it.
+fn exit_when_closed(
+    app: &Application,
+    window: &ApplicationWindow,
+    state: &Rc<RefCell<Option<GuiState>>>,
+    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
+) {
+    // Runs after `hide_on_close`, which lets the close proceed without a hold.
+    window.connect_close_request(|window| {
+        window.set_visible(false);
+        glib::Propagation::Stop
+    });
+    let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let app = app.clone();
+        let hold = Rc::clone(hold);
+        let timer = Rc::clone(&timer);
+        window.connect_hide(move |window| {
+            arm_exit_check(&app, &window.downgrade(), &hold, &timer);
+        });
+    }
+    let app = app.clone();
+    let state = Rc::downgrade(state);
+    let hold = Rc::clone(hold);
+    window.connect_destroy(move |window| {
+        let weak_window = window.downgrade();
+        let app = app.clone();
+        let hold = Rc::clone(&hold);
+        let timer = Rc::clone(&timer);
+        let state = state.clone();
+        glib::idle_add_local(move || {
+            if let Some(state) = state.upgrade() {
+                let Ok(mut slot) = state.try_borrow_mut() else {
+                    return glib::ControlFlow::Continue;
+                };
+                slot.take();
+            }
+            arm_exit_check(&app, &weak_window, &hold, &timer);
+            glib::ControlFlow::Break
+        });
+    });
+}
+
+/// (Re)starts the check behind [`after_close_decision`]; the latest close
+/// sets the linger.
+fn arm_exit_check(
+    app: &Application,
+    window: &glib::WeakRef<ApplicationWindow>,
+    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
+    timer: &Rc<RefCell<Option<glib::SourceId>>>,
+) {
+    if let Some(previous) = timer.borrow_mut().take() {
+        previous.remove();
+    }
+    let deadline = crate::ui::exit_deadline(std::time::Instant::now());
+    let app = app.clone();
+    let window = window.clone();
+    let hold = Rc::clone(hold);
+    let slot = Rc::clone(timer);
+    let id = glib::timeout_add_local(EXIT_POLL, move || {
+        let palette = window.upgrade();
+        let decision = after_close_decision(
+            hold.borrow().is_some(),
+            palette.as_ref().is_some_and(|palette| palette.is_visible()),
+            other_window_visible(palette.as_ref()),
+            crate::ui::exit_is_due(deadline, std::time::Instant::now()),
+        );
+        match decision {
+            AfterClose::Wait => glib::ControlFlow::Continue,
+            AfterClose::Stay => {
+                // The source ends with this Break; forget it, not remove it.
+                slot.borrow_mut().take();
+                glib::ControlFlow::Break
+            }
+            AfterClose::Quit => {
+                slot.borrow_mut().take();
+                crate::ui::destroy_cached_windows();
+                app.quit();
+                glib::ControlFlow::Break
+            }
+        }
+    });
+    *timer.borrow_mut() = Some(id);
+}
+
+/// Whether a window other than the palette (a toast, a level OSD, a
+/// notification) is on screen.
+fn other_window_visible(palette: Option<&ApplicationWindow>) -> bool {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|toplevel| toplevel.downcast::<gtk::Window>().ok())
+        .any(|window| {
+            window.is_visible()
+                && palette.is_none_or(|palette| window != *palette.upcast_ref::<gtk::Window>())
+        })
 }
 
 /// The daemon's first show used to take ~190 ms against ~15 ms for every
@@ -104,13 +277,13 @@ pub fn ensure_ui(
 /// and glyph rasterisation at the first paint, which drawing the labels into
 /// an offscreen texture did not move).
 fn warm_up_when_idle(state: &GuiState) {
-    let launcher = Rc::clone(&state.launcher);
-    let results = state.results.clone();
-    let list = state.list.clone();
-    let window = state.window.clone();
+    let launcher = Rc::clone(&state.ctx.launcher);
+    let results = state.ctx.results.clone();
+    let list = state.ctx.list.clone();
+    let window = state.ctx.window.clone();
     glib::idle_add_local_once(move || {
         crate::trace::timed("warm up", || {
-            update_results(&launcher.borrow(), &results, &list, "", None);
+            render_results_blocking(&launcher.borrow(), &results, &list, "", None);
             // Realized, the pango context carries the display's font options
             // and scale; measured without them, the fonts are chosen again
             // at the first paint. A hidden palette is realized anyway after
@@ -131,43 +304,58 @@ pub fn present_launcher(state: &GuiState) {
 /// (e.g. "clipboard", "dashboard"). Falls back to the search view when
 /// `view` is `None` or unrecognised. Returns whether `view` was opened.
 pub fn present_launcher_view(state: &GuiState, view: Option<&str>) -> bool {
-    state.entry.set_text("");
-    show_root_view(&state.navigation, &state.entry, &state.action_bar);
-    crate::trace::timed("show: results", || {
-        update_results(
-            &state.launcher.borrow(),
-            &state.results,
-            &state.list,
-            state.entry.text().as_str(),
-            None,
-        )
-    });
-    let opened = view.map(|name| (state.open_view)(name)).unwrap_or(false);
+    let ctx = &state.ctx;
+    // R1.11: the first show after the palette opens is a natural moment to
+    // ask the key store again (the keyring may be unlocked by now).
+    (state.retry_storage)();
+    // R2.1: the reset to Root notifies the view change, which cancels an
+    // Enter still waiting from before (wire/search.rs).
+    show_root_view(&ctx.navigation, &ctx.entry, &ctx.action_bar);
+    crate::trace::timed("show: results", || reset_to_empty_query(ctx));
+    let opened = view.is_some_and(|name| open_view_by_name(ctx, name));
     if !opened {
-        state.entry.grab_focus();
+        ctx.entry.grab_focus();
         // Q3.1: a fresh tip for every opening of the search, until spent.
-        let hint = state.launcher.borrow_mut().next_launcher_hint();
-        state.hint_label.set_text(hint.unwrap_or_default());
-        state.hint_label.set_visible(hint.is_some());
+        let hint = ctx.launcher.borrow_mut().next_launcher_hint();
+        ctx.chrome.hint_label.set_text(hint.unwrap_or_default());
+        ctx.chrome.hint_label.set_visible(hint.is_some());
     }
-    crate::trace::timed("show: present", || state.window.present());
+    crate::trace::timed("show: present", || ctx.window.present());
     opened
+}
+
+/// R4.6: exactly one asynchronous render of the empty query. Clearing a
+/// non-empty entry fires `changed`, whose handler queues the search; only an
+/// already-empty entry needs an explicit refresh. Used on show and, while
+/// hidden, after a hide (M3), so the list is already the root list on show.
+pub(crate) fn reset_to_empty_query(ctx: &LauncherContext) {
+    let plan = crate::ui::search_flow::show_refresh(ctx.entry.text().as_str());
+    ctx.entry.set_text("");
+    if plan == crate::ui::search_flow::ShowRefresh::Explicit {
+        refresh_results(
+            &ctx.launcher,
+            &ctx.results,
+            &ctx.list,
+            "",
+            Some(&ctx.result_counter),
+        );
+    }
 }
 
 /// Present the palette with `query` typed into the search (deep links).
 pub fn present_launcher_with_query(state: &GuiState, query: &str) {
     present_launcher_view(state, None);
-    state.entry.set_text(query);
-    state.entry.set_position(-1);
+    state.ctx.entry.set_text(query);
+    state.ctx.entry.set_position(-1);
 }
 
 /// `zeshicast-gtk --cmd run <id>` (Q1.5): resolve the id through the normal
 /// search and run the action as Enter would, gates and forms included. The
 /// palette is shown first so a confirmation or a form has somewhere to go.
 pub fn run_command_by_id(state: &GuiState, id: &str) -> Result<(), String> {
-    let (_, action) = state.launcher.borrow().resolve_command(id)?;
+    let (_, action) = state.ctx.launcher.borrow().resolve_command(id)?;
     present_launcher_view(state, None);
-    (state.run_action)(action);
+    dispatch_action(&state.ctx, action);
     Ok(())
 }
 
@@ -185,7 +373,7 @@ pub fn open_deep_link(state: &GuiState, link: &crate::deeplink::DeepLink) -> Res
         }
         DeepLink::Search { query } => present_launcher_with_query(state, query),
         DeepLink::Command { id } => {
-            let (entry, _) = state.launcher.borrow().resolve_command(id)?;
+            let (entry, _) = state.ctx.launcher.borrow().resolve_command(id)?;
             present_launcher_with_query(state, &entry.name);
         }
     }
@@ -216,27 +404,49 @@ pub fn command_list_lines() -> Vec<String> {
 pub enum LauncherToggle {
     Show,
     Hide,
+    /// The palette is shown with a panel (confirmation, form, ...) open on top
+    /// of it: closing only the palette would leave the panel orphaned.
+    HideWithPanels,
 }
 
 /// The same key shows the palette when it is hidden and hides it when it is
 /// shown, so one compositor binding is enough.
-pub fn launcher_toggle_action(window_visible: bool) -> LauncherToggle {
-    if window_visible {
-        LauncherToggle::Hide
-    } else {
-        LauncherToggle::Show
+pub fn launcher_toggle_action(window_visible: bool, panel_open: bool) -> LauncherToggle {
+    match (window_visible, panel_open) {
+        (false, _) => LauncherToggle::Show,
+        (true, false) => LauncherToggle::Hide,
+        (true, true) => LauncherToggle::HideWithPanels,
     }
 }
 
+/// Visible windows that are transient for the palette: its action panels.
+fn open_panels(window: &ApplicationWindow) -> Vec<gtk::Window> {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|toplevel| toplevel.downcast::<gtk::Window>().ok())
+        .filter(|panel| {
+            panel.is_visible() && panel.transient_for().as_ref() == Some(window.upcast_ref())
+        })
+        .collect()
+}
+
 /// Show or hide the palette (Q1.2). Hiding takes the Escape path: the window is
-/// hidden while the daemon holds the application, and closed otherwise.
+/// hidden while the daemon holds the application, and closed otherwise. A panel
+/// open on top of it is closed first, so it goes through its own cancel path.
 pub fn toggle_launcher(
     state: &GuiState,
     hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     view: Option<&str>,
 ) {
-    match launcher_toggle_action(state.window.is_visible()) {
-        LauncherToggle::Hide => run::finish_interaction(&state.window, hold),
+    let panels = open_panels(&state.ctx.window);
+    match launcher_toggle_action(state.ctx.window.is_visible(), !panels.is_empty()) {
+        LauncherToggle::Hide => finish_interaction(&state.ctx.window, hold),
+        LauncherToggle::HideWithPanels => {
+            for panel in panels {
+                panel.close();
+            }
+            finish_interaction(&state.ctx.window, hold);
+        }
         LauncherToggle::Show => {
             present_launcher_view(state, view);
         }
@@ -268,6 +478,46 @@ mod tests {
     };
     use crate::app::Zeshicast;
     use crate::ui::ActionPanelDisplayItem;
+
+    #[test]
+    fn the_palette_is_built_once_per_process() {
+        use super::{UiBuild, ui_build_decision};
+        assert_eq!(ui_build_decision(false, false), UiBuild::Build);
+        assert_eq!(ui_build_decision(true, true), UiBuild::Reuse);
+        assert_eq!(
+            ui_build_decision(false, true),
+            UiBuild::Refuse,
+            "a second build would start the clipboard monitor, file index and layout watcher again"
+        );
+    }
+
+    #[test]
+    fn a_closed_palette_lets_the_process_go_only_when_nothing_is_shown() {
+        use super::{AfterClose, after_close_decision};
+        // A failed action's toast is on screen: it must be readable.
+        assert_eq!(
+            after_close_decision(false, false, true, true),
+            AfterClose::Wait
+        );
+        // Within the linger an invocation may still reuse the palette.
+        assert_eq!(
+            after_close_decision(false, false, false, false),
+            AfterClose::Wait
+        );
+        assert_eq!(
+            after_close_decision(false, false, false, true),
+            AfterClose::Quit
+        );
+        // Shown again by a later invocation, or turned into the daemon.
+        assert_eq!(
+            after_close_decision(false, true, false, true),
+            AfterClose::Stay
+        );
+        assert_eq!(
+            after_close_decision(true, false, false, true),
+            AfterClose::Stay
+        );
+    }
 
     #[test]
     fn script_activation_gates_execution_behind_confirmation() {
@@ -310,15 +560,11 @@ mod tests {
         // P0-3 follow-up: a script that ran but printed nothing must be
         // reported as executed-without-output so the confirmation fallback
         // never spawns it a second time.
-        let dir = std::env::temp_dir().join(format!(
-            "zeshicast-capture-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("zeshicast-capture-test-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
 
         let make_executable = |path: &std::path::Path| {
             use std::os::unix::fs::PermissionsExt;
@@ -335,22 +581,43 @@ mod tests {
         std::fs::write(&loud, "#!/bin/sh\necho capture-test-output\n").unwrap();
         make_executable(&loud);
 
-        // Executed but empty stdout: must NOT look like "not executed".
-        assert!(matches!(
-            run_script_capture(&script_path_action(&silent)),
-            ScriptCaptureOutcome::RanWithoutOutput
-        ));
-        // Executed with stdout: captured output.
-        assert!(matches!(
-            run_script_capture(&script_path_action(&loud)),
-            ScriptCaptureOutcome::Output(_)
-        ));
+        // Executed but empty stdout: must NOT look like "not executed", and a
+        // zero exit with no stderr is not a failure.
+        match run_script_capture(&script_path_action(&silent)) {
+            ScriptCaptureOutcome::Ran(capture) => {
+                assert!(!capture.failed());
+                assert!(capture.stdout.trim().is_empty());
+                assert_eq!(capture.exit_code, Some(0));
+            }
+            ScriptCaptureOutcome::NotCapturable => panic!("silent script must be captured"),
+        }
+        // Executed with stdout: captured output, still not a failure.
+        match run_script_capture(&script_path_action(&loud)) {
+            ScriptCaptureOutcome::Ran(capture) => {
+                assert!(!capture.failed());
+                assert_eq!(capture.stdout.trim(), "capture-test-output");
+            }
+            ScriptCaptureOutcome::NotCapturable => panic!("loud script must be captured"),
+        }
         // Missing path: nothing was ever executed — caller may fall back to
         // a plain confirmed spawn.
         assert!(matches!(
             run_script_capture(&script_path_action(&dir.join("missing.sh"))),
             ScriptCaptureOutcome::NotCapturable
         ));
+
+        // R3.5: a non-zero exit is a failure even when the script printed
+        // nothing.
+        let failing = dir.join("failing.sh");
+        std::fs::write(&failing, "#!/bin/sh\nexit 2\n").unwrap();
+        make_executable(&failing);
+        match run_script_capture(&script_path_action(&failing)) {
+            ScriptCaptureOutcome::Ran(capture) => {
+                assert!(capture.failed());
+                assert_eq!(capture.exit_code, Some(2));
+            }
+            ScriptCaptureOutcome::NotCapturable => panic!("failing script must be captured"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -388,17 +655,17 @@ mod tests {
                 ActionPanelItemKind::Secondary(SecondaryActionKind::Run),
             ),
             action_panel_item(
-                "Copy Value",
+                "Copy value",
                 ActionPanelSection::Primary,
                 ActionPanelItemKind::Secondary(SecondaryActionKind::CopyValue),
             ),
             action_panel_item(
-                "Set Alias",
+                "Set alias",
                 ActionPanelSection::Manage,
                 ActionPanelItemKind::SetAlias,
             ),
             action_panel_item(
-                "Clear Clipboard History",
+                "Clear clipboard history",
                 ActionPanelSection::Danger,
                 ActionPanelItemKind::Secondary(SecondaryActionKind::ClearClipboardHistory),
             ),
@@ -437,7 +704,7 @@ mod tests {
     #[test]
     fn action_panel_filter_preserves_row_mapping() {
         let filtered = vec![action_panel_item(
-            "Copy Value",
+            "Copy value",
             ActionPanelSection::Primary,
             ActionPanelItemKind::Secondary(SecondaryActionKind::CopyValue),
         )];
@@ -447,7 +714,7 @@ mod tests {
         assert_eq!(displays.len(), 2);
         assert!(displays[0].is_section_header);
         assert_eq!(displays[0].title, "Primary");
-        assert_eq!(displays[1].title, "Copy Value");
+        assert_eq!(displays[1].title, "Copy value");
         assert_row_kind(
             &rows,
             1,
@@ -490,23 +757,24 @@ mod tests {
         // action panel entry: an unconfirmed DeleteClipboardItem must be
         // refused without touching the history.
         let mut app = Zeshicast {
-            apps: Vec::new(),
+            apps: Default::default(),
             quicklinks: Vec::new(),
-            snippets: Vec::new(),
-            commands: Vec::new(),
-            scripts: Vec::new(),
+            snippets: Default::default(),
+            commands: Default::default(),
+            scripts: Default::default(),
             clipboard_history: vec!["secret".to_string()],
             clipboard_timestamps: std::collections::HashMap::new(),
             calc_history: Vec::new(),
-            preferences: std::collections::HashMap::new(),
+            preferences: Default::default(),
             preferences_writable: true,
             aliases: std::collections::HashMap::new(),
             pins: std::collections::HashSet::new(),
             recent: Vec::new(),
-            frequencies: std::collections::HashMap::new(),
-            extensions: Vec::new(),
+            frequencies: Default::default(),
+            extensions: Default::default(),
             files: Default::default(),
             storage_error: None,
+            storage_error_retryable: false,
             config_dir: std::env::temp_dir().join("zeshicast-launcher-delete-gate-test"),
         };
         let hotkey_action = super::clipboard_item_action("secret");
@@ -534,6 +802,7 @@ mod tests {
                 icon_name: "system-run-symbolic".to_string(),
                 is_section_header: false,
                 is_destructive: section.is_danger(),
+                shortcut: None,
             },
             section,
             kind,
@@ -568,14 +837,14 @@ mod tests {
                 "rust borrow checker".to_string()
             ))
         );
-        assert_eq!(actions[1].title, "Search Web for \"rust borrow checker\"");
+        assert_eq!(actions[1].title, "Search web for \"rust borrow checker\"");
         assert!(matches!(
             actions[1].kind,
             ActionKind::OpenUrl(ref url) if url.contains("rust") && url.contains("google.com")
         ));
         assert_eq!(
             actions[2].title,
-            "Create Snippet with \"rust borrow checker\""
+            "Create snippet with \"rust borrow checker\""
         );
         assert_eq!(
             actions[2].launcher_command(),

@@ -1,5 +1,5 @@
 use super::dashboard::format_duration;
-use super::metric_graph::{MetricGraph, metric_graph, push_metric_graph};
+use super::metric_graph::{MetricGraph, ThemeColors, metric_graph, push_metric_graph, set_source};
 use crate::services::system_stats::{ProcessSummary, SystemSnapshot};
 use crate::services::thermal::ThermalSnapshot;
 use gtk::prelude::*;
@@ -108,52 +108,16 @@ pub fn system_monitor_view(
 
     // CPU row
     let cpu_row = GtkBox::new(Orientation::Horizontal, 10);
-    let cpu_label = Label::new(Some("CPU"));
-    cpu_label.add_css_class("metric-label");
-    cpu_label.set_width_chars(4);
-    cpu_label.set_xalign(0.0);
-    let load = Label::new(Some("—"));
-    load.add_css_class("metric-value");
-    load.add_css_class("mono");
-    load.set_width_chars(10);
-    load.set_xalign(0.0);
+    let cpu_label = overview_row_label("CPU");
+    let load = overview_value_label();
     // 8 mini core bars drawn via Cairo
     let core_values: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(vec![0.0; 8]));
-    let core_area = DrawingArea::new();
-    core_area.set_content_width(8 * 8); // 8 bars × 8px each
-    core_area.set_content_height(20);
-    core_area.set_valign(gtk::Align::Center);
-    {
-        let vals = Rc::clone(&core_values);
-        core_area.set_draw_func(move |_, cr, w, h| {
-            let data = vals.borrow();
-            let bar_w = w as f64 / data.len() as f64;
-            for (i, &v) in data.iter().enumerate() {
-                let x = i as f64 * bar_w + 1.0;
-                let bar_h = (v * h as f64).max(2.0);
-                let y = h as f64 - bar_h;
-                // bg
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
-                cr.rectangle(x, 0.0, bar_w - 2.0, h as f64);
-                let _ = cr.fill();
-                // Neutral; amber and red only when a core is busy.
-                let col = usage_rgba(v, 0.6, 0.8);
-                cr.set_source_rgba(col.0, col.1, col.2, col.3);
-                cr.rectangle(x, y, bar_w - 2.0, bar_h);
-                let _ = cr.fill();
-            }
-        });
-    }
+    let core_area = core_bars(&core_values);
 
     let cpu_spacer = GtkBox::new(Orientation::Horizontal, 0);
     cpu_spacer.set_hexpand(true);
 
-    let load_graph = metric_graph();
-    load_graph.area.set_hexpand(false);
-    load_graph.area.set_content_width(120);
-    load_graph.area.set_content_height(34);
-    load_graph.area.set_size_request(120, 34);
-    load_graph.area.set_valign(gtk::Align::Center);
+    let load_graph = overview_graph();
     cpu_row.append(&cpu_label);
     cpu_row.append(&load);
     cpu_row.append(&core_area);
@@ -163,52 +127,11 @@ pub fn system_monitor_view(
 
     // RAM row — segmented bar (used, then cached)
     let ram_row = GtkBox::new(Orientation::Horizontal, 10);
-    let ram_label = Label::new(Some("RAM"));
-    ram_label.add_css_class("metric-label");
-    ram_label.set_width_chars(4);
-    ram_label.set_xalign(0.0);
-    let memory = Label::new(Some("—"));
-    memory.add_css_class("metric-value");
-    memory.add_css_class("mono");
-    memory.set_width_chars(10);
-    memory.set_xalign(0.0);
+    let ram_label = overview_row_label("RAM");
+    let memory = overview_value_label();
     let memory_bar_vals = Rc::new(RefCell::new((0.0_f64, 0.0_f64)));
-    let memory_bar = DrawingArea::new();
-    memory_bar.add_css_class("dashboard-metric-bar");
-    memory_bar.set_hexpand(true);
-    memory_bar.set_content_height(5);
-    memory_bar.set_valign(gtk::Align::Center);
-    {
-        let vals = Rc::clone(&memory_bar_vals);
-        memory_bar.set_draw_func(move |_, cr, w, h| {
-            let (used, cached) = *vals.borrow();
-            let wf = w as f64;
-            let hf = h as f64;
-            // Track
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
-            cr.rectangle(0.0, 0.0, wf, hf);
-            let _ = cr.fill();
-            // Used: neutral, amber above 65 %, red above 85 %.
-            let col = usage_rgba(used, 0.65, 0.85);
-            cr.set_source_rgba(col.0, col.1, col.2, col.3);
-            let used_w = wf * used.clamp(0.0, 1.0);
-            cr.rectangle(0.0, 0.0, used_w, hf);
-            let _ = cr.fill();
-            // Cached: a fainter step of the same neutral, after used.
-            let cached_end = wf * (used + cached).clamp(0.0, 1.0);
-            if cached_end > used_w {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
-                cr.rectangle(used_w, 0.0, cached_end - used_w, hf);
-                let _ = cr.fill();
-            }
-        });
-    }
-    let memory_graph = metric_graph();
-    memory_graph.area.set_hexpand(false);
-    memory_graph.area.set_content_width(120);
-    memory_graph.area.set_content_height(34);
-    memory_graph.area.set_size_request(120, 34);
-    memory_graph.area.set_valign(gtk::Align::Center);
+    let memory_bar = memory_usage_bar(&memory_bar_vals);
+    let memory_graph = overview_graph();
     ram_row.append(&ram_label);
     ram_row.append(&memory);
     ram_row.append(&memory_bar);
@@ -217,25 +140,13 @@ pub fn system_monitor_view(
 
     // Disk row
     let disk_row = GtkBox::new(Orientation::Horizontal, 10);
-    let disk_label = Label::new(Some("Disk"));
-    disk_label.add_css_class("metric-label");
-    disk_label.set_width_chars(4);
-    disk_label.set_xalign(0.0);
-    let disk = Label::new(Some("—"));
-    disk.add_css_class("metric-value");
-    disk.add_css_class("mono");
-    disk.set_width_chars(10);
-    disk.set_xalign(0.0);
+    let disk_label = overview_row_label("Disk");
+    let disk = overview_value_label();
     let disk_bar = ProgressBar::new();
     disk_bar.add_css_class("dashboard-metric-bar");
     disk_bar.set_hexpand(true);
     disk_bar.set_valign(gtk::Align::Center);
-    let disk_graph = metric_graph();
-    disk_graph.area.set_hexpand(false);
-    disk_graph.area.set_content_width(120);
-    disk_graph.area.set_content_height(34);
-    disk_graph.area.set_size_request(120, 34);
-    disk_graph.area.set_valign(gtk::Align::Center);
+    let disk_graph = overview_graph();
     disk_row.append(&disk_label);
     disk_row.append(&disk);
     disk_row.append(&disk_bar);
@@ -244,10 +155,7 @@ pub fn system_monitor_view(
 
     // NET row
     let net_row = GtkBox::new(Orientation::Horizontal, 10);
-    let net_label = Label::new(Some("Net"));
-    net_label.add_css_class("metric-label");
-    net_label.set_width_chars(4);
-    net_label.set_xalign(0.0);
+    let net_label = overview_row_label("Net");
     let net_rx = Label::new(Some("—"));
     net_rx.add_css_class("result-subtitle");
     net_rx.add_css_class("mono");
@@ -258,18 +166,8 @@ pub fn system_monitor_view(
     net_tx.set_xalign(0.0);
     net_tx.set_hexpand(true);
     net_row.append(&net_label);
-    let rx_chip = GtkBox::new(Orientation::Horizontal, 3);
-    rx_chip.add_css_class("stat-chip");
-    let rx_icon = Label::new(Some("↓"));
-    rx_icon.add_css_class("result-subtitle");
-    rx_chip.append(&rx_icon);
-    rx_chip.append(&net_rx);
-    let tx_chip = GtkBox::new(Orientation::Horizontal, 3);
-    tx_chip.add_css_class("stat-chip");
-    let tx_icon = Label::new(Some("↑"));
-    tx_icon.add_css_class("result-subtitle");
-    tx_chip.append(&tx_icon);
-    tx_chip.append(&net_tx);
+    let rx_chip = net_chip("↓", &net_rx);
+    let tx_chip = net_chip("↑", &net_tx);
     net_row.append(&rx_chip);
     net_row.append(&tx_chip);
     overview.append(&net_row);
@@ -293,30 +191,7 @@ pub fn system_monitor_view(
     processes_label.set_visible(false);
 
     // ── Process table ────────────────────────────────────────────────────────
-    let header = GtkBox::new(Orientation::Horizontal, 6);
-    header.set_margin_top(2);
-    header.set_margin_bottom(2);
-    header.set_margin_start(14);
-    header.set_margin_end(14);
-    let header_title = Label::new(Some("Processes"));
-    header_title.add_css_class("metric-label");
-    header_title.set_xalign(0.0);
-    header_title.set_hexpand(true);
-    header.append(&header_title);
-
-    let sort = Button::with_label(ProcessSort::Memory.label());
-    sort.add_css_class("dashboard-button");
-    sort.add_css_class("widget-btn");
-    sort.set_tooltip_text(Some("Sort processes"));
-    header.append(&sort);
-
-    let kill = Button::builder()
-        .icon_name("process-stop-symbolic")
-        .tooltip_text("Terminate selected process")
-        .build();
-    kill.add_css_class("dashboard-button");
-    kill.add_css_class("widget-btn");
-    header.append(&kill);
+    let (header, sort, kill) = process_header();
     root.append(&header);
 
     let list = super::results_list();
@@ -362,6 +237,142 @@ pub fn system_monitor_view(
 
     set_system_monitor_snapshot(&view, snapshot, processes);
     view
+}
+
+/// Eight mini bars, one per core, drawn with Cairo.
+fn core_bars(core_values: &Rc<RefCell<Vec<f64>>>) -> DrawingArea {
+    let core_area = DrawingArea::new();
+    core_area.set_content_width(8 * 8); // 8 bars × 8px each
+    core_area.set_content_height(20);
+    core_area.set_valign(gtk::Align::Center);
+    {
+        let vals = Rc::clone(core_values);
+        core_area.set_draw_func(move |area, cr, w, h| {
+            let theme = ThemeColors::of(area);
+            let data = vals.borrow();
+            let bar_w = w as f64 / data.len() as f64;
+            for (i, &v) in data.iter().enumerate() {
+                let x = i as f64 * bar_w + 1.0;
+                let bar_h = (v * h as f64).max(2.0);
+                let y = h as f64 - bar_h;
+                // bg
+                set_source(cr, theme.fg_alpha(0.08));
+                cr.rectangle(x, 0.0, bar_w - 2.0, h as f64);
+                let _ = cr.fill();
+                // Neutral; amber and red only when a core is busy.
+                set_source(cr, theme.usage(v, 0.6, 0.8));
+                cr.rectangle(x, y, bar_w - 2.0, bar_h);
+                let _ = cr.fill();
+            }
+        });
+    }
+    core_area
+}
+
+/// The RAM bar: used, then cached, in one segmented strip.
+fn memory_usage_bar(memory_bar_vals: &Rc<RefCell<(f64, f64)>>) -> DrawingArea {
+    let memory_bar = DrawingArea::new();
+    memory_bar.add_css_class("dashboard-metric-bar");
+    memory_bar.set_hexpand(true);
+    memory_bar.set_content_height(5);
+    memory_bar.set_valign(gtk::Align::Center);
+    {
+        let vals = Rc::clone(memory_bar_vals);
+        memory_bar.set_draw_func(move |area, cr, w, h| {
+            let theme = ThemeColors::of(area);
+            let (used, cached) = *vals.borrow();
+            let wf = w as f64;
+            let hf = h as f64;
+            // Track
+            set_source(cr, theme.fg_alpha(0.08));
+            cr.rectangle(0.0, 0.0, wf, hf);
+            let _ = cr.fill();
+            // Used: neutral, amber above 65 %, red above 85 %.
+            set_source(cr, theme.usage(used, 0.65, 0.85));
+            let used_w = wf * used.clamp(0.0, 1.0);
+            cr.rectangle(0.0, 0.0, used_w, hf);
+            let _ = cr.fill();
+            // Cached: a fainter step of the same neutral, after used.
+            let cached_end = wf * (used + cached).clamp(0.0, 1.0);
+            if cached_end > used_w {
+                set_source(cr, theme.fg_alpha(0.22));
+                cr.rectangle(used_w, 0.0, cached_end - used_w, hf);
+                let _ = cr.fill();
+            }
+        });
+    }
+    memory_bar
+}
+
+/// "CPU", "RAM", "Disk", "Net" at the start of an overview row.
+fn overview_row_label(text: &str) -> Label {
+    let label = Label::new(Some(text));
+    label.add_css_class("metric-label");
+    label.set_width_chars(4);
+    label.set_xalign(0.0);
+    label
+}
+
+/// The figure next to an overview row's name.
+fn overview_value_label() -> Label {
+    let label = Label::new(Some("—"));
+    label.add_css_class("metric-value");
+    label.add_css_class("mono");
+    label.set_width_chars(10);
+    label.set_xalign(0.0);
+    label
+}
+
+/// The history sparkline at the end of an overview row.
+fn overview_graph() -> MetricGraph {
+    let graph = metric_graph();
+    graph.area.set_hexpand(false);
+    graph.area.set_content_width(120);
+    graph.area.set_content_height(34);
+    graph.area.set_size_request(120, 34);
+    graph.area.set_valign(gtk::Align::Center);
+    graph
+}
+
+/// A "↓ 1.2 MB/s" chip in the network row.
+fn net_chip(arrow: &str, value: &Label) -> GtkBox {
+    let chip = GtkBox::new(Orientation::Horizontal, 3);
+    chip.add_css_class("stat-chip");
+    let icon = Label::new(Some(arrow));
+    icon.add_css_class("result-subtitle");
+    chip.append(&icon);
+    chip.append(value);
+    chip
+}
+
+/// The process table's header: its title, the sort button and Kill.
+fn process_header() -> (GtkBox, Button, Button) {
+    let header = GtkBox::new(Orientation::Horizontal, 6);
+    header.set_margin_top(2);
+    header.set_margin_bottom(2);
+    header.set_margin_start(14);
+    header.set_margin_end(14);
+    let header_title = Label::new(Some("Processes"));
+    header_title.add_css_class("metric-label");
+    header_title.set_xalign(0.0);
+    header_title.set_hexpand(true);
+    header.append(&header_title);
+
+    let sort = Button::with_label(ProcessSort::Memory.label());
+    sort.add_css_class("dashboard-button");
+    sort.add_css_class("widget-btn");
+    sort.set_tooltip_text(Some("Sort processes"));
+    header.append(&sort);
+
+    let kill = Button::builder()
+        .icon_name("process-stop-symbolic")
+        .tooltip_text("Terminate selected process")
+        .build();
+    crate::ui::a11y::name(&kill, "Terminate selected process", None);
+    kill.add_css_class("dashboard-button");
+    kill.add_css_class("widget-btn");
+    header.append(&kill);
+    (header, sort, kill)
 }
 
 /// Re-sort and rebuild the table from the processes already on screen (the sort
@@ -557,18 +568,6 @@ pub fn set_system_monitor_thermal_snapshot(view: &SystemMonitorView, snapshot: &
         "{:.1} C  {}{}",
         zone.temperature_c, zone.name, suffix
     ));
-}
-
-/// Bar colour for a usage fraction: neutral, amber from `warn`, red from
-/// `danger` (the palette's semantic tones, never decoration).
-fn usage_rgba(fraction: f64, warn: f64, danger: f64) -> (f64, f64, f64, f64) {
-    if fraction > danger {
-        (1.0, 0.42, 0.37, 1.0)
-    } else if fraction > warn {
-        (0.96, 0.65, 0.14, 1.0)
-    } else {
-        (1.0, 1.0, 1.0, 0.55)
-    }
 }
 
 pub(crate) fn load_fraction(load: f32) -> f64 {
@@ -798,6 +797,7 @@ fn process_row(
         .icon_name("process-stop-symbolic")
         .tooltip_text("Terminate this process")
         .build();
+    crate::ui::a11y::name(&kill, "Terminate this process", None);
     kill.add_css_class("row-kill-button");
     kill.set_widget_name(&process.pid.to_string());
     {

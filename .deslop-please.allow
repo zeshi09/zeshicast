@@ -1,0 +1,29 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+# One file serves both CI legs (plain and `-F gui,layer-shell`); entries that
+# only one build sees are harmless in the other.
+
+# Wide directories: splitting src/, search/, services/ and ui/ into
+# sub-packages is R8.3, deferred by owner decision D6.
+wide-directory src/
+wide-directory src/search/
+wide-directory src/services/
+wide-directory src/ui/
+wide-directory src/ui/views/
+
+# Benchmarks (#[ignore], run by hand): measuring wall time is their purpose.
+time-in-test zeshicast::app::tests::bench_keystroke_with_big_clipboard
+time-in-test zeshicast::search::clipboard::snapshot_tests::clipboard_query_bench
+time-in-test zeshicast::search::files::tests::file_search_bench_ten_thousand_entries
+
+# Real child processes: the code under test is the OS-level timeout, kill and
+# ETXTBSY retry, which no fake clock can stand in for. Each asserts a bound,
+# not an exact duration.
+time-in-test zeshicast::process::tests::a_script_open_for_writing_is_retried_until_it_runs
+time-in-test zeshicast::process::tests::a_writer_that_never_lets_go_fails_within_the_grace
+time-in-test zeshicast::process::tests::run_capped_does_not_wait_for_a_background_grandchild_holding_the_pipes
+time-in-test zeshicast::process::tests::run_capped_kills_a_child_that_outlives_the_deadline
+time-in-test zeshicast::process::tests::run_capped_returns_even_if_a_pipe_holder_left_the_group
+time-in-test zeshicast::process::tests::sweep_until_gone
+time-in-test zeshicast::services::extension_protocol::tests::a_grandchild_holding_stdout_does_not_hang_the_timeout
+time-in-test zeshicast::services::extension_protocol::tests::lingering_child_is_reaped_after_answering

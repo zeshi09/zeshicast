@@ -3,25 +3,6 @@
 
 use super::*;
 
-pub(crate) fn preference_enabled_value(
-    preferences: &HashMap<String, String>,
-    key: &str,
-    default_value: bool,
-) -> bool {
-    preferences
-        .get(key)
-        .and_then(|value| parse_bool_preference(value))
-        .unwrap_or(default_value)
-}
-
-fn parse_bool_preference(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
-}
-
 /// Tips shown under the empty search, one per palette opening (Q3.1).
 pub(crate) const LAUNCHER_HINTS: &[&str] = &[
     "Bind zeshicast-gtk --toggle to a key: one press shows the palette, the next hides it",
@@ -103,6 +84,42 @@ fn expand_home_dir(path: &str) -> std::path::PathBuf {
     }
 }
 
+/// Side effects a preference change asks the orchestrator to run after the
+/// value is written (D1.2: `set_preference` never touches the clipboard
+/// module itself).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreferenceEffect {
+    pub prune_clipboard: bool,
+    pub refresh_notification_bodies: bool,
+}
+
+pub(crate) const CLIPBOARD_RETENTION_MIN: usize = 1;
+pub(crate) const CLIPBOARD_RETENTION_MAX: usize = 1000;
+
+/// Validates a value before it is stored and returns what should be written
+/// (trimmed for numeric keys), or a message for the user.
+pub(crate) fn validated_preference_value(key: &str, value: &str) -> Result<String, String> {
+    if key != "clipboard_retention" || value.trim().is_empty() {
+        return Ok(value.to_string());
+    }
+    let message = format!(
+        "Clipboard retention must be a whole number between {CLIPBOARD_RETENTION_MIN} and {CLIPBOARD_RETENTION_MAX}"
+    );
+    let parsed = value.trim().parse::<usize>().map_err(|_| message.clone())?;
+    if !(CLIPBOARD_RETENTION_MIN..=CLIPBOARD_RETENTION_MAX).contains(&parsed) {
+        return Err(message);
+    }
+    Ok(parsed.to_string())
+}
+
+/// Preferences the clipboard watcher thread depends on.
+const CAPTURE_KEYS: [&str; 4] = [
+    "clipboard_capture_images",
+    "clipboard_ignore_apps",
+    "clipboard_private_mode",
+    "clipboard_history_enabled",
+];
+
 impl Zeshicast {
     pub fn record_calc(&mut self, expr: &str, result: &str) {
         self.calc_history.retain(|e| e.expr != expr);
@@ -120,8 +137,37 @@ impl Zeshicast {
         );
     }
 
+    /// The `usage` identity of `action`: a keyed HMAC of the value for
+    /// clipboard, snippet and calculator rows (R1.7), the plain
+    /// `category:title` otherwise. Matches what `record_recent` stores.
+    ///
+    /// R4.2: called per result row on the GTK main thread, so it only uses
+    /// the key the storage worker already found and never reads the key file
+    /// or asks the keyring; before that, a private row gets the bare
+    /// category.
+    pub fn usage_identity_for(&self, action: &Action) -> String {
+        let cipher = storage::usage_cipher(&self.config_dir);
+        crate::services::crypto::usage_identity(
+            &action.category,
+            &action.value(),
+            cipher.as_deref(),
+        )
+        .unwrap_or_else(|| action.identity().to_lowercase())
+    }
+
+    /// [`Self::usage_identity_for`] when it is final: `None` for a private
+    /// row while the key is not known yet, whose identity the storage worker
+    /// then derives (R4.2).
+    pub(crate) fn known_usage_identity(&self, action: &Action) -> Option<String> {
+        let private = crate::services::crypto::usage_identity(&action.category, "", None).is_some();
+        if private && storage::usage_cipher(&self.config_dir).is_none() {
+            return None;
+        }
+        Some(self.usage_identity_for(action))
+    }
+
     pub fn is_recent(&self, action: &Action) -> bool {
-        let identity = action.identity().to_lowercase();
+        let identity = self.usage_identity_for(action);
         self.recent.iter().any(|entry| entry == &identity)
     }
 
@@ -134,6 +180,16 @@ impl Zeshicast {
             .collect()
     }
 
+    /// R2.11: the alias currently bound to this action, if any, so the alias
+    /// panel can prefill it.
+    pub fn alias_for_action(&self, action: &Action) -> Option<String> {
+        let target = action.title.to_lowercase();
+        self.aliases
+            .iter()
+            .find(|(_, value)| value.to_lowercase() == target)
+            .map(|(alias, _)| alias.clone())
+    }
+
     pub fn set_alias_for_action(&mut self, alias: &str, action: &Action) -> io::Result<String> {
         let alias = normalize_alias(alias);
         if alias.is_empty() {
@@ -144,9 +200,20 @@ impl Zeshicast {
         }
 
         let target = action.title.clone();
-        append_alias(&self.config_dir, &alias, &target)?;
+        let target_lower = target.to_lowercase();
+        // An action has a single alias: setting a new one replaces the old.
+        self.aliases
+            .retain(|existing, value| existing != &alias && value.to_lowercase() != target_lower);
         self.aliases.insert(alias.clone(), target);
+        save_aliases(&self.config_dir, &self.aliases)?;
         Ok(alias)
+    }
+
+    pub fn remove_alias_for_action(&mut self, action: &Action) -> io::Result<()> {
+        let target_lower = action.title.to_lowercase();
+        self.aliases
+            .retain(|_, value| value.to_lowercase() != target_lower);
+        save_aliases(&self.config_dir, &self.aliases)
     }
 
     pub fn is_pinned(&self, action: &Action) -> bool {
@@ -228,7 +295,25 @@ impl Zeshicast {
         &self.preferences
     }
 
-    pub fn set_preference(&mut self, key: String, value: String) -> io::Result<()> {
+    /// R3.3: the directory holding `preferences.toml` and the rest of the
+    /// config, so UI error messages can name the file that failed.
+    #[cfg(feature = "gui")]
+    pub(crate) fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// Hand the watcher thread the capture preferences (H2).
+    pub(crate) fn publish_capture_settings(&self) {
+        crate::services::clipboard_formats::publish_capture_settings(
+            self.clipboard_capture_images(),
+            self.clipboard_ignored_apps(),
+        );
+    }
+
+    /// Validates and writes one preference. Side effects (pruning the
+    /// clipboard, refreshing notification-body persistence) are returned for
+    /// the orchestrator to run, never executed here (D1.2).
+    pub fn set_preference(&mut self, key: String, value: String) -> io::Result<PreferenceEffect> {
         if !self.preferences_writable {
             // M-10: the file on disk is corrupt; writing now would erase it.
             return Err(io::Error::new(
@@ -239,19 +324,30 @@ impl Zeshicast {
                 ),
             ));
         }
-        let should_prune_clipboard = key == "clipboard_retention";
+        let value = validated_preference_value(&key, &value)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        // R3.3: write the candidate map first, so a failed write leaves the
+        // in-memory preferences exactly as they were on disk.
+        let mut candidate = HashMap::clone(&self.preferences);
         if value.is_empty() {
-            self.preferences.remove(&key);
+            candidate.remove(&key);
         } else {
-            self.preferences.insert(key, value);
+            candidate.insert(key.clone(), value);
         }
-        write_preferences(&self.config_dir.join("preferences.toml"), &self.preferences)?;
-        // Private mode also keeps notification bodies off the disk (Q6.5).
-        crate::services::notifications::set_keep_bodies(!self.clipboard_private_mode());
-        if should_prune_clipboard {
-            self.enforce_clipboard_retention()?;
+        let path = self.config_dir.join("preferences.toml");
+        write_preferences(&path, &candidate).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        self.preferences = Arc::new(candidate);
+        if CAPTURE_KEYS.contains(&key.as_str()) {
+            self.publish_capture_settings();
         }
-        Ok(())
+        let retention = clipboard_retention_value(&self.preferences);
+        Ok(PreferenceEffect {
+            prune_clipboard: key == "clipboard_retention"
+                && self.clipboard_history.len() > retention,
+            refresh_notification_bodies: key == "clipboard_private_mode",
+        })
     }
 
     fn write_pins(&self) -> io::Result<()> {
@@ -264,6 +360,22 @@ impl Zeshicast {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// H2: a saved ignore list reaches the watcher thread's static.
+    #[test]
+    fn a_saved_ignore_list_reaches_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        app.set_preference(
+            "clipboard_ignore_apps".to_string(),
+            "h2-test-app".to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::services::clipboard_formats::published_ignored_apps(),
+            vec!["h2-test-app".to_string()]
+        );
+    }
 
     #[test]
     fn script_dirs_expand_a_leading_tilde() {
@@ -278,5 +390,72 @@ mod tests {
         assert_eq!(dirs[0], home.join("scripts"));
         assert_eq!(dirs[1], std::path::PathBuf::from("/absolute/dir"));
         assert_eq!(dirs[2], home);
+    }
+
+    /// R2.11: an action carries one alias at a time, the panel can prefill it,
+    /// and removing it leaves the file empty instead of appending a tombstone.
+    #[test]
+    fn an_action_keeps_one_alias_and_removing_it_clears_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let action = Action::new(
+            "App",
+            "Firefox Nightly",
+            ActionKind::OpenUrl("https://example.com".to_string()),
+            1,
+        );
+
+        app.set_alias_for_action("ff", &action).unwrap();
+        assert_eq!(app.alias_for_action(&action).as_deref(), Some("ff"));
+        assert_eq!(
+            app.aliases.get("ff").map(String::as_str),
+            Some("Firefox Nightly")
+        );
+
+        app.set_alias_for_action("web", &action).unwrap();
+        assert_eq!(app.alias_for_action(&action).as_deref(), Some("web"));
+        assert!(!app.aliases.contains_key("ff"));
+        let text = std::fs::read_to_string(dir.path().join("aliases.txt")).unwrap();
+        assert_eq!(text, "web = Firefox Nightly\n");
+
+        app.remove_alias_for_action(&action).unwrap();
+        assert_eq!(app.alias_for_action(&action), None);
+        assert!(app.aliases.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("aliases.txt")).unwrap(),
+            ""
+        );
+    }
+
+    /// R3.3: a failed write names the file and leaves the in-memory map as it
+    /// was, so the panel reverts the control to the stored value.
+    #[test]
+    fn a_failed_preferences_write_names_the_path_and_keeps_the_old_value() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file belongs makes the atomic persist fail
+        // without depending on file permissions or the user id.
+        std::fs::create_dir(dir.path().join("preferences.toml")).unwrap();
+        let mut app = super::super::tests::test_app(
+            dir.path().to_path_buf(),
+            HashMap::from([("ai_model".to_string(), "old".to_string())]),
+        );
+
+        let error = app
+            .set_preference("ai_model".to_string(), "new".to_string())
+            .expect_err("the write must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("preferences.toml"),
+            "the error must name the file: {message}"
+        );
+        assert!(
+            message.contains(&dir.path().display().to_string()),
+            "the error must name the directory: {message}"
+        );
+        assert_eq!(
+            app.get_preferences().get("ai_model").map(String::as_str),
+            Some("old"),
+            "a failed write must not change the in-memory preferences"
+        );
     }
 }
