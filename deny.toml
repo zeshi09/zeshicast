@@ -2,13 +2,18 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+  # Informational "unmaintained" notice with no known vulnerability. chrono is
+  # a direct dependency used for local date/time formatting; there is no
+  # maintained drop-in release to update to, and replacing it is a planned
+  # change of its own. Revisit when that lands.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known vulnerability; replacement planned" },
+]
 
 [licenses]
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
   "BSD-3-Clause",
   "CDLA-Permissive-2.0",
   "ISC",

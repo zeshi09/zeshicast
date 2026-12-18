@@ -645,10 +645,14 @@ fn a_file_index_rebuild_counts_only_once_its_last_chunk_lands() {
     })
     .unwrap();
     assert!(interleaved);
-    let stored: usize = raw_connection(&dir)
+    let stored: i64 = raw_connection(&dir)
         .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(stored, FILE_WRITE_BATCH, "only the first chunk landed");
+    assert_eq!(
+        usize::try_from(stored).unwrap(),
+        FILE_WRITE_BATCH,
+        "only the first chunk landed"
+    );
     assert!(files_load(&dir).is_empty(), "a partial index is rebuilt");
 
     files_apply(&dir, &rows, &[], true).unwrap();
