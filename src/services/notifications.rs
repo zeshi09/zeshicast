@@ -287,8 +287,10 @@ pub const DEFAULT_ACTION_KEY: &str = "default";
 /// Pair the wire `actions` array (key, label, key, label…). A trailing key
 /// without a label is dropped.
 pub fn parse_actions(wire: &[String]) -> Vec<(String, String)> {
-    wire.chunks_exact(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
+    let (pairs, _trailing) = wire.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|[key, label]| (key.clone(), label.clone()))
         .collect()
 }
 
