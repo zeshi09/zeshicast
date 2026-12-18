@@ -65,12 +65,23 @@ Linux. The full comparison, including where zeshicast is behind, is in
 
 | | |
 | --- | --- |
-| **Media** — MPRIS over D-Bus, album art, scrubber | **Audio** — output/input devices and volumes |
+| **Search**: apps, commands and views in one list | **Actions**: Ctrl+K on any result |
+| ![Search](docs/img/search.png) | ![Actions](docs/img/actions.png) |
+| **Media**: any MPRIS player, with cover art and a scrubber | **Audio**: output and input devices with their volumes |
 | ![Media](docs/img/media.png) | ![Audio](docs/img/audio.png) |
-| **Notifications** — built-in freedesktop D-Bus server | **Network** — Ethernet + Wi-Fi |
+| **Notifications**: the built-in freedesktop notification server | **Network**: Ethernet, Wi-Fi and VPN |
 | ![Notifications](docs/img/notifications.png) | ![Network](docs/img/network.png) |
-| **Preferences** — sidebar + auto-saving fields | |
-| ![Preferences](docs/img/preferences.png) | |
+| **Clipboard**: history with a preview | **System monitor**: load, memory, disks and processes |
+| ![Clipboard](docs/img/clipboard.png) | ![System monitor](docs/img/system.png) |
+| **Window grid**: tile the focused window from the keyboard | **Preferences**: settings save as you change them |
+| ![Window grid](docs/img/grid.png) | ![Preferences](docs/img/preferences.png) |
+| **Light theme** | |
+| ![Dashboard, light theme](docs/img/dashboard-light.png) | |
+
+The screenshots come from `scripts/readme-shots.sh`. It runs a headless sway session
+with a temporary home and its own PipeWire. The audio devices, the player, the networks,
+the notifications and the clipboard are staged. The app list and the system figures come
+from the machine that ran the script.
 
 ## Install on NixOS (flake)
 
