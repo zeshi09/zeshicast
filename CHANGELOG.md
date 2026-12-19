@@ -9,8 +9,63 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-19
+
+### Upgrading
+
+- No database migration: schema 7 stays. SQLite is now 3.54.1 (bundled,
+  rusqlite 0.41), and building from source needs Rust 1.89.
+- The window grid's "Top-right ¼" key moved from `I` to `O`.
+- The battery chip reads "Charging, 25 min to full" instead of joining the
+  parts with "·".
+
+### Added
+
+- Notifications keep their actions. Enter on a notification runs its
+  default action (`ActionInvoked(id, "default")`), and the server
+  advertises the "actions" capability. The Notifications view shows the
+  count in its header.
+- Footer hints are keycaps generated from the shortcut table. They follow
+  the selected row ("Enter Copy IP" on a connected network) and drop keys
+  that have nothing to act on (an empty Audio or Media view offers only Esc).
+- System monitor names processes from their command line instead of the
+  15-character `comm`, adds a PID column and labels the terminate button.
+- `scripts/readme-shots.sh` takes the README screenshots in a headless sway
+  with staged audio devices, a player, networks and notifications.
+
 ### Changed
 
+- One design system across views, after two design reviews (hallmark,
+  impeccable):
+  - Selection is a 3px leading stripe plus a stronger fill, the same in
+    every list. Nothing else uses the leading edge: a critical notification
+    has a red tile and a warning icon, and a connected network has a check.
+  - One 14px gutter and a 28px icon slot line titles up everywhere. Rows
+    are 44 px (compact) and 52 px (comfortable), density works again, and
+    the type scale is 11/13/15/17.
+  - Keycaps look the same everywhere (Ctrl+K, footer, window grid). The
+    window grid is a 5-column grid of keycaps.
+  - Audio, Media, AI, Clipboard and Extensions share one empty state.
+  - Meta text is laid out in columns instead of joined with "·". The
+    action panel uses symbolic icons with shortcuts on the right.
+  - Preferences has a 170 px sidebar and quieter stock controls. Only
+    code-like settings use the monospace face.
+- Contrast follows the theme: muted text, accent text, the slider trough
+  and badges on a selected row all meet their targets in both themes
+  (`scripts/contrast-check.py`). The "system" theme no longer prints a GTK
+  warning.
+- Animations respect `gtk-enable-animations`, the OSD level bar included.
+  Rows animate in only on the first render after the palette shows.
+- The UI thread no longer blocks:
+  - the database runs on one worker with a long-lived connection, flushed
+    on shutdown;
+  - views paint from the poll cache;
+  - D-Bus calls are async;
+  - image thumbnails decode on a worker.
+- Terminal commands are passed as argv. `.desktop` files are parsed per
+  the spec, and the file index evicts removed files.
+- Without the daemon, the window hides and lingers instead of being rebuilt
+  on every call.
 - Result rows show real icons, as the design system specifies: an app's own
   icon from its `.desktop` file (the colour in a list is now the app's),
   a command's symbolic icon as a glyph on the neutral tile, and the letter
@@ -20,7 +75,6 @@ the section under a version heading and tags it `vX.Y.Z`.
   benchmark) and keystroke p95 ~3 ms.
 - The focused dashboard card's bar takes the accent, like the selected row;
   the others stay neutral unless they warn.
-
 - Unslop pass (heydamir/unslop): violet is gone. Letter tiles are neutral
   instead of a hue per name, and bars are neutral, turning amber above 65 %
   and red above 85 % (dashboard, monitor, cores, RAM). The monitor's history
@@ -33,6 +87,18 @@ the section under a version heading and tags it `vX.Y.Z`.
   model appear here" instead of a greeting, and emoji categories are plain
   words. The action panel's back button says "Actions", and the dashboard
   clock's colon no longer blinks.
+
+### Fixed
+
+- An image whose header declares huge dimensions is refused before it is
+  decoded. Before, one such clipboard image could exhaust memory.
+- Enter pressed before results arrive runs the right row, and is cancelled
+  when the query changes.
+
+### Security
+
+- Dependency advisories cleared: rusqlite 0.41 (RUSTSEC-2026-0459),
+  serde_json 1.0.157, url 2.5.9, rustix 1.1.6.
 
 ## [0.4.0] — 2026-11-04
 
