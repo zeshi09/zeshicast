@@ -544,6 +544,13 @@ mod tests {
             },
         );
         pump_until(&ctx, || ended.get());
+        // The stream ends when `work` returns: the future then finishes and
+        // drops `on_ui` (and its clone of `seen`) on this thread. Waiting for
+        // that also keeps `ctx` alive until the worker's last wake: dropping
+        // it earlier could leave the worker's waker holding the last
+        // reference, so the still-pending future would be finalized on the
+        // worker thread, which aborts.
+        pump_until(&ctx, || Rc::strong_count(&seen) == 1);
         assert_eq!(*seen.borrow(), vec![0, 1, 2, 3, 4]);
     }
 }
