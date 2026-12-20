@@ -39,7 +39,7 @@
       zeshicastFor = pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "zeshicast";
-          version = "0.5.0";
+          version = "0.5.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildFeatures = [ "gui" "layer-shell" ];

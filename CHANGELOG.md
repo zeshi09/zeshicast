@@ -9,6 +9,14 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-20
+
+### Fixed
+
+- The Nix package builds again. One worker test could abort the test run
+  under load (about 1 in 130 runs), and the package runs the tests while it
+  builds. The launcher itself was not affected.
+
 ## [0.5.0] — 2026-12-19
 
 ### Upgrading
