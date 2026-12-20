@@ -168,16 +168,12 @@ fn build_context(
     (ctx, buttons)
 }
 
-/// The mode badge, the Ctrl+K keycap, the back button and the two hint lines.
+/// The mode badge, the back button and the two hint lines.
 fn build_chrome() -> LauncherChrome {
     let mode_badge = Label::new(None);
     mode_badge.add_css_class("mode-badge");
     mode_badge.set_visible(false);
     mode_badge.set_valign(gtk::Align::Center);
-
-    let ctrl_k_hint = Label::new(Some("Ctrl+K"));
-    ctrl_k_hint.add_css_class("keycap");
-    ctrl_k_hint.set_valign(gtk::Align::Center);
 
     let back_btn = Button::new();
     back_btn.add_css_class("nav-back");
@@ -192,11 +188,12 @@ fn build_chrome() -> LauncherChrome {
     hint_label.set_visible(false);
 
     // R2.14: contextual key hints for the current view, generated from the
-    // shortcut table (footer_hints); hidden in Root, where the search tip and
-    // the action bar already say what the keys do. Keycap + label pairs, 14px
-    // apart, in a 38px strip like the root action bar.
-    let view_hints = GtkBox::new(Orientation::Horizontal, 14);
-    view_hints.add_css_class("view-hints");
+    // shortcut table (footer_hints); hidden in Root, where the footer's Open
+    // and Actions already say what the keys do. Keycap + label pairs, 16px
+    // apart, on the right of the footer.
+    let view_hints = GtkBox::new(Orientation::Horizontal, 16);
+    view_hints.set_halign(gtk::Align::End);
+    view_hints.set_valign(gtk::Align::Center);
     view_hints.set_visible(false);
 
     // A sub-view's count or state, right-aligned in the otherwise empty
@@ -211,7 +208,6 @@ fn build_chrome() -> LauncherChrome {
 
     LauncherChrome {
         mode_badge,
-        ctrl_k_hint,
         back_btn,
         hint_label,
         view_hints,
@@ -330,8 +326,8 @@ fn arm_storage_retry(
     });
 }
 
-/// Search bar on top, the current view, its key hints, the footer and the
-/// status strip.
+/// Search bar on top, the current view, then one footer: the status strip on
+/// the left, the root actions or the view's key hints on the right.
 fn assemble_layout(ctx: &LauncherContext) {
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("launcher-frame");
@@ -343,13 +339,29 @@ fn assemble_layout(ctx: &LauncherContext) {
     search_shell.append(&ctx.chrome.mode_badge);
     search_shell.append(&ctx.entry);
     search_shell.append(&ctx.chrome.header_status);
-    search_shell.append(&ctx.chrome.ctrl_k_hint);
+    // The counter belongs to the root search: its slot shows with the entry,
+    // so a render that updates it never puts it in a sub-view's header.
+    let counter_slot = GtkBox::new(Orientation::Horizontal, 0);
+    counter_slot.append(&ctx.result_counter);
+    ctx.entry
+        .bind_property("visible", &counter_slot, "visible")
+        .sync_create()
+        .build();
+    search_shell.append(&counter_slot);
+
+    let footer = GtkBox::new(Orientation::Horizontal, 16);
+    footer.add_css_class("footer");
+    ctx.status_strip.attach_to(&footer);
+    let actions = GtkBox::new(Orientation::Horizontal, 0);
+    actions.set_hexpand(true);
+    actions.set_halign(gtk::Align::End);
+    actions.append(&ctx.chrome.view_hints);
+    actions.append(&ctx.action_bar);
+    footer.append(&actions);
 
     root.append(&search_shell);
     ctx.navigation.attach_to(&root);
-    root.append(&ctx.chrome.view_hints);
-    root.append(&ctx.action_bar);
-    ctx.status_strip.attach_to(&root);
+    root.append(&footer);
     ctx.window.set_child(Some(&root));
 }
 

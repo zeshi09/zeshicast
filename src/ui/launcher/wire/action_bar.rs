@@ -1,59 +1,33 @@
-//! The footer: Show in files, Pin, Copy, Run and Actions.
+//! The root footer's actions: Open (the primary action, Enter) and Actions
+//! (Ctrl+K). Show in files, Pin and Copy stay on their keys and in the
+//! action panel (direction C: one quiet footer, no icon row).
 
 use super::*;
 
 /// The footer's buttons, built before the context that their handlers need.
 pub(crate) struct ActionBarButtons {
-    folder: Button,
-    pin: Button,
-    copy: Button,
     run: Button,
     actions: Button,
 }
 
-/// The footer bar, its result counter and its (not yet wired) buttons.
+/// The footer's action half and its (not yet wired) buttons; the result
+/// counter goes to the end of the search bar.
 pub(crate) fn build() -> (GtkBox, Label, ActionBarButtons) {
-    let bar = GtkBox::new(Orientation::Horizontal, 6);
-    bar.add_css_class("action-bar");
+    let bar = GtkBox::new(Orientation::Horizontal, 2);
     bar.set_valign(gtk::Align::Center);
+    bar.set_halign(gtk::Align::End);
 
-    // Left icon buttons
-    let folder = icon_bar_button("folder-open-symbolic", "Show in files  Ctrl+Shift+F");
-    let pin = icon_bar_button("view-pin-symbolic", "Pin / Unpin  Ctrl+P");
-    let copy = icon_bar_button("edit-copy-symbolic", "Copy  Ctrl+Enter");
-    let run = icon_bar_button("system-run-symbolic", "Run  Enter");
-
-    // Center: result counter (hidden when no results)
+    // "8 of 24", hidden while it says nothing (one result, or none).
     let counter = Label::new(None);
     counter.add_css_class("result-counter");
-    counter.set_halign(gtk::Align::Center);
+    counter.set_valign(gtk::Align::Center);
     counter.set_visible(false);
 
-    // Right: Actions button
-    // The shortcut is on the keycap in the search field already.
-    let actions = footer_button("Actions");
-    actions.set_tooltip_text(Some("Actions  Ctrl+K"));
-
-    // R7.4: three fixed slots, so hiding the counter (one result, or none)
-    // no longer lets the Actions button slide left next to the icons.
-    let icons = GtkBox::new(Orientation::Horizontal, 6);
-    icons.append(&folder);
-    icons.append(&pin);
-    icons.append(&copy);
-    icons.append(&run);
-    let slots = gtk::CenterBox::new();
-    slots.set_hexpand(true);
-    slots.set_start_widget(Some(&icons));
-    slots.set_center_widget(Some(&counter));
-    slots.set_end_widget(Some(&actions));
-    bar.append(&slots);
-    let buttons = ActionBarButtons {
-        folder,
-        pin,
-        copy,
-        run,
-        actions,
-    };
+    let run = footer_button("Open", "Enter", true);
+    let actions = footer_button("Actions", "Ctrl+K", false);
+    bar.append(&run);
+    bar.append(&actions);
+    let buttons = ActionBarButtons { run, actions };
     (bar, counter, buttons)
 }
 
@@ -67,34 +41,6 @@ pub(crate) fn wire(ctx: &LauncherContext, buttons: &ActionBarButtons) {
         let ctx = ctx.clone();
         buttons.actions.connect_clicked(move |_| {
             show_action_panel_view(&ctx);
-        });
-    }
-
-    {
-        let launcher = Rc::clone(&ctx.launcher);
-        let list = ctx.list.clone();
-        let results = Rc::clone(&ctx.results);
-        buttons.copy.connect_clicked(move |_| {
-            run_secondary_for_selected(&launcher, &list, &results, SecondaryActionKind::CopyValue)
-        });
-    }
-
-    {
-        let launcher = Rc::clone(&ctx.launcher);
-        let list = ctx.list.clone();
-        let results = Rc::clone(&ctx.results);
-        buttons.folder.connect_clicked(move |_| {
-            run_secondary_for_selected(&launcher, &list, &results, SecondaryActionKind::OpenParent)
-        });
-    }
-
-    {
-        let launcher = Rc::clone(&ctx.launcher);
-        let list = ctx.list.clone();
-        let results = Rc::clone(&ctx.results);
-        let entry = ctx.entry.clone();
-        buttons.pin.connect_clicked(move |_| {
-            toggle_pin_selected(&launcher, &list, &results, &entry);
         });
     }
 }
@@ -149,24 +95,23 @@ pub(crate) fn toggle_pin_selected(
     }
 }
 
-fn footer_button(label: &str) -> Button {
-    let button = Button::with_label(label);
-    button.add_css_class("action-bar-more");
-    button
-}
-
-/// A footer button with a theme icon: the Unicode glyphs it used to show
-/// (⊟ ◈ ⎘ ↵) did not say what they did.
-fn icon_bar_button(icon: &str, tooltip: &str) -> Button {
-    let button = Button::from_icon_name(icon);
-    button.add_css_class("action-bar-btn");
-    button.set_tooltip_text(Some(tooltip));
-    // R3.8: an icon-only button has no text for a screen reader; the tooltip
-    // carries the name and the shortcut, the accessible label carries the name.
-    crate::ui::a11y::name(
-        &button,
-        crate::ui::a11y::label_from_tooltip(tooltip),
-        Some(tooltip),
-    );
+/// A label and its keycap in one button; the primary one carries the amber
+/// key (direction C).
+fn footer_button(label: &str, keys: &str, primary: bool) -> Button {
+    let content = GtkBox::new(Orientation::Horizontal, 8);
+    let text = Label::new(Some(label));
+    let keycap = Label::new(Some(keys));
+    keycap.add_css_class("keycap");
+    content.append(&text);
+    content.append(&keycap);
+    let button = Button::new();
+    button.set_child(Some(&content));
+    button.add_css_class("footer-action");
+    if primary {
+        button.add_css_class("primary");
+        keycap.add_css_class("primary");
+    }
+    button.set_tooltip_text(Some(&format!("{label}  {keys}")));
+    crate::ui::a11y::name(&button, label, Some(&format!("{label}  {keys}")));
     button
 }

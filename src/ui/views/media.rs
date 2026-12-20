@@ -5,6 +5,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// The centred column the cover, the track and the transport share (px).
+const MEDIA_COLUMN_WIDTH: i32 = 520;
+/// The cover's edge (px): the view's one large element.
+const MEDIA_ART_SIZE: i32 = 220;
+
 /// How long a seek may take to show up in the player's position before the
 /// scrubber gives up on it (M-8).
 const SEEK_SETTLE: Duration = Duration::from_millis(1_500);
@@ -93,11 +98,17 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     root.set_vexpand(true);
     root.set_margin_top(20);
     root.set_margin_bottom(18);
-    root.set_margin_start(14);
-    root.set_margin_end(14);
+    root.set_margin_start(crate::ui::EDGE);
+    root.set_margin_end(crate::ui::EDGE);
 
     // The player block is one widget so it can give way to the empty state.
+    // Direction C: a large cover, the track and the transport, centred in the
+    // view as one column.
     let player_box = GtkBox::new(Orientation::Vertical, 0);
+    player_box.set_vexpand(true);
+    player_box.set_valign(gtk::Align::Center);
+    player_box.set_halign(gtk::Align::Center);
+    player_box.set_width_request(MEDIA_COLUMN_WIDTH);
     root.append(&player_box);
     let empty = crate::ui::empty_state::empty_state(
         "audio-x-generic-symbolic",
@@ -107,21 +118,23 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     root.append(&empty);
 
     // ── Album art + track info ───────────────────────────────────────────────
-    let info_row = GtkBox::new(Orientation::Horizontal, 16);
-    info_row.set_margin_bottom(20);
+    let info_row = GtkBox::new(Orientation::Vertical, 24);
+    info_row.set_margin_bottom(24);
 
     let art = GtkBox::new(Orientation::Vertical, 0);
-    art.set_width_request(96);
-    art.set_height_request(96);
+    art.set_width_request(MEDIA_ART_SIZE);
+    art.set_height_request(MEDIA_ART_SIZE);
     art.add_css_class("media-art");
+    // Clip the cover to the art box's rounded corners.
+    art.set_overflow(gtk::Overflow::Hidden);
     art.set_valign(gtk::Align::Start);
-    art.set_halign(gtk::Align::Start);
+    art.set_halign(gtk::Align::Center);
     // Block the inner icon's expand (used to centre the glyph) from propagating
     // out and stretching the art box / info row.
     art.set_hexpand(false);
     art.set_vexpand(false);
     let art_icon = Image::from_icon_name("audio-x-generic-symbolic");
-    art_icon.set_pixel_size(32);
+    art_icon.set_pixel_size(64);
     art_icon.set_vexpand(true);
     art_icon.set_hexpand(true);
     art_icon.set_valign(gtk::Align::Center);
@@ -130,9 +143,9 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     art.append(&art_icon);
 
     // Real album art (shown instead of the generic icon once loaded). A fixed-size
-    // Image scales the (large) cover texture down to 96px.
+    // Image scales the (large) cover texture to the art box.
     let art_picture = Image::new();
-    art_picture.set_pixel_size(96);
+    art_picture.set_pixel_size(MEDIA_ART_SIZE);
     art_picture.add_css_class("media-art-image");
     art_picture.set_visible(false);
     art.append(&art_picture);
@@ -144,19 +157,19 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
 
     let title = Label::new(Some("No active player"));
     title.add_css_class("media-title");
-    title.set_xalign(0.0);
+    title.set_xalign(0.5);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     // Artist line.
     let player = Label::new(None);
     player.add_css_class("media-artist");
-    player.set_xalign(0.0);
+    player.set_xalign(0.5);
     player.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     // "album · player" meta line.
     let status = Label::new(None);
     status.add_css_class("media-meta");
-    status.set_xalign(0.0);
+    status.set_xalign(0.5);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     track_info.append(&title);
@@ -174,6 +187,9 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
 
     // Time labels
     let time_row = GtkBox::new(Orientation::Horizontal, 0);
+    // Line the times up with the scrubber's track, not its outer box.
+    time_row.set_margin_start(12);
+    time_row.set_margin_end(12);
     let time_pos = Label::new(Some("0:00"));
     time_pos.add_css_class("clipboard-time");
     time_pos.set_xalign(0.0);
@@ -188,9 +204,9 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     player_box.append(&time_row);
 
     // ── Playback controls ────────────────────────────────────────────────────
-    let controls = GtkBox::new(Orientation::Horizontal, 10);
+    let controls = GtkBox::new(Orientation::Horizontal, 14);
     controls.set_halign(gtk::Align::Center);
-    controls.set_margin_top(14);
+    controls.set_margin_top(18);
 
     let previous = media_ctrl_btn("media-skip-backward-symbolic", "Previous", "media-btn-skip");
     let seek_back = media_ctrl_btn(
@@ -250,13 +266,6 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     controls.append(&next);
     player_box.append(&controls);
 
-    // Absorbs the remaining height so the player stays pinned to the top
-    // (matching the mockup) instead of centring/floating in the page.
-    let spacer = GtkBox::new(Orientation::Vertical, 0);
-    spacer.set_vexpand(true);
-    player_box.append(&spacer);
-    player_box.set_vexpand(true);
-
     let view = MediaView {
         root,
         player,
@@ -303,7 +312,7 @@ fn media_play_btn(_icon: &str) -> Button {
     btn.add_css_class("media-btn-primary");
     btn.set_tooltip_text(Some("Play or pause"));
     crate::ui::a11y::name(&btn, "Play or pause", None);
-    btn.set_size_request(48, 48);
+    btn.set_size_request(52, 52);
     btn.set_halign(gtk::Align::Center);
     btn.set_valign(gtk::Align::Center);
     btn

@@ -32,7 +32,6 @@ pub(crate) struct LauncherViews {
 #[derive(Clone)]
 pub(crate) struct LauncherChrome {
     pub(crate) mode_badge: Label,
-    pub(crate) ctrl_k_hint: Label,
     pub(crate) back_btn: Button,
     /// Q3.1: one tip per opening under the empty search.
     pub(crate) hint_label: Label,
@@ -55,7 +54,7 @@ pub(crate) struct LauncherContext {
     pub(crate) results: Rc<RefCell<Results>>,
     pub(crate) navigation: crate::ui::NavigationStack,
     pub(crate) action_bar: GtkBox,
-    /// The footer's "8 of 24", inside the action bar.
+    /// "8 of 24", at the end of the search bar.
     pub(crate) result_counter: Label,
     pub(crate) status_strip: crate::ui::StatusStrip,
     pub(crate) chrome: LauncherChrome,

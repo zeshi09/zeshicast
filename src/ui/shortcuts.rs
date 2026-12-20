@@ -509,8 +509,8 @@ pub(crate) fn footer_hints_in(view: LauncherView, context: HintContext) -> Vec<H
     hints
 }
 
-/// Fill the footer strip with keycap + label pairs (owner decision 4: one
-/// keycap style, no dot-joined string). Labels ellipsize so a long list can
+/// Fill the footer's right half with label + keycap pairs (owner decision 4:
+/// one keycap style, no dot-joined string). Labels ellipsize so a long list can
 /// never widen the window.
 pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
     use gtk::prelude::*;
@@ -526,8 +526,14 @@ pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
         label.add_css_class("view-hint-label");
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_valign(gtk::Align::Center);
-        pair.append(&keycap);
+        // Direction C: the view's main action (Enter) is the one amber key.
+        if hint.keys == "Enter" {
+            keycap.add_css_class("primary");
+            label.add_css_class("primary");
+        }
+        // Label first, then its key: "Open  Enter", like the root footer.
         pair.append(&label);
+        pair.append(&keycap);
         container.append(&pair);
     }
 }

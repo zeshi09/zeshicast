@@ -123,15 +123,27 @@ const SEMANTIC_COLORS: [(&str, &str, &str); 2] = [
     ("#F5A623", "#4BD98A", "#FF867B"),
     ("#A14A08", "#137537", "#C81E1E"),
 ];
+/// Direction C (2026-12-20): the launcher has its own surface and foreground
+/// instead of the GTK theme's, so both themes look the same on any desktop.
+const WINDOW_BG: [&str; 2] = ["#1B1B1E", "#F7F7F8"];
+const WINDOW_FG: [&str; 2] = ["#ECECEE", "#1C1C1F"];
+/// The one warm accent: the primary-action keycap, the focused card, an
+/// enabled switch, the play button. Light uses a deeper amber so a chart line
+/// still stands out on the light surface.
+const ACCENT: [&str; 2] = ["#F5A524", "#D98200"];
+/// The accent as text (a connected network, the mode badge): the light
+/// accent fill is too pale to read as text, so text takes a deep brown-amber.
+const ACCENT_TEXT: [&str; 2] = ["#F5A524", "#8A4F00"];
 /// Secondary and tertiary text are alphas over the window foreground. Light
 /// needs more opacity than dark for the same contrast against its surfaces.
 const FG_SECONDARY_ALPHA: [&str; 2] = ["0.68", "0.80"];
 const FG_TERTIARY_ALPHA: [&str; 2] = ["0.56", "0.72"];
-/// Text on an `@accent_color` fill: the accent is light in dark mode.
-const ON_ACCENT: [&str; 2] = ["#101014", "#FFFFFF"];
-/// The selected row's fill (owner decision 1): strong enough that the row
-/// reads as selected without the 3px leading stripe.
-const SELECTED_ALPHA: [&str; 2] = ["0.12", "0.10"];
+/// Text on an `@accent_color` fill: the amber is light in both themes.
+const ON_ACCENT: [&str; 2] = ["#1C1404", "#1C1404"];
+/// The selected row's soft pill: neutral, no leading stripe (direction C).
+const SELECTED_ALPHA: [&str; 2] = ["0.08", "0.07"];
+/// The one fill step over the window (cards, tiles, controls): never nested.
+const FILL_ALPHA: [&str; 2] = ["0.045", "0.055"];
 /// Drop shadows under the OSD cards: a light surface needs far less.
 const SHADOW_ALPHA: [&str; 2] = ["0.45", "0.18"];
 /// The unfilled part of a slider: at least 3:1 against the surface (a
@@ -140,6 +152,10 @@ const TROUGH_ALPHA: [&str; 2] = ["0.40", "0.58"];
 
 #[derive(Debug, PartialEq, Eq)]
 struct ThemePalette {
+    window_bg: &'static str,
+    window_fg: &'static str,
+    accent: &'static str,
+    accent_text: &'static str,
     amber: &'static str,
     green: &'static str,
     red: &'static str,
@@ -147,6 +163,7 @@ struct ThemePalette {
     fg_secondary_alpha: &'static str,
     fg_tertiary_alpha: &'static str,
     selected_alpha: &'static str,
+    fill_alpha: &'static str,
     shadow_alpha: &'static str,
     trough_alpha: &'static str,
 }
@@ -156,6 +173,10 @@ impl ThemePalette {
         let i = if is_dark { 0 } else { 1 };
         let (amber, green, red) = SEMANTIC_COLORS[i];
         Self {
+            window_bg: WINDOW_BG[i],
+            window_fg: WINDOW_FG[i],
+            accent: ACCENT[i],
+            accent_text: ACCENT_TEXT[i],
             amber,
             green,
             red,
@@ -163,6 +184,7 @@ impl ThemePalette {
             fg_secondary_alpha: FG_SECONDARY_ALPHA[i],
             fg_tertiary_alpha: FG_TERTIARY_ALPHA[i],
             selected_alpha: SELECTED_ALPHA[i],
+            fill_alpha: FILL_ALPHA[i],
             shadow_alpha: SHADOW_ALPHA[i],
             trough_alpha: TROUGH_ALPHA[i],
         }
@@ -211,8 +233,13 @@ fn render_css(
     metrics: &Metrics,
     font_family: &str,
 ) -> String {
-    let dashboard_clock_size = 64u32;
+    let dashboard_clock_size = 72u32;
     template
+        .replace("__WINDOW_BG__", palette.window_bg)
+        .replace("__WINDOW_FG__", palette.window_fg)
+        .replace("__ACCENT_TEXT__", palette.accent_text)
+        .replace("__ACCENT__", palette.accent)
+        .replace("__FILL_ALPHA__", palette.fill_alpha)
         .replace("__COLOR_AMBER__", palette.amber)
         .replace("__COLOR_GREEN__", palette.green)
         .replace("__COLOR_RED__", palette.red)
@@ -413,7 +440,9 @@ mod theme_tests {
         let dark = ThemePalette::for_theme(true);
         let light = ThemePalette::for_theme(false);
         assert_ne!(dark.red, light.red);
-        assert_eq!(dark.on_accent, "#101014");
+        assert_eq!(dark.on_accent, "#1C1404");
+        assert_ne!(dark.window_bg, light.window_bg);
+        assert_ne!(dark.accent_text, light.accent_text);
         let alpha = |s: &str| s.parse::<f64>().unwrap();
         assert!(alpha(light.fg_secondary_alpha) > alpha(dark.fg_secondary_alpha));
         assert!(alpha(light.fg_tertiary_alpha) > alpha(dark.fg_tertiary_alpha));
@@ -454,7 +483,7 @@ mod theme_tests {
         let light = ThemePalette::for_theme(false);
         assert_eq!(
             (dark.selected_alpha, light.selected_alpha),
-            ("0.12", "0.10")
+            ("0.08", "0.07")
         );
         let alpha = |s: &str| s.parse::<f64>().unwrap();
         assert!(alpha(light.shadow_alpha) < alpha(dark.shadow_alpha));
@@ -494,6 +523,11 @@ mod theme_tests {
             "__SELECTED_ALPHA__",
             "__TROUGH_ALPHA__",
             "__SHADOW_ALPHA__",
+            "__WINDOW_BG__",
+            "__WINDOW_FG__",
+            "__ACCENT__",
+            "__ACCENT_TEXT__",
+            "__FILL_ALPHA__",
         ];
         let mut rest = css;
         while let Some(start) = rest.find("__") {

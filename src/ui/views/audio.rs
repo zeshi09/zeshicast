@@ -193,8 +193,8 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
 
     // Volume row: mute btn + GtkScale + value
     let vol_row = GtkBox::new(Orientation::Horizontal, 10);
-    vol_row.set_margin_start(14);
-    vol_row.set_margin_end(14);
+    vol_row.set_margin_start(crate::ui::EDGE);
+    vol_row.set_margin_end(crate::ui::EDGE);
     vol_row.set_margin_top(4);
     vol_row.set_margin_bottom(8);
 
@@ -255,8 +255,8 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     input_name.set_visible(false);
 
     let in_vol_row = GtkBox::new(Orientation::Horizontal, 10);
-    in_vol_row.set_margin_start(14);
-    in_vol_row.set_margin_end(14);
+    in_vol_row.set_margin_start(crate::ui::EDGE);
+    in_vol_row.set_margin_end(crate::ui::EDGE);
     in_vol_row.set_margin_top(4);
 
     let mute_input = Button::from_icon_name(mute_icon(MuteKind::Input, false));
@@ -585,8 +585,8 @@ fn audio_device_row(name: &str, active: bool) -> gtk::ListBoxRow {
     row.add_css_class("result-row");
 
     let layout = GtkBox::new(Orientation::Horizontal, 10);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
     // Radio dot

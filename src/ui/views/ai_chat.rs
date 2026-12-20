@@ -112,8 +112,8 @@ pub fn ai_chat_view() -> AiChatView {
     answer_scroll.set_visible(false);
 
     let messages_box = GtkBox::new(Orientation::Vertical, 8);
-    messages_box.set_margin_start(14);
-    messages_box.set_margin_end(14);
+    messages_box.set_margin_start(crate::ui::EDGE);
+    messages_box.set_margin_end(crate::ui::EDGE);
     messages_box.set_margin_top(10);
     messages_box.set_margin_bottom(10);
 
@@ -127,7 +127,7 @@ pub fn ai_chat_view() -> AiChatView {
     let status = Label::new(None);
     status.add_css_class("result-subtitle");
     status.set_xalign(0.0);
-    status.set_margin_start(14);
+    status.set_margin_start(crate::ui::EDGE);
     status.set_visible(false);
     root.append(&status);
 

@@ -21,6 +21,9 @@ pub struct StatusStrip {
     audio: Chip,
     media: Chip,
     layout: Chip,
+    /// The network, battery, audio, media and layout chips, hidden together
+    /// in a sub-view (`set_compact`).
+    chips: GtkBox,
     /// The chips enabled through the `status_items` preference.
     items: Rc<RefCell<HashSet<String>>>,
 }
@@ -34,8 +37,11 @@ fn chip_visible(enabled: &HashSet<String>, name: &str, has_data: bool) -> bool {
 
 impl StatusStrip {
     pub fn new() -> Self {
-        let root = GtkBox::new(Orientation::Horizontal, 6);
+        // Direction C: the left half of the one footer — the time, then the
+        // status items, all on the left.
+        let root = GtkBox::new(Orientation::Horizontal, 14);
         root.add_css_class("status-strip");
+        root.set_valign(gtk::Align::Center);
 
         // Left side: clock + date
         let left = GtkBox::new(Orientation::Horizontal, 6);
@@ -54,12 +60,8 @@ impl StatusStrip {
         left.append(&clock);
         left.append(&date);
 
-        // Spacer
-        let spacer = GtkBox::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-
-        // Right side: status chips
-        let right = GtkBox::new(Orientation::Horizontal, 4);
+        // Status chips
+        let right = GtkBox::new(Orientation::Horizontal, 8);
         right.set_valign(gtk::Align::Center);
 
         let network = status_chip();
@@ -75,7 +77,6 @@ impl StatusStrip {
         right.append(&layout.root);
 
         root.append(&left);
-        root.append(&spacer);
         root.append(&right);
 
         let strip = Self {
@@ -87,6 +88,7 @@ impl StatusStrip {
             audio,
             media,
             layout,
+            chips: right,
             items: Rc::new(RefCell::new(default_items())),
         };
         strip.refresh();
@@ -125,6 +127,14 @@ impl StatusStrip {
         let items = self.items.borrow();
         self.clock.set_visible(shown && items.contains("clock"));
         self.date.set_visible(shown && items.contains("date"));
+    }
+
+    /// A sub-view's key hints share the footer: keep only the clock there.
+    pub fn set_compact(&self, compact: bool) {
+        self.chips.set_visible(!compact);
+        if compact {
+            self.date.set_visible(false);
+        }
     }
 
     fn show_chip(&self, chip: &Chip, name: &str, has_data: bool) {

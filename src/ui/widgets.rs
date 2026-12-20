@@ -7,11 +7,16 @@ use gtk::{
 
 use crate::action::Action;
 
-/// R7.1: the one left/right content edge, in px, for row layouts and headers.
-pub const GUTTER: i32 = 14;
-/// Owner decision 3: every row icon occupies one slot this wide, so titles
-/// line up whether the row shows an app icon, a letter avatar or a glyph.
-pub const ICON_SLOT: i32 = 28;
+/// R7.1: the row layout's left/right margin, in px. Rows are inset 8px (CSS)
+/// so the selection reads as a pill; 8 + 12 puts the content on the 20px
+/// edge the search text and the footer start on (direction C).
+pub const GUTTER: i32 = 12;
+/// The window's content edge, in px: where the search text, the footer and
+/// any block that is not a list row (a view's toolbar, a slider row) start.
+pub const EDGE: i32 = 20;
+/// Every row icon occupies one slot this wide, so titles line up whether the
+/// row shows an app icon, a letter avatar or a glyph on its tile.
+pub const ICON_SLOT: i32 = 32;
 /// A symbolic glyph's size inside the slot.
 const GLYPH_SIZE: i32 = 18;
 
@@ -318,8 +323,8 @@ pub fn row_icon(icon_name: &str, title: &str, size: i32) -> gtk::Widget {
     });
     match kind {
         RowIconKind::Letter => letter_icon(title, size).upcast(),
-        // Owner decision 3: a symbolic icon sits bare (no tile) at 18px in
-        // the same 28px slot a letter avatar or an app icon fills.
+        // Direction C: a symbolic icon sits at 18px on a neutral 32px tile,
+        // the slot a letter avatar or an app icon fills.
         RowIconKind::Glyph => {
             let image = cached_icon_image(icon_name, GLYPH_SIZE);
             image.set_pixel_size(GLYPH_SIZE);

@@ -244,24 +244,27 @@ pub(crate) fn wire_chrome(ctx: &LauncherContext) {
         let entry_cb = ctx.entry.clone();
         let action_bar_cb = ctx.action_bar.clone();
         let back_btn_cb = ctx.chrome.back_btn.clone();
-        let ctrl_k_hint_cb = ctx.chrome.ctrl_k_hint.clone();
         let status_strip_cb = ctx.status_strip.clone();
         let hints_ctx = ctx.clone();
         let header_status_cb = ctx.chrome.header_status.clone();
         ctx.navigation.connect_view_changed(move |view| {
             let is_root = view == crate::ui::LauncherView::Root;
+            // A floating view (Actions) opens over the search, which stays.
+            let shows_search = is_root || view.floats();
             refresh_view_hints(&hints_ctx, view);
             crate::ui::show_header_status_for(&header_status_cb, view);
             // The dashboard's own clock is the big one; no second copy below.
             status_strip_cb.show_clock(view != crate::ui::LauncherView::Dashboard);
-            entry_cb.set_visible(is_root);
+            // A sub-view's key hints share the footer: the status keeps only
+            // the clock there, so the hints always fit.
+            status_strip_cb.set_compact(!is_root);
+            entry_cb.set_visible(shows_search);
             action_bar_cb.set_visible(is_root);
-            ctrl_k_hint_cb.set_visible(is_root);
-            back_btn_cb.set_visible(!is_root);
+            back_btn_cb.set_visible(!shows_search);
             if is_root {
                 // R2.3: only coming back to Root puts focus in the search entry.
                 entry_cb.grab_focus();
-            } else {
+            } else if !shows_search {
                 back_btn_cb.set_label(&format!("‹  {}", view.back_label()));
             }
         });

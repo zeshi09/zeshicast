@@ -3,12 +3,6 @@
 
 use gtk::prelude::*;
 
-/// The human part of a tooltip that also names a shortcut:
-/// `"Show in files  Ctrl+Shift+F"` → `"Show in files"`.
-pub(crate) fn label_from_tooltip(tooltip: &str) -> &str {
-    tooltip.split("  ").next().unwrap_or(tooltip).trim()
-}
-
 /// R3.8: the visible label of an item that carries its state as text, so the
 /// active network, model or category is readable without seeing colour.
 pub(crate) fn active_label(label: &str, active: bool) -> String {
@@ -59,20 +53,6 @@ pub(crate) fn set_active_button(button: &gtk::Button, base: &str, active: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_tooltip_with_a_shortcut_gives_the_plain_name() {
-        assert_eq!(
-            label_from_tooltip("Show in files  Ctrl+Shift+F"),
-            "Show in files"
-        );
-        assert_eq!(label_from_tooltip("Pin / Unpin  Ctrl+P"), "Pin / Unpin");
-        assert_eq!(label_from_tooltip("Run  Enter"), "Run");
-        assert_eq!(
-            label_from_tooltip("Dismiss notification"),
-            "Dismiss notification"
-        );
-    }
 
     #[test]
     fn the_active_item_carries_a_text_marker() {

@@ -227,8 +227,8 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     }
 
     let layout = GtkBox::new(Orientation::Horizontal, 10);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
     // 32×32 icon box

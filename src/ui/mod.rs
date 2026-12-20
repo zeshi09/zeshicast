@@ -135,10 +135,10 @@ pub use views::{
     toggle_default_mute, wifi_intent, wifi_pending, window_grid_view,
 };
 pub use widgets::{
-    GUTTER, ICON_SLOT, action_panel, icon_slot, letter_icon, letter_icon_with, move_selection,
-    move_selection_by_page, move_selection_to_edge, panel_root, panel_title, result_row,
-    results_list, scrollable_list, secondary_action_row, section_header, select_row_clamped,
-    selection_target,
+    EDGE, GUTTER, ICON_SLOT, action_panel, icon_slot, letter_icon, letter_icon_with,
+    move_selection, move_selection_by_page, move_selection_to_edge, panel_root, panel_title,
+    result_row, results_list, scrollable_list, secondary_action_row, section_header,
+    select_row_clamped, selection_target,
 };
 
 /// R3.6: UI labels are sentence case -- no Title Case words after the first

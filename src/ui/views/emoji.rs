@@ -45,8 +45,8 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
     let cat_bar = GtkBox::new(Orientation::Horizontal, 4);
     cat_bar.set_margin_top(6);
     cat_bar.set_margin_bottom(6);
-    cat_bar.set_margin_start(14);
-    cat_bar.set_margin_end(14);
+    cat_bar.set_margin_start(crate::ui::EDGE);
+    cat_bar.set_margin_end(crate::ui::EDGE);
     cat_scroll.set_child(Some(&cat_bar));
     root.append(&cat_scroll);
 

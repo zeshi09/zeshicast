@@ -10,8 +10,24 @@
    - gutter: one 14px left/right content edge. Row layouts carry it as their
      code margin (rows have no horizontal CSS padding); chrome carries it as
      CSS padding.
-   - selection: one recipe for every list (see LISTS). The 3px leading edge
-     means "selected" and nothing else. */
+   - selection: one recipe for every list (see LISTS): a soft neutral pill,
+     inset 8px from the window edge, no leading stripe (direction C).
+   - surfaces: the window, plus at most one fill step (@surface_fill) for
+     cards, tiles and controls. No nested cards, no borders inside the window
+     except two hairlines: under the search bar and above the footer.
+   - accent: one warm amber, for the primary-action keycap, the focused card,
+     an enabled switch and the play button. */
+
+/* Direction C: the launcher's own surface, foreground and accent (style.rs),
+   so the palette looks the same on any desktop theme. */
+@define-color window_bg_color __WINDOW_BG__;
+@define-color window_fg_color __WINDOW_FG__;
+@define-color accent_color __ACCENT__;
+@define-color accent_bg_color __ACCENT__;
+/* The accent as text: deeper than the fill in the light theme. */
+@define-color accent_text __ACCENT_TEXT__;
+/* The one fill step over the window. */
+@define-color surface_fill alpha(@window_fg_color, __FILL_ALPHA__);
 
 /* Text tiers over the theme's foreground. The alphas are per theme (style.rs):
    both tiers pass 4.5:1 on base, selected and card surfaces. */
@@ -67,15 +83,20 @@ window { background-color: transparent; }
    action shortcuts. A plain label in the body face with tabular numerals and
    no brackets. */
 .keycap {
-  background: alpha(@window_fg_color, 0.060);
-  border: 1px solid alpha(@window_fg_color, 0.120);
+  background: alpha(@window_fg_color, 0.080);
   border-radius: 5px;
-  padding: 1px 6px;
+  padding: 2px 6px;
   min-width: 10px;
   font-size: 11px;
   font-weight: 500;
   font-feature-settings: "tnum" 1;
   color: @fg_secondary;
+}
+
+/* The primary action's key (Enter in the footer): the one amber keycap. */
+.keycap.primary {
+  background: @accent_color;
+  color: @on_accent;
 }
 
 /* Nothing to show yet: an icon, a title and a hint, centred, no live controls
@@ -142,8 +163,8 @@ window { background-color: transparent; }
 
 /* Inner frame: rounded background, clips all child widgets to border-radius */
 .launcher-frame {
-  background-color: alpha(@window_bg_color, 0.985);
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  background-color: @window_bg_color;
+  border: 1px solid alpha(@window_fg_color, 0.08);
   border-radius: 14px;
   animation: launcher-open 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
@@ -153,9 +174,9 @@ window { background-color: transparent; }
    ════════════════════════════════════════════════════════════ */
 
 .search-bar {
-  min-height: 60px;
-  padding: 0 14px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.070);
+  min-height: 64px;
+  padding: 0 20px;
+  border-bottom: 1px solid alpha(@window_fg_color, 0.060);
 }
 
 /* The search text starts on the gutter: no inner padding of its own. A
@@ -213,7 +234,8 @@ entry, entry:focus, entry:focus-visible {
 
 /* The AI prompt is a real field: a border, and the accent when focused. */
 entry.ai-input {
-  border: 1px solid alpha(@window_fg_color, 0.22);
+  background: @surface_fill;
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 6px 10px;
 }
@@ -231,30 +253,31 @@ entry selection {
 
 /* Mode badge (Calculator, File Search…) */
 .mode-badge {
-  background: alpha(@accent_color, 0.110);
-  border: 1px solid alpha(@accent_color, 0.260);
+  background: alpha(@accent_color, 0.140);
   border-radius: 5px;
   padding: 2px 8px 2px 7px;
-  color: @accent_color;
+  color: @accent_text;
   font-size: 11px;
   font-weight: 500;
 }
 
-/* The way back out of a view: a bordered chip, so it reads as a button. */
+/* The way back out of a view: a plain chevron and the view's name, filled
+   only under the pointer (direction C: no border in the window). */
 .nav-back {
-  padding: 4px 10px;
+  margin-left: -8px;
+  padding: 6px 10px 6px 8px;
   border-radius: 8px;
-  background: alpha(@window_fg_color, 0.050);
-  border: 1px solid alpha(@window_fg_color, 0.120);
-  color: @fg_secondary;
-  font-size: 13px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: alpha(@window_fg_color, 0.850);
+  font-size: 15px;
   font-weight: 500;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .nav-back:hover {
-  background: alpha(@window_fg_color, 0.090);
-  border-color: alpha(@window_fg_color, 0.180);
+  background: alpha(@window_fg_color, 0.070);
   color: @window_fg_color;
 }
 
@@ -262,7 +285,7 @@ entry selection {
 .launcher-hint {
   font-size: __SUBTITLE_SIZE__px;
   color: @fg_secondary;
-  padding: 6px 14px 2px 14px;
+  padding: 8px 20px 2px 20px;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -280,12 +303,18 @@ entry selection {
   min-height: 240px;
 }
 
-/* Rows are full-bleed: no horizontal padding (the row layout's 14px margin is
-   the gutter), the vertical padding and the height follow density (R7.2). */
+/* Rows are inset 8px from the window edge so the selection reads as a pill;
+   the row layout's 12px margin brings the content to the 20px edge the
+   search text starts on. The vertical padding and the height follow density
+   (R7.2). */
+.result-row,
+.section-header-row {
+  margin: 0 8px;
+}
 .result-row {
   min-height: __ROW_HEIGHT__px;
   padding: __ROW_PADDING__px 0;
-  border-radius: 0;
+  border-radius: 10px;
   background: transparent;
   transition: background 70ms ease;
 }
@@ -306,13 +335,13 @@ entry selection {
   background: @row_hover;
 }
 
-/* The selection recipe. The `row` element in the selector outranks any
-   two-class state rule (.result-row.notif-critical …), so no later rule can
-   take the selection cue away. */
+/* The selection recipe: a neutral soft pill. The `row` element in the
+   selector outranks any two-class state rule (.result-row.notif-critical …),
+   so no later rule can take the selection cue away. */
 row.result-row:selected,
 row.pref-sidebar-row:selected {
   background-color: @row_selected;
-  box-shadow: inset 3px 0 0 @accent_color;
+  box-shadow: none;
   color: @window_fg_color;
 }
 
@@ -325,7 +354,7 @@ row.pref-sidebar-row:selected {
 }
 
 /* Critical notification: the letter tile and a trailing warning icon turn
-   red; the leading edge stays the selection's. */
+   red; the pill stays the selection's. */
 .notif-critical-icon {
   color: @ac_red;
   /* A warning symbolic icon paints its triangle in the palette's yellow
@@ -340,14 +369,14 @@ row.pref-sidebar-row:selected {
 /* No horizontal padding: the header's layout margin is the gutter, the same
    as a row's. */
 .section-header {
-  padding: 10px 0 4px;
-  font-size: 11px;
+  padding: 14px 0 6px;
+  font-size: 12px;
   font-weight: 500;
   color: @fg_tertiary;
 }
 
-/* One 28px icon slot (owner decision 3): app icons and letter avatars fill it,
-   symbolic command icons sit bare in it, in the secondary tone. */
+/* One 32px icon slot: app icons and letter avatars fill it, symbolic command
+   icons sit on a neutral tile of the same size (direction C). */
 .result-icon {
   min-width: 18px;
   min-height: 18px;
@@ -355,8 +384,9 @@ row.pref-sidebar-row:selected {
 }
 
 .row-icon-tile {
-  background: none;
+  background: @surface_fill;
   border: none;
+  border-radius: 8px;
   color: @fg_secondary;
 }
 
@@ -383,26 +413,15 @@ row.pref-sidebar-row:selected {
   font-weight: 600;
 }
 
-/* Type badge, shown only on the active row. */
+/* The row's kind (Application, Command) as quiet trailing text. */
 .result-badge {
-  padding: 1px 7px;
-  background: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.090);
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 500;
-  color: @fg_secondary;
-  opacity: 0;
-  transition: opacity 80ms ease;
-}
-
-.result-row:selected .result-badge {
-  opacity: 1;
+  padding: 0 2px;
+  font-size: 12px;
+  color: @fg_tertiary;
 }
 
 .result-row:selected .keycap {
-  background: alpha(@window_fg_color, 0.090);
-  border-color: alpha(@window_fg_color, 0.160);
+  background: alpha(@window_fg_color, 0.110);
 }
 
 /* ── No results ── */
@@ -455,15 +474,33 @@ scrolledwindow undershoot.left {
 
 .action-panel {
   background: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.14);
+  border: 1px solid alpha(@window_fg_color, 0.08);
   border-radius: 14px;
   animation: panel-slide-in 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* Direction C: Actions is a card floating over the results. Its colour is
+   one step above the window; the shadow lifts it (the one exception to the
+   one-fill-step rule, since it sits over the content). */
+.action-popover {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.05);
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px alpha(@window_fg_color, 0.060),
+              0 18px 48px alpha(black, 0.45);
+  padding-bottom: 6px;
+  animation: dashboard-enter 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.action-popover .result-row {
+  margin: 0 6px;
+  border-radius: 8px;
+}
+
 .action-panel-header {
-  min-height: 46px;
-  padding: 0 14px;
+  min-height: 44px;
+  padding: 0 16px;
   border-bottom: 1px solid alpha(@window_fg_color, 0.060);
+  margin-bottom: 4px;
 }
 
 .action-panel-label {
@@ -473,9 +510,8 @@ scrolledwindow undershoot.left {
 }
 
 .action-panel-title {
-  font-size: __PANEL_TITLE_SIZE__px;
-  font-weight: 500;
-  color: alpha(@window_fg_color, 0.850);
+  font-size: 12px;
+  color: @fg_tertiary;
 }
 
 .panel-error {
@@ -484,98 +520,136 @@ scrolledwindow undershoot.left {
 }
 
 /* The filter is a visible bordered field, not bare text. */
-.action-panel-filter {
-  font-size: 13px;
-  color: alpha(@window_fg_color, 0.850);
-  background: alpha(@window_fg_color, 0.050);
-  border: 1px solid alpha(@window_fg_color, 0.120);
-  border-radius: 8px;
-  box-shadow: none;
-  padding: 3px 8px;
-  min-width: 150px;
-}
+/* The card's filter is bare text, like the main search. */
+.action-panel-filter,
 .action-panel-filter:focus-within {
-  border-color: alpha(@accent_color, 0.55);
+  font-size: __PANEL_TITLE_SIZE__px;
+  color: alpha(@window_fg_color, 0.850);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  padding: 0;
+  min-height: 0;
 }
 
 .action-section-row {
   min-height: 24px;
+  margin: 0 8px;
 }
 
 .action-section-label {
   color: @fg_tertiary;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  padding-top: 6px;
-  padding-bottom: 2px;
+  padding-top: 10px;
+  padding-bottom: 4px;
 }
 
 /* ════════════════════════════════════════════════════════════
-   FOOTER: root action bar and sub-view key hints
+   FOOTER: one bar — the status on the left, the actions or the view's key
+   hints on the right (direction C)
    ════════════════════════════════════════════════════════════ */
 
-.action-bar {
-  min-height: 38px;
-  padding: 0 14px;
-  border-top: 1px solid alpha(@window_fg_color, 0.070);
+.footer {
+  min-height: 48px;
+  padding: 0 14px 0 20px;
+  border-top: 1px solid alpha(@window_fg_color, 0.060);
 }
 
-.action-bar-btn {
-  min-width: 26px;
-  min-height: 26px;
-  padding: 0;
+/* Root: Open and Actions, each a label and its keycap. */
+.footer-action {
+  min-height: 32px;
+  padding: 0 8px;
   border-radius: 8px;
   background: transparent;
-  border: 1px solid transparent;
-  color: @fg_tertiary;
-  font-size: 13px;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 60ms ease;
+  border: none;
+  box-shadow: none;
+  font-size: __SUBTITLE_SIZE__px;
+  color: @fg_secondary;
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.action-bar-more {
-  padding: 3px 8px;
-  border-radius: 8px;
-  background: transparent;
-  border: 1px solid transparent;
-  color: @fg_tertiary;
-  font-size: 11px;
+.footer-action.primary {
   font-weight: 500;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 60ms ease;
+  color: @window_fg_color;
 }
 
-.action-bar-btn:hover,
-.action-bar-more:hover {
-  background: alpha(@window_fg_color, 0.055);
-  border-color: alpha(@window_fg_color, 0.080);
+.footer-action:hover {
+  background: alpha(@window_fg_color, 0.060);
+  color: @window_fg_color;
 }
 
-.action-bar-btn:active,
-.action-bar-more:active {
-  transform: scale(0.96);
-}
-
-button.action-bar-btn:disabled,
-button.action-bar-more:disabled {
+button.footer-action:disabled {
   opacity: 0.4;
 }
 
-.result-counter {
-  font-size: 11px;
+/* A view's own toolbar (Notifications, AI chat): a row of quiet buttons on
+   the content edge, no strip of its own. */
+.action-bar {
+  padding: 8px 20px 4px;
+}
+
+/* The label beside the notifications' Do not disturb switch. */
+.dnd-label {
+  font-size: 14px;
   font-weight: 500;
+}
+
+/* Its text buttons: one fill step, no border. */
+.action-bar-more {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: alpha(@window_fg_color, 0.060);
+  border: none;
+  box-shadow: none;
+  font-size: __SUBTITLE_SIZE__px;
+  font-weight: 500;
+  color: alpha(@window_fg_color, 0.850);
+  transition: background 120ms ease;
+}
+
+/* Its icon buttons (dismiss, mute): bare until hovered. */
+.action-bar-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @fg_secondary;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.action-bar-more:hover,
+.action-bar-btn:hover {
+  background: alpha(@window_fg_color, 0.100);
+  color: @window_fg_color;
+}
+
+button.action-bar-more:disabled,
+button.action-bar-btn:disabled {
+  opacity: 0.4;
+}
+
+/* "8 of 24" at the end of the search bar. */
+.result-counter {
+  font-size: 12px;
   color: @fg_tertiary;
 }
 
-/* Sub-view key hints: keycap + label pairs in the same 38px bordered strip as
-   the root action bar (shortcuts.rs builds them). */
-.view-hints {
-  min-height: 38px;
-  padding: 0 14px;
-  border-top: 1px solid alpha(@window_fg_color, 0.070);
+/* Sub-view key hints: keycap + label pairs (shortcuts.rs builds them). The
+   view's main action carries the amber keycap. */
+.view-hint-label {
+  font-size: __SUBTITLE_SIZE__px;
+  color: @fg_secondary;
 }
 
-.view-hint-label {
-  font-size: 11px;
-  color: @fg_secondary;
+.view-hint-label.primary {
+  font-weight: 500;
+  color: @window_fg_color;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -583,10 +657,11 @@ button.action-bar-more:disabled {
    ════════════════════════════════════════════════════════════ */
 
 button:focus-visible,
+.footer-action:focus-visible,
 .action-bar-btn:focus-visible,
+.action-bar-more:focus-visible,
 .widget-btn:focus-visible,
-.result-row:focus-visible,
-.action-bar-more:focus-visible {
+.result-row:focus-visible {
   outline: 2px solid @accent_color;
   outline-offset: 1px;
 }
@@ -600,42 +675,38 @@ entry.search-entry:focus-visible {
    STATUS STRIP
    ════════════════════════════════════════════════════════════ */
 
+/* The left half of the footer: plain icon + text items, no chips. */
 .status-strip {
-  padding: 7px 14px 10px;
-  border-top: 1px solid alpha(@window_fg_color, 0.080);
+  padding: 0;
 }
 
 .status-time {
-  font-size: 11px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
-  color: @fg_secondary;
+  color: alpha(@window_fg_color, 0.850);
 }
 
 .status-date {
-  font-size: 11px;
+  font-size: __SUBTITLE_SIZE__px;
   color: @fg_tertiary;
 }
 
 .status-chip {
-  padding: 3px 8px;
-  background-color: alpha(@window_fg_color, 0.08);
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  padding: 2px 4px;
+  background-color: transparent;
   border-radius: 5px;
-  font-size: 11px;
-  font-weight: 500;
+  font-size: __SUBTITLE_SIZE__px;
   color: @fg_tertiary;
   transition: background-color 120ms ease;
 }
 
 .status-chip:hover {
-  background-color: alpha(@window_fg_color, 0.12);
+  background-color: alpha(@window_fg_color, 0.060);
 }
 
-/* Connected: a step brighter than idle, not the accent (it shows on every
-   screen; the accent stays for the selection). */
+/* Connected: a step brighter than idle, not the accent. */
 .status-chip.active {
-  border-color: alpha(@window_fg_color, 0.14);
-  color: alpha(@window_fg_color, 0.80);
+  color: @fg_secondary;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -643,34 +714,34 @@ entry.search-entry:focus-visible {
    ════════════════════════════════════════════════════════════ */
 
 .dashboard-view {
-  padding: 16px 14px 14px;
+  padding: 16px 20px 14px;
   animation: dashboard-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .dashboard-clock {
   font-size: __DASHBOARD_CLOCK_SIZE__px;
-  font-weight: 500;
+  font-weight: 300;
   letter-spacing: -0.04em;
   color: alpha(@window_fg_color, 0.950);
 }
 
 .dashboard-date {
   font-size: 15px;
-  color: @fg_secondary;
+  color: @fg_tertiary;
   margin-top: 4px;
 }
 
 /* ── Stat chips: a key (.metric-label, tertiary) and a value (primary) ── */
 .stat-chip {
-  padding: 4px 10px;
-  background-color: alpha(@window_fg_color, 0.06);
-  border: 1px solid alpha(@window_fg_color, 0.10);
-  border-radius: 5px;
-  font-size: 11px;
+  padding: 6px 12px;
+  background-color: @surface_fill;
+  border: none;
+  border-radius: 10px;
+  font-size: 13px;
 }
 
 .stat-chip label {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 500;
   color: @window_fg_color;
 }
@@ -678,13 +749,18 @@ entry.search-entry:focus-visible {
 .stat-chip .metric-label,
 .stat-chip.stat-chip-button label.metric-label {
   margin-bottom: 0;
-  font-size: 11px;
-  color: @fg_tertiary;
+  font-size: 12px;
+  font-weight: 400;
+  color: @fg_secondary;
 }
 
-/* R2.10: highlighted by the dashboard arrow keys. One ring: the border. */
+/* R2.10: highlighted by the dashboard arrow keys: a brighter fill and the
+   amber key, never a border. */
 .stat-chip.chip-selected {
-  border-color: @accent_color;
+  background-color: alpha(@window_fg_color, 0.100);
+}
+.stat-chip.chip-selected .metric-label {
+  color: @accent_text;
 }
 
 /* A stat chip that does something on click (the power profile). */
@@ -694,7 +770,7 @@ entry.search-entry:focus-visible {
   box-shadow: none;
 }
 .stat-chip-button:hover {
-  background-color: alpha(@window_fg_color, 0.11);
+  background-color: alpha(@window_fg_color, 0.080);
 }
 .stat-chip-button:disabled {
   opacity: 1;
@@ -728,24 +804,28 @@ entry.search-entry:focus-visible {
 /* ── Metric cards ── */
 /* No hover lift (R7.11): a keyboard-driven view; hover only tints. */
 .metric-card {
-  background-color: alpha(@window_fg_color, 0.038);
-  border: 1px solid alpha(@window_fg_color, 0.070);
-  border-radius: 10px;
-  padding: 16px;
+  background-color: @surface_fill;
+  border: none;
+  border-radius: 14px;
+  padding: 16px 18px;
   min-height: 100px;
   animation: dashboard-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .metric-card:hover {
-  background-color: alpha(@window_fg_color, 0.085);
-  border-color: alpha(@window_fg_color, 0.130);
+  background-color: alpha(@window_fg_color, 0.070);
 }
 
-/* One focus ring on the dashboard (R7.11): the accent border alone. */
+/* The focused card (R7.11): a brighter fill and the amber label, bar and
+   graph — never a border (direction C). */
 .metric-card.card-selected {
   background-color: alpha(@window_fg_color, 0.085);
-  border-color: @accent_color;
+}
+
+.card-selected .metric-label,
+.card-selected .control-card-heading {
+  color: @accent_text;
 }
 
 .metric-card:focus,
@@ -761,9 +841,9 @@ entry.search-entry:focus-visible {
 
 /* 1px start padding: Outfit's "T" overhangs its origin ("1emp", R7.11). */
 .metric-label {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 500;
-  color: @fg_tertiary;
+  color: @fg_secondary;
   margin-bottom: 6px;
   padding-left: 1px;
 }
@@ -783,15 +863,15 @@ entry.search-entry:focus-visible {
 
 /* ── Progress bars (GTK ProgressBar) ── */
 .dashboard-metric-bar trough {
-  min-height: 3px;
+  min-height: 4px;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.100);
+  background: alpha(@window_fg_color, 0.080);
 }
 
 .dashboard-metric-bar progress {
-  min-height: 3px;
+  min-height: 4px;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.55);
+  background: alpha(@window_fg_color, 0.45);
   transition: background 300ms ease;
 }
 
@@ -811,22 +891,20 @@ entry.search-entry:focus-visible {
 
 /* ── Control cards ── */
 .control-card {
-  background-color: alpha(@window_fg_color, 0.055);
-  border: 1px solid alpha(@window_fg_color, 0.090);
-  border-radius: 10px;
-  padding: 12px 14px;
+  background-color: @surface_fill;
+  border: none;
+  border-radius: 14px;
+  padding: 12px 16px;
   animation: dashboard-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .control-card:hover {
-  background-color: alpha(@window_fg_color, 0.085);
-  border-color: alpha(@window_fg_color, 0.130);
+  background-color: alpha(@window_fg_color, 0.070);
 }
 
 .control-card.card-selected {
-  background-color: alpha(@window_fg_color, 0.095);
-  border-color: @accent_color;
+  background-color: alpha(@window_fg_color, 0.085);
 }
 
 /* The glyph sits bare, inline with the heading (owner decision 3). */
@@ -842,7 +920,7 @@ entry.search-entry:focus-visible {
 }
 
 .control-card-icon.active {
-  color: @accent_color;
+  color: @accent_text;
 }
 
 .control-card-heading {
@@ -867,9 +945,9 @@ entry.search-entry:focus-visible {
 dropdown > button,
 .linked > button {
   min-height: 32px;
-  padding: 0 10px;
+  padding: 0 12px;
   background: alpha(@window_fg_color, 0.070);
-  border: 1px solid alpha(@window_fg_color, 0.120);
+  border: 1px solid transparent;
   border-radius: 8px;
   box-shadow: none;
   font-size: 13px;
@@ -885,20 +963,18 @@ dropdown > button:hover,
 }
 
 .widget-btn.active {
-  background: alpha(@accent_color, 0.130);
-  border-color: alpha(@accent_color, 0.280);
-  color: @accent_color;
+  background: alpha(@accent_color, 0.160);
+  color: @accent_text;
 }
 
 /* A segmented choice: one shape, the chosen segment a step brighter. */
 .linked > button:checked {
-  background: alpha(@window_fg_color, 0.160);
+  background: alpha(@window_fg_color, 0.150);
   color: @window_fg_color;
 }
 .linked > button:not(:first-child) {
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
-  border-left-width: 0;
 }
 .linked > button:not(:last-child) {
   border-top-right-radius: 0;
@@ -910,7 +986,7 @@ dropdown > button:hover,
   padding: 0 8px;
   border-radius: 8px;
   background: alpha(@window_fg_color, 0.060);
-  border: 1px solid alpha(@window_fg_color, 0.090);
+  border: 1px solid transparent;
   font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg_color, 0.760);
   transition: background 100ms ease;
@@ -929,14 +1005,13 @@ dropdown > button:hover,
    ════════════════════════════════════════════════════════════ */
 
 .ai-model-bar {
-  padding: 8px 14px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.060);
+  padding: 8px 20px;
 }
 
 .ai-model-btn {
   padding: 2px 8px;
-  background: alpha(@window_fg_color, 0.040);
-  border: 1px solid alpha(@window_fg_color, 0.070);
+  background: @surface_fill;
+  border: 1px solid transparent;
   border-radius: 5px;
   font-size: 11px;
   color: @fg_tertiary;
@@ -944,21 +1019,18 @@ dropdown > button:hover,
 }
 
 .ai-model-btn.active {
-  background: alpha(@accent_color, 0.130);
-  border-color: alpha(@accent_color, 0.310);
-  color: @accent_color;
+  background: alpha(@accent_color, 0.160);
+  color: @accent_text;
 }
 
 /* Clipboard kind chip: data is neutral, never the accent. */
 .ai-model-btn.kind-chip {
-  background: alpha(@window_fg_color, 0.060);
-  border-color: alpha(@window_fg_color, 0.100);
+  background: @surface_fill;
   color: @fg_secondary;
 }
 
 .ai-message-user {
-  background-color: alpha(@accent_color, 0.18);
-  border: 1px solid alpha(@accent_color, 0.30);
+  background-color: alpha(@accent_color, 0.16);
   border-radius: 10px;
   border-bottom-right-radius: 3px;
   padding: 8px 12px;
@@ -968,8 +1040,7 @@ dropdown > button:hover,
 }
 
 .ai-message-assistant {
-  background-color: alpha(@window_fg_color, 0.07);
-  border: 1px solid alpha(@window_fg_color, 0.11);
+  background-color: @surface_fill;
   border-radius: 10px;
   border-bottom-left-radius: 3px;
   padding: 8px 12px;
@@ -979,8 +1050,7 @@ dropdown > button:hover,
 }
 
 .ai-input-row {
-  border-top: 1px solid alpha(@window_fg_color, 0.060);
-  padding: 8px 14px;
+  padding: 8px 20px;
 }
 
 .ai-send-btn {
@@ -1046,8 +1116,22 @@ button.ai-send-btn:disabled {
 
 /* Image clipboard preview. */
 .clipboard-image {
-  border-radius: 8px;
-  border: 1px solid alpha(@window_fg_color, 0.120);
+  border-radius: 10px;
+}
+
+/* The preview beside the history list: the one fill step, no separators. */
+.preview-pane {
+  background: @surface_fill;
+  border-radius: 12px;
+  margin: 4px 12px 12px 4px;
+}
+
+.preview-pane .ai-model-bar {
+  padding: 10px 16px;
+}
+
+.preview-pane .ai-input-row {
+  padding: 8px 12px;
 }
 
 /* The kind filter: a compact control, not a heading-sized block. */
@@ -1078,12 +1162,12 @@ dropdown.clipboard-filter > button {
 
 .process-memory-bar trough,
 .process-memory-bar progress {
-  min-height: 3px;
+  min-height: 4px;
   border-radius: 2px;
 }
 
 .process-memory-bar trough {
-  background: alpha(@window_fg_color, 0.100);
+  background: alpha(@window_fg_color, 0.080);
 }
 
 .process-memory-bar progress {
@@ -1101,7 +1185,7 @@ dropdown.clipboard-filter > button {
    ════════════════════════════════════════════════════════════ */
 
 .media-title {
-  font-size: 17px;
+  font-size: 22px;
   font-weight: 500;
   color: alpha(@window_fg_color, 0.940);
 }
@@ -1118,9 +1202,8 @@ dropdown.clipboard-filter > button {
 
 /* Album-art placeholder: neutral tinted square. */
 .media-art {
-  border-radius: 10px;
-  background: alpha(@window_fg_color, 0.060);
-  border: 1px solid alpha(@window_fg_color, 0.090);
+  border-radius: 16px;
+  background: @surface_fill;
 }
 
 .media-art-icon {
@@ -1128,7 +1211,7 @@ dropdown.clipboard-filter > button {
 }
 
 .media-art-image {
-  border-radius: 10px;
+  border-radius: 16px;
 }
 
 /* Circular icon buttons. The element+class selector and zeroed min/padding
@@ -1193,23 +1276,31 @@ button.media-btn-seek:hover {
    ════════════════════════════════════════════════════════════ */
 
 .pref-search {
-  margin: 8px 8px 0 8px;
+  margin: 8px 8px 4px 8px;
   font-size: 13px;
 }
 
+/* No panel of its own: the sections sit on the window, the chosen one is the
+   same pill as a selected row. */
 .pref-sidebar {
-  background: alpha(@window_fg_color, 0.035);
-  border-right: 1px solid alpha(@window_fg_color, 0.080);
-  min-width: 170px;
+  background: transparent;
+  min-width: 190px;
+}
+
+/* The sidebar and the fields share the window: no handle line between. */
+paned > separator {
+  background: transparent;
+  min-width: 1px;
 }
 
 .pref-sidebar-row {
-  min-height: 32px;
-  border-radius: 0;
+  min-height: 36px;
+  margin: 0 8px;
+  border-radius: 10px;
 }
 
 .pref-sidebar-label {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   color: @fg_secondary;
 }
@@ -1219,24 +1310,24 @@ button.media-btn-seek:hover {
 }
 
 .pref-content {
-  padding: 12px 14px;
+  padding: 8px 24px 12px 20px;
 }
 
 .pref-field-row {
-  padding: 5px 0;
-  min-height: 36px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.050);
+  padding: 8px 0;
+  min-height: 44px;
 }
 
 .pref-field-label {
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 500;
   color: alpha(@window_fg_color, 0.900);
 }
 
 .pref-entry,
 .pref-entry:focus {
-  background: alpha(@window_fg_color, 0.060);
-  border: 1px solid alpha(@window_fg_color, 0.120);
+  background: @surface_fill;
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 5px 10px;
   font-size: 13px;
@@ -1246,8 +1337,8 @@ button.media-btn-seek:hover {
 
 .pref-entry:focus,
 .pref-entry:focus-within {
-  border-color: @accent_color;
-  box-shadow: 0 0 0 2px alpha(@accent_color, 0.200);
+  border-color: alpha(@accent_color, 0.70);
+  box-shadow: none;
 }
 
 spinbutton.pref-entry,
@@ -1267,10 +1358,11 @@ scale trough {
   background-color: @slider_trough;
 }
 
+/* Levels are data: the filled part is the foreground, not the accent. */
 scale trough highlight {
   min-height: 4px;
   border-radius: 2px;
-  background: @accent_color;
+  background: alpha(@window_fg_color, 0.850);
 }
 
 scale slider {
@@ -1295,27 +1387,29 @@ scale:disabled {
 }
 
 switch {
-  border-radius: 9px;
+  border-radius: 10px;
   background: alpha(@window_fg_color, 0.180);
-  border: 1px solid alpha(@window_fg_color, 0.120);
+  border: 1px solid transparent;
   min-width: 34px;
   min-height: 18px;
 }
 
 switch:checked {
   background: @accent_color;
-  border-color: @accent_color;
 }
 
-/* The knob is the window surface with a hairline, so it stands out on the
-   grey track and on the accent in both themes. */
+/* Off: a light knob on the grey track; on: the dark on-accent knob. */
 switch slider {
   border-radius: 50%;
-  background: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.25);
+  background: alpha(@window_fg_color, 0.850);
+  border: none;
   min-width: 14px;
   min-height: 14px;
-  margin: 1px;
+  margin: 2px;
+}
+
+switch:checked slider {
+  background: @on_accent;
 }
 
 scrollbar {
@@ -1342,14 +1436,14 @@ scrollbar slider:hover {
 /* Connected is said by the accent status text and a trailing check, never by
    the leading edge or a tint (that is the selection's). */
 .network-status-connected {
-  color: @accent_color;
+  color: @accent_text;
   font-weight: 500;
   /* Status sits under the name, smaller than it, never above it in size. */
   font-size: __SUBTITLE_SIZE__px;
 }
 
 .network-connected-check {
-  color: @accent_color;
+  color: @accent_text;
 }
 
 /* R3.4: an in-flight connect/disconnect — same size as the status line so the
@@ -1381,14 +1475,13 @@ scrollbar slider:hover {
 }
 
 .network-connect-btn {
-  background: transparent;
-  border: 1px solid alpha(@window_fg_color, 0.14);
-  color: alpha(@window_fg_color, 0.80);
+  background: alpha(@window_fg_color, 0.060);
+  border: 1px solid transparent;
+  color: alpha(@window_fg_color, 0.850);
 }
 
 .network-connect-btn:hover {
-  background: alpha(@window_fg_color, 0.08);
-  border-color: alpha(@window_fg_color, 0.22);
+  background: alpha(@window_fg_color, 0.110);
 }
 
 .network-disconnect-btn {
@@ -1561,7 +1654,7 @@ window.osd-window,
    ════════════════════════════════════════════════════════════ */
 
 .window-grid-view {
-  padding: 16px 0;
+  padding: 8px 0 16px;
 }
 
 /* Keys are .keycap; the hint cells are a homogeneous grid of buttons. */
@@ -1569,8 +1662,17 @@ window.osd-window,
   margin-top: 2px;
 }
 
+/* Flat choices: no fill until hovered (the preview above says which). */
 .grid-hints-box button.dashboard-button {
   padding: 4px 8px;
+  min-height: 34px;
+  background: transparent;
+  font-size: 14px;
+  color: alpha(@window_fg_color, 0.850);
+}
+
+.grid-hints-box button.dashboard-button:hover {
+  background: alpha(@window_fg_color, 0.070);
 }
 
 /* An instruction, not a selection: secondary, not the accent. */

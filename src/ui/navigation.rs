@@ -26,6 +26,12 @@ pub enum LauncherView {
 }
 
 impl LauncherView {
+    /// A floating view opens as a card over the view below it instead of
+    /// replacing it (direction C: Actions floats over the results).
+    pub fn floats(self) -> bool {
+        matches!(self, Self::Actions)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Root => "root",
@@ -138,7 +144,11 @@ type SavedFocus = Option<gtk::glib::WeakRef<gtk::Widget>>;
 
 #[derive(Clone)]
 pub struct NavigationStack {
+    /// Holds the page stack and, above it, the floating views' cards.
+    overlay: gtk::Overlay,
     stack: Stack,
+    /// Floating views (see [`LauncherView::floats`]) and their cards.
+    floating: Rc<RefCell<Vec<(LauncherView, Widget)>>>,
     history: Rc<RefCell<Vec<LauncherView>>>,
     /// R2.3: focus of each history level, captured when a view is pushed over
     /// it, so Esc restores the view's focus instead of always jumping to the
@@ -151,21 +161,64 @@ impl NavigationStack {
     pub fn new() -> Self {
         let stack = Stack::new();
         stack.set_vexpand(true);
-        Self {
+        let overlay = gtk::Overlay::new();
+        overlay.set_vexpand(true);
+        overlay.set_child(Some(&stack));
+        let navigation = Self {
+            overlay,
             stack,
+            floating: Rc::new(RefCell::new(Vec::new())),
             history: Rc::new(RefCell::new(vec![LauncherView::Root])),
             saved_focus: Rc::new(RefCell::new(vec![None])),
             callbacks: Rc::new(RefCell::new(Vec::new())),
-        }
+        };
+        // A click on the page under a floating card closes the card, like a
+        // popover; the click does not reach the page.
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let nav = navigation.clone();
+        click.connect_pressed(move |gesture, _, _, _| {
+            if nav.current().floats() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                nav.pop();
+            }
+        });
+        navigation.stack.add_controller(click);
+        navigation
     }
 
-    /// Append the page stack to `parent`, keeping the stack itself private.
+    /// Append the pages to `parent`, keeping the stack itself private.
     pub fn attach_to(&self, parent: &impl IsA<gtk::Box>) {
-        parent.as_ref().append(&self.stack);
+        parent.as_ref().append(&self.overlay);
     }
 
     pub fn add_page(&self, view: LauncherView, child: &impl IsA<Widget>) {
-        self.stack.add_named(child, Some(view.name()));
+        if view.floats() {
+            let child = child.as_ref();
+            child.set_visible(false);
+            self.overlay.add_overlay(child);
+            self.floating.borrow_mut().push((view, child.clone()));
+        } else {
+            self.stack.add_named(child, Some(view.name()));
+        }
+    }
+
+    /// Show the current view: the stack keeps the nearest view that does not
+    /// float, and a floating current view shows its card above it.
+    fn show_current(&self) {
+        let current = self.current();
+        let base = self
+            .history
+            .borrow()
+            .iter()
+            .rev()
+            .copied()
+            .find(|view| !view.floats())
+            .unwrap_or(LauncherView::Root);
+        self.stack.set_visible_child_name(base.name());
+        for (view, card) in self.floating.borrow().iter() {
+            card.set_visible(*view == current);
+        }
     }
 
     pub fn current(&self) -> LauncherView {
@@ -189,7 +242,7 @@ impl NavigationStack {
             self.history.borrow_mut().push(view);
             self.saved_focus.borrow_mut().push(None);
         }
-        self.stack.set_visible_child_name(view.name());
+        self.show_current();
         self.notify(view);
     }
 
@@ -204,7 +257,7 @@ impl NavigationStack {
         self.saved_focus.borrow_mut().pop();
 
         let current = self.current();
-        self.stack.set_visible_child_name(current.name());
+        self.show_current();
         self.notify(current);
         // R2.3: put focus back where it was in the view we return to. The
         // view-changed callback focuses the search entry when we reach Root.
@@ -226,7 +279,7 @@ impl NavigationStack {
     pub fn reset(&self) {
         *self.history.borrow_mut() = vec![LauncherView::Root];
         *self.saved_focus.borrow_mut() = vec![None];
-        self.stack.set_visible_child_name(LauncherView::Root.name());
+        self.show_current();
         self.notify(LauncherView::Root);
     }
 

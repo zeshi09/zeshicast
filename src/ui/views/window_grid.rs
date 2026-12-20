@@ -51,8 +51,8 @@ pub fn window_grid_view() -> WindowGridView {
     root.add_css_class("window-grid-view");
     root.set_vexpand(true);
     root.set_hexpand(true);
-    root.set_margin_start(14);
-    root.set_margin_end(14);
+    root.set_margin_start(crate::ui::EDGE);
+    root.set_margin_end(crate::ui::EDGE);
     root.set_margin_top(12);
     root.set_margin_bottom(12);
 
@@ -205,17 +205,14 @@ fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: Wind
     );
     cr.close_path();
 
+    // Direction C: the screen is one fill step, no outline.
     set_source(cr, theme.fg_alpha(0.05));
-    cr.fill_preserve().ok();
-
-    set_source(cr, theme.fg_alpha(0.30));
-    cr.set_line_width(1.5);
-    cr.stroke().ok();
+    cr.fill().ok();
     cr.restore().ok();
 
     // Grid guide lines (subtle dashed lines)
     cr.save().ok();
-    set_source(cr, theme.fg_alpha(0.12));
+    set_source(cr, theme.fg_alpha(0.07));
     cr.set_line_width(1.0);
 
     // Half vertical
@@ -303,7 +300,7 @@ fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: Wind
 
     // The target region is the selection, so it takes the accent.
     let (ar, ag, ab) = theme.accent;
-    cr.set_source_rgba(ar, ag, ab, 0.30);
+    cr.set_source_rgba(ar, ag, ab, 0.16);
     cr.fill_preserve().ok();
 
     cr.set_source_rgba(ar, ag, ab, 0.90);

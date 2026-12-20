@@ -9,7 +9,12 @@ pub(crate) fn wire(ctx: &LauncherContext) {
         notifications_view
             .toggle_dnd
             .clone()
-            .connect_clicked(move |_| {
+            .connect_active_notify(move |switch| {
+                // A snapshot refresh sets the switch to the service's state;
+                // only a change by the user differs from it.
+                if switch.is_active() == crate::services::notifications::is_dnd_enabled() {
+                    return;
+                }
                 crate::services::notifications::toggle_dnd();
                 crate::ui::set_notification_snapshot(
                     &notifications_view,

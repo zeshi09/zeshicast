@@ -330,8 +330,8 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         // "connected".
 
         let layout = GtkBox::new(Orientation::Horizontal, 12);
-        layout.set_margin_start(14);
-        layout.set_margin_end(14);
+        layout.set_margin_start(crate::ui::GUTTER);
+        layout.set_margin_end(crate::ui::GUTTER);
         // The same breathing room as the ethernet row and the palette's
         // results: networks used to touch one another.
         layout.set_margin_top(7);
@@ -433,8 +433,8 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         let layout = GtkBox::new(Orientation::Horizontal, 12);
         layout.set_margin_top(8);
         layout.set_margin_bottom(8);
-        layout.set_margin_start(14);
-        layout.set_margin_end(14);
+        layout.set_margin_start(crate::ui::GUTTER);
+        layout.set_margin_end(crate::ui::GUTTER);
 
         let icon = gtk::Image::from_icon_name("network-vpn-symbolic");
         icon.set_pixel_size(20);
@@ -492,8 +492,8 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
     }
 
     let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_margin_top(8);
     layout.set_margin_bottom(8);
     layout.set_valign(gtk::Align::Center);

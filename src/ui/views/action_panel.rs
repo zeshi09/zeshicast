@@ -2,6 +2,11 @@ use crate::action::Action;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Entry, Label, ListBox, Orientation};
 
+/// The floating Actions card's width (px).
+const ACTION_POPOVER_WIDTH: i32 = 400;
+/// The tallest the card's action list grows before it scrolls (px).
+const ACTION_POPOVER_MAX_LIST_HEIGHT: i32 = 420;
+
 #[derive(Clone)]
 pub struct ActionPanelDisplayItem {
     pub title: String,
@@ -22,11 +27,19 @@ pub struct ActionPanelView {
 }
 
 pub fn action_panel_view() -> ActionPanelView {
+    // Direction C: a card that floats over the results, bottom right above
+    // the footer (the navigation stack puts it in its overlay).
     let root = GtkBox::new(Orientation::Vertical, 0);
-    root.set_vexpand(true);
+    root.add_css_class("action-popover");
+    root.set_halign(gtk::Align::End);
+    root.set_valign(gtk::Align::End);
+    root.set_width_request(ACTION_POPOVER_WIDTH);
+    root.set_margin_end(16);
+    root.set_margin_bottom(12);
+    root.set_margin_top(12);
+    root.set_margin_start(16);
 
-    // Header: the selected row's name + filter input ("Actions" is on the
-    // back button above, like every other view's name)
+    // Header: the filter, with the selected row's name at the end.
     let header = GtkBox::new(Orientation::Horizontal, 8);
     header.add_css_class("action-panel-header");
     header.set_valign(gtk::Align::Center);
@@ -39,8 +52,8 @@ pub fn action_panel_view() -> ActionPanelView {
     // Item title (selected action name)
     let title = Label::new(None);
     title.add_css_class("action-panel-title");
-    title.set_hexpand(true);
-    title.set_xalign(0.0);
+    title.set_xalign(1.0);
+    title.set_max_width_chars(18);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title.set_valign(gtk::Align::Center);
 
@@ -49,20 +62,23 @@ pub fn action_panel_view() -> ActionPanelView {
 
     let search = Entry::builder()
         .placeholder_text("Filter actions")
-        .hexpand(false)
+        .hexpand(true)
         .build();
-    // A visible, bordered field (CSS: .action-panel-filter), not bare text.
+    // Bare text like the main search (CSS: .action-panel-filter).
     search.add_css_class("action-panel-filter");
-    search.set_width_chars(16);
     search.set_valign(gtk::Align::Center);
 
     header.append(&actions_label);
-    header.append(&title);
     header.append(&search);
+    header.append(&title);
     root.append(&header);
 
     let list = super::results_list();
     let scroller = super::scrollable_list(&list);
+    // The card is as tall as its actions, up to a limit, then scrolls.
+    scroller.set_vexpand(false);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_max_content_height(ACTION_POPOVER_MAX_LIST_HEIGHT);
     root.append(&scroller);
 
     ActionPanelView {
@@ -131,10 +147,10 @@ fn action_row(icon_name: &str, title: &str, shortcut: Option<&str>) -> gtk::List
     let layout = GtkBox::new(Orientation::Horizontal, 12);
     layout.set_margin_top(7);
     layout.set_margin_bottom(7);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
 
-    layout.append(&super::row_icon(panel_icon_name(icon_name), title, 28));
+    layout.append(&super::row_icon(panel_icon_name(icon_name), title, 24));
 
     let label = Label::new(Some(title));
     label.add_css_class("result-title");
@@ -147,6 +163,10 @@ fn action_row(icon_name: &str, title: &str, shortcut: Option<&str>) -> gtk::List
     if let Some(shortcut) = shortcut {
         let keycap = Label::new(Some(shortcut));
         keycap.add_css_class("keycap");
+        // The primary action's key is the amber one, as in the footer.
+        if shortcut == "Enter" {
+            keycap.add_css_class("primary");
+        }
         keycap.set_halign(gtk::Align::End);
         keycap.set_valign(gtk::Align::Center);
         layout.append(&keycap);
@@ -164,8 +184,8 @@ fn action_section_header_row(title: &str) -> gtk::ListBoxRow {
     let label = Label::new(Some(title));
     label.add_css_class("action-section-label");
     label.set_xalign(0.0);
-    label.set_margin_start(14);
-    label.set_margin_end(14);
+    label.set_margin_start(crate::ui::GUTTER);
+    label.set_margin_end(crate::ui::GUTTER);
     row.set_child(Some(&label));
     row
 }

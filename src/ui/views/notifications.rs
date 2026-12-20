@@ -7,9 +7,9 @@ pub struct NotificationsView {
     pub root: GtkBox,
     pub backend: Label,
     pub count: Label,
-    pub dnd: Label,
     pub history: ListBox,
-    pub toggle_dnd: Button,
+    /// Do not disturb as a switch (direction C): its position is the state.
+    pub toggle_dnd: gtk::Switch,
     pub close_all: Button,
     pub open_panel: Button,
 }
@@ -18,9 +18,17 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.set_vexpand(true);
 
-    // Top bar: DND toggle + Close All
-    let top_bar = GtkBox::new(Orientation::Horizontal, 8);
+    // Top bar: the Do not disturb switch on the left, Clear all on the right.
+    let top_bar = GtkBox::new(Orientation::Horizontal, 10);
     top_bar.add_css_class("action-bar");
+
+    let dnd_label = Label::new(Some("Do not disturb"));
+    dnd_label.add_css_class("dnd-label");
+    let toggle_dnd = gtk::Switch::new();
+    toggle_dnd.set_valign(gtk::Align::Center);
+    crate::ui::a11y::name(&toggle_dnd, "Do not disturb", None);
+    top_bar.append(&dnd_label);
+    top_bar.append(&toggle_dnd);
 
     let backend = Label::new(None);
     backend.add_css_class("result-subtitle");
@@ -28,12 +36,6 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     backend.set_xalign(0.0);
     top_bar.append(&backend);
 
-    let dnd = Label::new(None);
-    dnd.add_css_class("status-chip");
-    top_bar.append(&dnd);
-
-    let toggle_dnd = Button::with_label("Do not disturb");
-    toggle_dnd.add_css_class("action-bar-more");
     let close_all = Button::with_label("Clear all");
     close_all.add_css_class("action-bar-more");
     // We're the notification daemon ourselves — there's no external panel to
@@ -44,7 +46,6 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
 
     // DND / Clear All are wired in launcher.rs (so they can refresh the view).
 
-    top_bar.append(&toggle_dnd);
     top_bar.append(&close_all);
     top_bar.append(&open_panel);
     root.append(&top_bar);
@@ -75,7 +76,6 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
         root,
         backend,
         count,
-        dnd,
         history,
         toggle_dnd,
         close_all,
@@ -105,14 +105,11 @@ pub fn set_notification_snapshot(view: &NotificationsView, snapshot: &Notificati
     view.backend.set_text("");
     view.close_all.set_sensitive(count > 0);
 
+    // Matching the service state never re-toggles it: the switch handler only
+    // acts when the two differ.
     let dnd_on = snapshot.dnd.unwrap_or(false);
-    view.dnd
-        .set_text(if dnd_on { "Do not disturb" } else { "" });
-    view.dnd.set_visible(dnd_on);
-    if dnd_on {
-        view.dnd.add_css_class("active");
-    } else {
-        view.dnd.remove_css_class("active");
+    if view.toggle_dnd.is_active() != dnd_on {
+        view.toggle_dnd.set_active(dnd_on);
     }
 
     set_notification_history_rows(&view.history, snapshot);
@@ -179,8 +176,8 @@ fn notification_history_row(
     let layout = GtkBox::new(Orientation::Horizontal, 10);
     layout.set_margin_top(10);
     layout.set_margin_bottom(10);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
 
     // App icon 32×32 — colored letter square
     let app_str = entry.app_name.as_deref().unwrap_or("App");

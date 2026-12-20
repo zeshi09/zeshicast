@@ -1,5 +1,10 @@
 # Zeshicast Design System Plan
 
+> Superseded for the visual look by direction C (2026-12-20): the tokens,
+> selection, footer and accent rules live in `docs/DESIGN.md`. This plan is
+> kept as history; its footer, purple accent and system-accent notes no
+> longer apply.
+
 Goal: define a production-ready visual direction for Zeshicast as a Linux
 command center inspired by Raycast v2, Vicinae, and Stitch-style design-system
 handoff. This is not a pixel clone. It is a native Rust/GTK design plan focused

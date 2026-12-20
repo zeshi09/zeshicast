@@ -34,13 +34,9 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     filter.set_halign(gtk::Align::Start);
     filter.set_margin_top(8);
     filter.set_margin_bottom(6);
-    filter.set_margin_start(14);
-    filter.set_margin_end(14);
+    filter.set_margin_start(crate::ui::EDGE);
+    filter.set_margin_end(crate::ui::EDGE);
     left_panel.append(&filter);
-
-    // separator
-    let sep = gtk::Separator::new(Orientation::Horizontal);
-    left_panel.append(&sep);
 
     let list = ListBox::new();
     list.add_css_class("results-list");
@@ -57,7 +53,10 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     left_panel.append(&left_scroll);
 
     // ── Right panel: preview ──────────────────────────────────────────────────
+    // Direction C: the preview is the one fill step beside the list, no
+    // separator lines.
     let right_panel = GtkBox::new(Orientation::Vertical, 0);
+    right_panel.add_css_class("preview-pane");
     right_panel.set_hexpand(true);
     right_panel.set_vexpand(true);
 
@@ -149,10 +148,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     copy_row.append(&copy);
     right_panel.append(&copy_row);
 
-    // Vertical separator between panels
-    let vsep = gtk::Separator::new(Orientation::Vertical);
     root.append(&left_panel);
-    root.append(&vsep);
     root.append(&right_panel);
 
     let view = ClipboardHistoryView {
@@ -285,8 +281,8 @@ fn clipboard_row(item: &ClipboardSummary) -> gtk::ListBoxRow {
     row.add_css_class("result-row");
 
     let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
     // Type icon (16×16; image entries use the generic image icon).

@@ -103,8 +103,8 @@ pub fn system_monitor_view(
     let overview = GtkBox::new(Orientation::Vertical, 6);
     overview.set_margin_top(10);
     overview.set_margin_bottom(6);
-    overview.set_margin_start(14);
-    overview.set_margin_end(14);
+    overview.set_margin_start(crate::ui::EDGE);
+    overview.set_margin_end(crate::ui::EDGE);
 
     // CPU row
     let cpu_row = GtkBox::new(Orientation::Horizontal, 10);
@@ -352,8 +352,8 @@ fn process_header() -> (GtkBox, Button, Button) {
     let header = GtkBox::new(Orientation::Horizontal, 6);
     header.set_margin_top(2);
     header.set_margin_bottom(2);
-    header.set_margin_start(14);
-    header.set_margin_end(14);
+    header.set_margin_start(crate::ui::EDGE);
+    header.set_margin_end(crate::ui::EDGE);
     let header_title = Label::new(Some("Processes"));
     header_title.add_css_class("metric-label");
     header_title.set_xalign(0.0);
@@ -901,8 +901,8 @@ fn process_row(
     row.add_css_class("result-row");
 
     let layout = GtkBox::new(Orientation::Horizontal, 7);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
     // Process name (monospace, flex-1)

@@ -213,8 +213,8 @@ fn font_row(font_name: &str, preview: &str) -> gtk::ListBoxRow {
     row.set_height_request(56);
 
     let layout = GtkBox::new(Orientation::Vertical, 2);
-    layout.set_margin_start(14);
-    layout.set_margin_end(14);
+    layout.set_margin_start(crate::ui::GUTTER);
+    layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
     layout.set_margin_top(8);
     layout.set_margin_bottom(8);

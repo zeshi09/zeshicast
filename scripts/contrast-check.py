@@ -192,18 +192,28 @@ def parse_style_rs(style_rs: Path):
             accents[theme] = {"amber": hex_rgb(triple[0]), "green": hex_rgb(triple[1]), "red": hex_rgb(triple[2])}
 
     def pair(name, default):
-        m = re.search(name + r'\S*:\s*\[&str;\s*2\]\s*=\s*\[\s*"([^"]+)",\s*"([^"]+)"', text)
+        m = re.search(r'\b' + name + r':\s*\[&str;\s*2\]\s*=\s*\[\s*"([^"]+)",\s*"([^"]+)"', text)
         return (m.group(1), m.group(2)) if m else default
 
     sec = pair("FG_SECONDARY_ALPHA", ("0.62", "0.62"))
     ter = pair("FG_TERTIARY_ALPHA", ("0.50", "0.50"))
     acc = pair("ON_ACCENT", ("#FFFFFF", "#FFFFFF"))
     tro = pair("TROUGH_ALPHA", ("0.40", "0.58"))
+    fil = pair("FILL_ALPHA", ("0.045", "0.055"))
     alphas = {
-        "dark": {"fg_secondary": float(sec[0]), "fg_tertiary": float(ter[0]), "slider_trough": float(tro[0])},
-        "light": {"fg_secondary": float(sec[1]), "fg_tertiary": float(ter[1]), "slider_trough": float(tro[1])},
+        "dark": {"fg_secondary": float(sec[0]), "fg_tertiary": float(ter[0]),
+                 "slider_trough": float(tro[0]), "surface_fill": float(fil[0])},
+        "light": {"fg_secondary": float(sec[1]), "fg_tertiary": float(ter[1]),
+                  "slider_trough": float(tro[1]), "surface_fill": float(fil[1])},
     }
     on_accent = {"dark": hex_rgb(acc[0]), "light": hex_rgb(acc[1])}
+    # Direction C: the accent fill and the accent as text are style.rs
+    # constants, no longer measured from a selection stripe.
+    fill = pair("ACCENT", ("#F5A524", "#D98200"))
+    text_ = pair("ACCENT_TEXT", ("#F5A524", "#8A4F00"))
+    for i, theme in enumerate(("dark", "light")):
+        accents[theme]["accent"] = hex_rgb(fill[i])
+        accents[theme]["accent_text"] = hex_rgb(text_[i])
     return accents, alphas, on_accent
 
 
@@ -235,7 +245,7 @@ def parse_css(css: Path, theme_alphas: dict[str, float]):
         m = re.search(r'(?<![-\w])color:\s*alpha\(@window_fg_color,\s*([0-9.]+)\)', line)
         if m and float(m.group(1)) < 0.95:
             add_alpha(float(m.group(1)), f"color alpha {m.group(1)} (css:{number})")
-        if re.search(r'(?<![-\w])color:\s*@accent_color', line):
+        if re.search(r'(?<![-\w])color:\s*@accent_(color|text)', line):
             accent_text.append(f"css:{number}")
         for token, name in (("@ac_amber", "amber"), ("@ac_green", "green"), ("@ac_red", "red")):
             if re.search(r'(?<![-\w])color:\s*' + re.escape(token), line):
@@ -271,7 +281,7 @@ def fg_alpha(value: str, alphas: dict[str, float]) -> float:
     value = value.strip()
     if value == "@window_fg_color":
         return 1.0
-    if value in ("@fg_secondary", "@fg_tertiary", "@slider_trough"):
+    if value in ("@fg_secondary", "@fg_tertiary", "@slider_trough", "@surface_fill"):
         return alphas[value[1:]]
     m = re.fullmatch(r"alpha\(@window_fg_color,\s*([0-9.]+)\)", value)
     if m:
@@ -311,7 +321,6 @@ def component_pairs(css: Path, alphas: dict[str, float]):
         ("keycap text on a selected row", ".keycap", ".result-row:selected .keycap", "selected"),
         ("stat chip key", ".stat-chip .metric-label", ".stat-chip", "base"),
         ("stat chip value", ".stat-chip label", ".stat-chip", "base"),
-        ("type badge on a selected row", ".result-badge", ".result-badge", "selected"),
         ("OSD +N badge", ".osd-notification-badge", ".osd-notification-badge", "base"),
     ):
         text = fg_alpha(declaration(rules, text_sel, "color"), alphas)
@@ -353,8 +362,9 @@ def main() -> int:
         checked_themes += 1
         alphas, accent_text, semantic, white_lines = parse_css(css, theme_alphas[theme])
         s = measure_surfaces(theme_dir, theme)
-        bg, selected, accent, fg = s["bg"], s["selected"], s["accent"], s["fg"]
-        card = over(fg, bg, 0.038)
+        bg, selected, fg = s["bg"], s["selected"], s["fg"]
+        accent = accents[theme]["accent"]
+        card = over(fg, bg, theme_alphas[theme]["surface_fill"])
         surfaces = {"base": bg, "selected": selected, "card": card}
         print(f"\n{theme}: bg={bg} selected={selected} accent={accent} fg={fg}  ({theme_dir})")
         print(f"{'token':<44} {'base':>7} {'selected':>9} {'card':>7}  status")
@@ -367,7 +377,8 @@ def main() -> int:
                 name += f" (+{len(sources) - 1})"
             rows.append((name, lambda surf, a=alpha, f=fg: over(f, surf, a), sources))
         for source in accent_text:
-            rows.append((f"accent text ({source})", lambda surf, c=accent: c, [source]))
+            colour = accents[theme]["accent_text"]
+            rows.append((f"accent text ({source})", lambda surf, c=colour: c, [source]))
         for token in sorted(semantic):
             colour = accents[theme][token]
             rows.append((f"ac_{token} text", lambda surf, c=colour: c, [f"css semantic ac_{token}"]))

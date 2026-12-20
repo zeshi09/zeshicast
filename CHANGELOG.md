@@ -9,6 +9,31 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-20
+
+### Changed
+
+- New look ("direction C"): one dark or light surface with no frames inside
+  the window, only a thin line under the search and one above the footer. The
+  selected row is a soft rounded highlight instead of a coloured stripe, and
+  command icons sit on small tiles.
+- The launcher has its own colours now and no longer takes the GTK theme's
+  background and accent. The one accent is a warm amber: the Enter key in the
+  footer, the focused dashboard card, an enabled switch and the play button.
+- One footer instead of two. The status (time, network, volume, media) is on
+  the left. On the right are Open (Enter) and Actions (Ctrl+K) in the search,
+  or the current view's keys. "8 of 24" moved to the end of the search bar.
+- The Show in files, Pin and Copy icon buttons left the footer. Their keys
+  (Ctrl+Shift+F, Ctrl+P, Ctrl+Enter) and the Actions panel still do the same.
+- In the clipboard view the preview is a panel next to the list, without
+  separator lines. The window grid, preferences, dashboard and system monitor
+  lost their borders too.
+- Actions (Ctrl+K) opens as a card over the results instead of a page of its
+  own, so the search stays in view. Esc, Ctrl+K or a click outside closes it.
+- The media view puts a large cover, the track and the controls in one
+  centred column.
+- Do not disturb in the notifications view is a switch.
+
 ## [0.5.1] — 2026-12-20
 
 ### Fixed
