@@ -14,6 +14,8 @@ pub struct ClipboardHistoryView {
     pub detail_size: Label,
     pub detail_mime: Label,
     pub copy: Button,
+    /// The kind filter, shown in the launcher header (direction C).
+    pub header_tools: GtkBox,
     empty: GtkBox,
 }
 
@@ -31,12 +33,9 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     filter.set_selected(0);
     // A 12px control chip (CSS: .clipboard-filter), not a heading.
     filter.add_css_class("clipboard-filter");
-    filter.set_halign(gtk::Align::Start);
-    filter.set_margin_top(8);
-    filter.set_margin_bottom(6);
-    filter.set_margin_start(crate::ui::EDGE);
-    filter.set_margin_end(crate::ui::EDGE);
-    left_panel.append(&filter);
+    filter.set_valign(gtk::Align::Center);
+    let header_tools = GtkBox::new(Orientation::Horizontal, 0);
+    header_tools.append(&filter);
 
     let list = ListBox::new();
     list.add_css_class("results-list");
@@ -65,9 +64,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     meta_bar.add_css_class("ai-model-bar");
 
     let detail_kind = Label::new(Some("Text"));
-    // Data is neutral: the kind chip carries no accent (CSS: .kind-chip).
-    detail_kind.add_css_class("ai-model-btn");
-    detail_kind.add_css_class("kind-chip");
+    detail_kind.add_css_class("preview-kind");
     detail_kind.set_valign(gtk::Align::Center);
 
     let meta_spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -81,10 +78,13 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     detail_mime.add_css_class("clipboard-time");
     detail_mime.set_valign(gtk::Align::Center);
 
+    // "31 characters, just now": the size and the age read as one line.
+    let meta_right = GtkBox::new(Orientation::Horizontal, 0);
+    meta_right.append(&detail_size);
+    meta_right.append(&detail_mime);
     meta_bar.append(&detail_kind);
     meta_bar.append(&meta_spacer);
-    meta_bar.append(&detail_size);
-    meta_bar.append(&detail_mime);
+    meta_bar.append(&meta_right);
     right_panel.append(&meta_bar);
 
     // Content area
@@ -136,17 +136,9 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     detail_title.set_visible(false);
     right_panel.append(&detail_title);
 
-    // Copy button: Enter already copies, so this is a small right-aligned
-    // widget button rather than a full-width bar.
-    let copy_row = GtkBox::new(Orientation::Horizontal, 0);
-    copy_row.add_css_class("ai-input-row");
-
+    // Enter copies (the footer says so); the button is kept for its wiring
+    // but not shown (direction C has no button in the preview).
     let copy = Button::with_label("Copy");
-    copy.add_css_class("widget-btn");
-    copy.set_halign(gtk::Align::End);
-    copy.set_hexpand(true);
-    copy_row.append(&copy);
-    right_panel.append(&copy_row);
 
     root.append(&left_panel);
     root.append(&right_panel);
@@ -162,6 +154,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
         detail_size,
         detail_mime,
         copy,
+        header_tools,
         empty,
     };
     set_clipboard_detail(&view, items.first());
@@ -176,6 +169,10 @@ pub fn set_clipboard_history_items(list: &ListBox, items: &[ClipboardSummary]) {
     for item in items {
         list.append(&clipboard_row(item));
     }
+    crate::ui::set_footer_context(
+        crate::ui::LauncherView::Clipboard,
+        &entries_text(items.len()),
+    );
 
     if let Some(row) = list.row_at_index(0) {
         list.select_row(Some(&row));
@@ -207,12 +204,11 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
     view.empty.set_visible(false);
     view.detail_preview.set_selectable(true);
     view.detail_kind.set_visible(true);
-    view.copy.set_visible(true);
     view.copy.set_sensitive(true);
     view.detail_kind.set_text(item.kind.label());
     if let Some(ts) = item.timestamp {
         view.detail_mime
-            .set_text(&crate::config::format_time_ago(ts));
+            .set_text(&format!(", {}", crate::config::format_time_ago(ts)));
     } else {
         view.detail_mime.set_text("");
     }
@@ -261,7 +257,7 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
         .set_text(&clipboard_detail_text(&item.value));
     // Character count (matches the mockup's "N ch"), not raw byte size.
     view.detail_size
-        .set_text(&format!("{} ch", item.value.chars().count()));
+        .set_text(&character_count_text(item.value.chars().count()));
 
     // Code/URL → monospace style
     let is_code = matches!(
@@ -285,10 +281,8 @@ fn clipboard_row(item: &ClipboardSummary) -> gtk::ListBoxRow {
     layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
-    // Type icon (16×16; image entries use the generic image icon).
-    let icon = gtk::Image::from_icon_name(item.kind.icon_name());
-    icon.set_pixel_size(16);
-    icon.add_css_class("result-icon");
+    // The kind's glyph on the shared 32px tile.
+    let icon = crate::ui::widgets::row_icon(item.kind.icon_name(), item.kind.label(), 32);
 
     let text = GtkBox::new(Orientation::Vertical, 2);
     text.set_hexpand(true);
@@ -313,18 +307,42 @@ fn clipboard_row(item: &ClipboardSummary) -> gtk::ListBoxRow {
     title.set_hexpand(true);
     text.append(&title);
 
-    // Timestamp
-    if let Some(ts) = item.timestamp {
-        let ago = Label::new(Some(&crate::config::format_time_ago(ts)));
-        ago.add_css_class("clipboard-time");
-        ago.set_xalign(0.0);
-        text.append(&ago);
-    }
+    // "Text, just now": the kind and the age.
+    let ago = item.timestamp.map(crate::config::format_time_ago);
+    let sub = Label::new(Some(&row_subtitle(item.kind.label(), ago.as_deref())));
+    sub.add_css_class("result-subtitle");
+    sub.set_xalign(0.0);
+    text.append(&sub);
 
-    layout.append(&crate::ui::icon_slot(&icon));
+    layout.append(&icon);
     layout.append(&text);
     row.set_child(Some(&layout));
     row
+}
+
+/// A row's second line: "Text, just now", or the kind alone.
+fn row_subtitle(kind: &str, ago: Option<&str>) -> String {
+    match ago {
+        Some(ago) if !ago.is_empty() => format!("{kind}, {ago}"),
+        _ => kind.to_string(),
+    }
+}
+
+/// "1 character", "31 characters".
+/// The footer's count of the entries in the list: "1 entry", "2 entries".
+fn entries_text(count: usize) -> String {
+    match count {
+        1 => "1 entry".to_string(),
+        n => format!("{n} entries"),
+    }
+}
+
+fn character_count_text(count: usize) -> String {
+    if count == 1 {
+        "1 character".to_string()
+    } else {
+        format!("{count} characters")
+    }
 }
 
 fn clipboard_detail_text(value: &str) -> String {
@@ -336,4 +354,28 @@ fn clipboard_detail_text(value: &str) -> String {
     let mut detail = value.chars().take(MAX_DETAIL_CHARS).collect::<String>();
     detail.push_str("\n...");
     detail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_names_its_kind_and_age() {
+        assert_eq!(row_subtitle("Text", Some("just now")), "Text, just now");
+        assert_eq!(row_subtitle("Code", None), "Code");
+    }
+
+    #[test]
+    fn the_footer_counts_entries() {
+        assert_eq!(entries_text(1), "1 entry");
+        assert_eq!(entries_text(2), "2 entries");
+        assert_eq!(entries_text(0), "0 entries");
+    }
+
+    #[test]
+    fn the_size_counts_characters() {
+        assert_eq!(character_count_text(1), "1 character");
+        assert_eq!(character_count_text(31), "31 characters");
+    }
 }

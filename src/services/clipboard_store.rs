@@ -243,10 +243,10 @@ impl ClipboardKind {
 
     pub fn icon_name(self) -> &'static str {
         match self {
-            Self::Text => "insert-text-symbolic",
-            Self::Url => "emblem-shared-symbolic",
+            Self::Text => "text-x-generic-symbolic",
+            Self::Url => "insert-link-symbolic",
             Self::Command => "utilities-terminal-symbolic",
-            Self::Code => "applications-engineering-symbolic",
+            Self::Code => "text-x-script-symbolic",
             Self::Image => "image-x-generic-symbolic",
         }
     }

@@ -74,6 +74,12 @@ pub struct SystemMonitorView {
     pub disk_graph: MetricGraph,
     pub net_rx: Label,
     pub net_tx: Label,
+    /// "KB/s" under the two rates (one unit for both).
+    pub net_unit: Label,
+    /// "25.6 of 62.7 GiB" at the end of the memory card's heading.
+    pub memory_detail: Label,
+    /// "255 of 468 GiB".
+    pub disk_detail: Label,
     /// PSI, disk and GPU lines (Q7.3), rebuilt on each refresh.
     pub metrics: GtkBox,
     pub list: ListBox,
@@ -99,81 +105,70 @@ pub fn system_monitor_view(
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.set_vexpand(true);
 
-    // ── Resource overview panel ──────────────────────────────────────────────
-    let overview = GtkBox::new(Orientation::Vertical, 6);
-    overview.set_margin_top(10);
-    overview.set_margin_bottom(6);
+    // ── Four stat cards in a row (direction C) ───────────────────────────────
+    let overview = GtkBox::new(Orientation::Vertical, 0);
     overview.set_margin_start(crate::ui::EDGE);
     overview.set_margin_end(crate::ui::EDGE);
 
-    // CPU row
-    let cpu_row = GtkBox::new(Orientation::Horizontal, 10);
-    let cpu_label = overview_row_label("CPU");
-    let load = overview_value_label();
-    // 8 mini core bars drawn via Cairo
-    let core_values: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(vec![0.0; 8]));
-    let core_area = core_bars(&core_values);
+    let cards = GtkBox::new(Orientation::Horizontal, 10);
+    cards.set_homogeneous(true);
+    // The figure's vexpand centres it in its card, not stretch the row.
+    cards.set_vexpand(false);
+    overview.set_vexpand(false);
 
-    let cpu_spacer = GtkBox::new(Orientation::Horizontal, 0);
-    cpu_spacer.set_hexpand(true);
+    let (cpu_card, load_detail, load) = stat_card("CPU");
+    load_detail.set_text("load");
+    // The CPU card is the one with the accent graph, like the dashboard's.
+    cpu_card.add_css_class("card-selected");
+    cpu_card.add_css_class("graph-card");
+    let load_graph = metric_graph();
+    load_graph.area.set_size_request(-1, 30);
+    cpu_card.append(&load_graph.area);
+    cards.append(&cpu_card);
 
-    let load_graph = overview_graph();
-    cpu_row.append(&cpu_label);
-    cpu_row.append(&load);
-    cpu_row.append(&core_area);
-    cpu_row.append(&cpu_spacer);
-    cpu_row.append(&load_graph.area);
-    overview.append(&cpu_row);
-
-    // RAM row — segmented bar (used, then cached)
-    let ram_row = GtkBox::new(Orientation::Horizontal, 10);
-    let ram_label = overview_row_label("RAM");
-    let memory = overview_value_label();
+    let (memory_card, memory_detail, memory) = stat_card("Memory");
     let memory_bar_vals = Rc::new(RefCell::new((0.0_f64, 0.0_f64)));
     let memory_bar = memory_usage_bar(&memory_bar_vals);
-    let memory_graph = overview_graph();
-    ram_row.append(&ram_label);
-    ram_row.append(&memory);
-    ram_row.append(&memory_bar);
-    ram_row.append(&memory_graph.area);
-    overview.append(&ram_row);
+    memory_card.append(&memory_bar);
+    cards.append(&memory_card);
 
-    // Disk row
-    let disk_row = GtkBox::new(Orientation::Horizontal, 10);
-    let disk_label = overview_row_label("Disk");
-    let disk = overview_value_label();
+    let (disk_card, disk_detail, disk) = stat_card("Disk");
     let disk_bar = ProgressBar::new();
     disk_bar.add_css_class("dashboard-metric-bar");
     disk_bar.set_hexpand(true);
-    disk_bar.set_valign(gtk::Align::Center);
-    let disk_graph = overview_graph();
-    disk_row.append(&disk_label);
-    disk_row.append(&disk);
-    disk_row.append(&disk_bar);
-    disk_row.append(&disk_graph.area);
-    overview.append(&disk_row);
+    disk_card.append(&disk_bar);
+    cards.append(&disk_card);
 
-    // NET row
-    let net_row = GtkBox::new(Orientation::Horizontal, 10);
-    let net_label = overview_row_label("Net");
-    let net_rx = Label::new(Some("—"));
-    net_rx.add_css_class("result-subtitle");
-    net_rx.set_xalign(0.0);
-    let net_tx = Label::new(Some("—"));
-    net_tx.add_css_class("result-subtitle");
-    net_tx.set_xalign(0.0);
-    net_row.append(&net_label);
-    let rx_chip = net_chip("↓", &net_rx);
-    let tx_chip = net_chip("↑", &net_tx);
-    net_row.append(&rx_chip);
-    net_row.append(&tx_chip);
-    overview.append(&net_row);
+    let (net_card, _, net_figures) = stat_card("Network");
+    net_figures.set_visible(false);
+    let net_row = GtkBox::new(Orientation::Horizontal, 14);
+    let net_rx = Label::new(Some("↓ —"));
+    let net_tx = Label::new(Some("↑ —"));
+    for label in [&net_rx, &net_tx] {
+        label.add_css_class("stat-card-figure");
+        label.add_css_class("small");
+        label.set_xalign(0.0);
+        net_row.append(label);
+    }
+    net_card.append(&net_row);
+    let net_unit = Label::new(None);
+    net_unit.add_css_class("metric-detail");
+    net_unit.set_xalign(0.0);
+    net_card.append(&net_unit);
+    cards.append(&net_card);
+    overview.append(&cards);
 
-    let metrics = GtkBox::new(Orientation::Vertical, 4);
+    // The memory and disk histories are still kept (for data continuity) but
+    // not drawn: the cards show the level.
+    let memory_graph = metric_graph();
+    let disk_graph = metric_graph();
+
+    let metrics = GtkBox::new(Orientation::Vertical, 0);
+    metrics.set_margin_top(14);
     overview.append(&metrics);
 
     let sep_line = gtk::Separator::new(Orientation::Horizontal);
-    sep_line.set_margin_top(4);
+    sep_line.set_margin_top(14);
     overview.append(&sep_line);
     root.append(&overview);
 
@@ -215,6 +210,9 @@ pub fn system_monitor_view(
         disk_graph,
         net_rx,
         net_tx,
+        net_unit,
+        memory_detail,
+        disk_detail,
         metrics,
         list,
         displayed_processes: Rc::new(RefCell::new(Vec::new())),
@@ -236,36 +234,6 @@ pub fn system_monitor_view(
 
     set_system_monitor_snapshot(&view, snapshot, processes);
     view
-}
-
-/// Eight mini bars, one per core, drawn with Cairo.
-fn core_bars(core_values: &Rc<RefCell<Vec<f64>>>) -> DrawingArea {
-    let core_area = DrawingArea::new();
-    core_area.set_content_width(8 * 8); // 8 bars × 8px each
-    core_area.set_content_height(20);
-    core_area.set_valign(gtk::Align::Center);
-    {
-        let vals = Rc::clone(core_values);
-        core_area.set_draw_func(move |area, cr, w, h| {
-            let theme = ThemeColors::of(area);
-            let data = vals.borrow();
-            let bar_w = w as f64 / data.len() as f64;
-            for (i, &v) in data.iter().enumerate() {
-                let x = i as f64 * bar_w + 1.0;
-                let bar_h = (v * h as f64).max(2.0);
-                let y = h as f64 - bar_h;
-                // bg
-                set_source(cr, theme.fg_alpha(0.08));
-                cr.rectangle(x, 0.0, bar_w - 2.0, h as f64);
-                let _ = cr.fill();
-                // Neutral; amber and red only when a core is busy.
-                set_source(cr, theme.usage(v, 0.6, 0.8));
-                cr.rectangle(x, y, bar_w - 2.0, bar_h);
-                let _ = cr.fill();
-            }
-        });
-    }
-    core_area
 }
 
 /// The RAM bar: used, then cached, in one segmented strip.
@@ -303,55 +271,68 @@ fn memory_usage_bar(memory_bar_vals: &Rc<RefCell<(f64, f64)>>) -> DrawingArea {
     memory_bar
 }
 
-/// "CPU", "RAM", "Disk", "Net" at the start of an overview row.
-fn overview_row_label(text: &str) -> Label {
-    let label = Label::new(Some(text));
-    label.add_css_class("metric-label");
-    label.set_width_chars(4);
-    label.set_xalign(0.0);
-    label
+/// One overview card: its name with a detail at the end ("load", "25.6 of
+/// 62.7 GiB"), then the figure; the caller appends the bar or graph.
+/// Returns the card, the detail and the figure.
+fn stat_card(title: &str) -> (GtkBox, Label, Label) {
+    let card = GtkBox::new(Orientation::Vertical, 6);
+    card.add_css_class("metric-card");
+    card.add_css_class("stat-card");
+    card.set_size_request(-1, 92);
+
+    let heading = GtkBox::new(Orientation::Horizontal, 8);
+    let name = Label::new(Some(title));
+    name.add_css_class("metric-label");
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let detail = Label::new(None);
+    detail.add_css_class("metric-detail");
+    detail.set_xalign(1.0);
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    heading.append(&name);
+    heading.append(&detail);
+    card.append(&heading);
+
+    let figure = Label::new(Some("—"));
+    figure.add_css_class("stat-card-figure");
+    figure.set_xalign(0.0);
+    figure.set_vexpand(true);
+    figure.set_valign(gtk::Align::Center);
+    card.append(&figure);
+    (card, detail, figure)
 }
 
-/// The figure next to an overview row's name.
-fn overview_value_label() -> Label {
-    let label = Label::new(Some("—"));
-    label.add_css_class("metric-value");
-    label.set_width_chars(10);
-    label.set_xalign(0.0);
-    label
-}
-
-/// The history sparkline at the end of an overview row.
-fn overview_graph() -> MetricGraph {
-    let graph = metric_graph();
-    graph.area.set_hexpand(false);
-    graph.area.set_content_width(120);
-    graph.area.set_content_height(34);
-    graph.area.set_size_request(120, 34);
-    graph.area.set_valign(gtk::Align::Center);
-    graph
-}
-
-/// A "↓ 1.2 MB/s" chip in the network row.
-fn net_chip(arrow: &str, value: &Label) -> GtkBox {
-    let chip = GtkBox::new(Orientation::Horizontal, 3);
-    chip.add_css_class("stat-chip");
-    // A chip is as wide as its text: a child that expands would stretch it
-    // across the whole row.
-    chip.set_hexpand(false);
-    chip.set_halign(gtk::Align::Start);
-    let icon = Label::new(Some(arrow));
-    icon.add_css_class("result-subtitle");
-    chip.append(&icon);
-    chip.append(value);
-    chip
+/// Both network rates in the unit the larger one needs, so the card reads
+/// "↓ 28  ↑ 26" over one "KB/s". Rates come in MB/s.
+fn net_figures(rx_mbps: f64, tx_mbps: f64) -> (String, String, &'static str) {
+    let top = rx_mbps.max(tx_mbps);
+    let (scale, unit) = if top >= 1.0 {
+        (1.0, "MB/s")
+    } else if top >= 0.001 {
+        (1000.0, "KB/s")
+    } else {
+        (1_000_000.0, "B/s")
+    };
+    let figure = |mbps: f64| {
+        let value = mbps * scale;
+        if scale == 1.0 && value < 10.0 {
+            format!("{value:.1}")
+        } else {
+            format!("{value:.0}")
+        }
+    };
+    (
+        format!("↓ {}", figure(rx_mbps)),
+        format!("↑ {}", figure(tx_mbps)),
+        unit,
+    )
 }
 
 /// The process table's header: its title, the sort button and Kill.
 fn process_header() -> (GtkBox, Button, Button) {
     let header = GtkBox::new(Orientation::Horizontal, 6);
-    header.set_margin_top(2);
-    header.set_margin_bottom(2);
+    header.set_margin_top(10);
+    header.set_margin_bottom(6);
     header.set_margin_start(crate::ui::EDGE);
     header.set_margin_end(crate::ui::EDGE);
     let header_title = Label::new(Some("Processes"));
@@ -375,6 +356,9 @@ fn process_header() -> (GtkBox, Button, Button) {
     crate::ui::a11y::name(&kill, "Terminate selected process", None);
     kill.add_css_class("dashboard-button");
     kill.add_css_class("widget-btn");
+    // Direction C: Terminate is on the selected row; this button stays for
+    // its handler (Del) but is not drawn.
+    kill.set_visible(false);
     header.append(&kill);
     (header, sort, kill)
 }
@@ -403,11 +387,11 @@ pub fn set_system_monitor_snapshot(
             .map(format_duration)
             .unwrap_or("unknown".to_string()),
     );
-    view.load.set_markup(
+    view.load.set_text(
         &snapshot
             .load_average
-            .map(|load| metric_markup(&format!("{load:.2}"), "load average"))
-            .unwrap_or("unknown".to_string()),
+            .map(|load| format!("{load:.2}"))
+            .unwrap_or("—".to_string()),
     );
     let load_fraction = snapshot.load_average.map(load_fraction).unwrap_or_default();
     view.load_bar.set_fraction(load_fraction);
@@ -416,18 +400,18 @@ pub fn set_system_monitor_snapshot(
         view,
         &crate::services::poll_cache::cached_thermal_snapshot(),
     );
-    view.memory.set_markup(
+    view.memory.set_text(
         &snapshot
             .memory_used_percent()
-            .map(|percent| {
-                let used = snapshot.memory_used_kib().unwrap_or_default();
-                let total = snapshot.memory_total_kib.unwrap_or_default();
-                metric_markup(
-                    &format!("{percent:.0}%"),
-                    &format!("{} / {}", gib(used), gib(total)),
-                )
-            })
-            .unwrap_or("unknown".to_string()),
+            .map(|percent| format!("{percent:.0}%"))
+            .unwrap_or("—".to_string()),
+    );
+    view.memory_detail.set_text(
+        &snapshot
+            .memory_used_kib()
+            .zip(snapshot.memory_total_kib)
+            .map(|(used, total)| of_total(used, total))
+            .unwrap_or_default(),
     );
     let memory_fraction = snapshot
         .memory_used_percent()
@@ -452,33 +436,26 @@ pub fn set_system_monitor_snapshot(
         .as_deref()
         .map(crate::services::network::net_speed_mbps)
         .unwrap_or((0.0, 0.0));
-    let fmt_speed = |v: f64| -> String {
-        if v < 0.001 {
-            "0 B/s".to_string()
-        } else if v < 1.0 {
-            format!("{:.0} KB/s", v * 1000.0)
-        } else {
-            format!("{v:.1} MB/s")
-        }
-    };
-    view.net_rx.set_text(&fmt_speed(rx_mbps));
-    view.net_tx.set_text(&fmt_speed(tx_mbps));
+    let (rx, tx, unit) = net_figures(rx_mbps, tx_mbps);
+    view.net_rx.set_text(&rx);
+    view.net_tx.set_text(&tx);
+    view.net_unit.set_text(unit);
     set_metric_lines(
         &view.metrics,
         &crate::services::poll_cache::cached_metrics(),
     );
-    view.disk.set_markup(
+    view.disk.set_text(
         &snapshot
             .disk_used_percent()
-            .map(|percent| {
-                let used = snapshot.disk_used_kib.unwrap_or_default();
-                let total = snapshot.disk_total_kib.unwrap_or_default();
-                metric_markup(
-                    &format!("{percent:.0}%"),
-                    &format!("{} / {}", gib(used), gib(total)),
-                )
-            })
-            .unwrap_or("unknown".to_string()),
+            .map(|percent| format!("{percent:.0}%"))
+            .unwrap_or("—".to_string()),
+    );
+    view.disk_detail.set_text(
+        &snapshot
+            .disk_used_kib
+            .zip(snapshot.disk_total_kib)
+            .map(|(used, total)| of_total(used, total))
+            .unwrap_or_default(),
     );
     let disk_fraction = snapshot
         .disk_used_percent()
@@ -491,6 +468,13 @@ pub fn set_system_monitor_snapshot(
             .process_count
             .map(|count| count.to_string())
             .unwrap_or("unknown".to_string()),
+    );
+    crate::ui::set_footer_context(
+        crate::ui::LauncherView::SystemMonitor,
+        &snapshot
+            .process_count
+            .map(processes_text)
+            .unwrap_or_default(),
     );
     let mut sorted = processes.to_vec();
     sort_processes(&mut sorted, view.sort_mode.get());
@@ -574,18 +558,20 @@ fn set_metric_lines(
     if rows.is_empty() {
         return;
     }
+    // A compact table: 22px rows, fixed columns (direction C).
     let grid = gtk::Grid::new();
-    grid.set_column_spacing(14);
-    grid.set_row_spacing(4);
+    grid.set_column_spacing(12);
     for (row, line) in rows.iter().enumerate() {
         let name = Label::new(Some(line.name));
-        name.add_css_class("metric-label");
-        name.set_width_chars(4);
+        name.add_css_class("metric-table-name");
+        name.set_width_chars(5);
         name.set_xalign(0.0);
         grid.attach(&name, 0, row as i32, 1, 1);
         for (col, text) in line.cells.iter().enumerate() {
             let cell = Label::new(Some(text));
-            cell.add_css_class("result-subtitle");
+            cell.add_css_class("metric-table-cell");
+            cell.set_width_chars(16);
+            cell.set_max_width_chars(22);
             cell.set_xalign(0.0);
             cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
             grid.attach(&cell, col as i32 + 1, row as i32, 1, 1);
@@ -594,14 +580,16 @@ fn set_metric_lines(
     container.append(&grid);
 }
 
-/// The figure at full size, its detail small and dim beside it: the detail
-/// at the figure's size made every row a wall of mono digits.
-fn metric_markup(figure: &str, detail: &str) -> String {
-    format!(
-        "{}  <span font_family=\"Outfit\" size=\"12288\" weight=\"normal\" alpha=\"60%\">{}</span>",
-        glib::markup_escape_text(figure),
-        glib::markup_escape_text(detail)
-    )
+/// "25.6 of 62.7 GiB": used and total in the total's unit, the unit once.
+fn of_total(used_kib: u64, total_kib: u64) -> String {
+    let total = gib(total_kib);
+    let (figure, unit) = total.split_once(' ').unwrap_or((&total, ""));
+    let used = if unit == "TiB" {
+        format!("{:.1}", used_kib as f64 / 1024.0 / 1024.0 / 1024.0)
+    } else {
+        format!("{:.1}", used_kib as f64 / 1024.0 / 1024.0)
+    };
+    format!("{used} of {figure} {unit}")
 }
 
 /// Longest name shown in a process row before it is cut with an ellipsis.
@@ -724,6 +712,14 @@ pub(crate) fn row_process(
 
 /// Row to select after a rebuild: the same process if it is still running,
 /// otherwise the first row (M-7).
+/// The footer's count of running processes: "1 process", "503 processes".
+fn processes_text(count: usize) -> String {
+    match count {
+        1 => "1 process".to_string(),
+        n => format!("{n} processes"),
+    }
+}
+
 fn row_for_pid(processes: &[ProcessSummary], previous_pid: Option<u32>) -> Option<usize> {
     if processes.is_empty() {
         return None;
@@ -900,7 +896,7 @@ fn process_row(
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 7);
+    let layout = GtkBox::new(Orientation::Horizontal, 14);
     layout.set_margin_start(crate::ui::GUTTER);
     layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
@@ -931,7 +927,7 @@ fn process_row(
     mem_bar.add_css_class("process-memory-bar");
     mem_bar.set_fraction(mem_frac.clamp(0.0, 1.0));
     mem_bar.set_show_text(false);
-    mem_bar.set_width_request(36);
+    mem_bar.set_width_request(160);
     // Centred on the row like its label, not pinned to the row's top edge.
     mem_bar.set_valign(gtk::Align::Center);
     layout.append(&mem_bar);
@@ -939,19 +935,19 @@ fn process_row(
     // MEM
     let mem_text = process_memory(process.memory_kib);
     let mem_lbl = Label::new(Some(&mem_text));
-    mem_lbl.add_css_class("clipboard-time");
-    mem_lbl.add_css_class("mono");
-    mem_lbl.set_width_chars(6);
+    mem_lbl.add_css_class("process-memory");
+    mem_lbl.set_width_chars(8);
     mem_lbl.set_xalign(1.0);
     layout.append(&mem_lbl);
 
-    // Per-row kill: press the stop icon on the row you mean to terminate.
+    // Per-row kill: a red "Terminate" on the selected (or hovered) row.
     let kill = Button::builder()
-        .icon_name("process-stop-symbolic")
+        .label("Terminate")
         .tooltip_text("Terminate this process")
         .build();
     crate::ui::a11y::name(&kill, "Terminate this process", None);
     kill.add_css_class("row-kill-button");
+    kill.add_css_class("row-terminate");
     kill.set_widget_name(&process.pid.to_string());
     {
         let on_kill_row = Rc::clone(on_kill_row);
@@ -973,6 +969,12 @@ fn process_row(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_footer_counts_processes() {
+        assert_eq!(processes_text(1), "1 process");
+        assert_eq!(processes_text(503), "503 processes");
+    }
+
     fn process(pid: u32, name: &str) -> ProcessSummary {
         ProcessSummary {
             pid,
@@ -988,9 +990,20 @@ mod tests {
         assert_eq!(gib(3 * 1024 * 1024 * 1024), "3.0 TiB");
         assert_eq!(process_memory(Some(2_300_000)), "2.2 GiB");
         assert_eq!(process_memory(Some(524_288)), "512 MiB");
-        let markup = metric_markup("51%", "31.9 / 62.7 GiB");
-        assert!(markup.starts_with("51%  <span font_family=\"Outfit\" size=\"12288\""));
-        assert!(metric_markup("<b>", "&").contains("&lt;b&gt;"), "escaped");
+        assert_eq!(of_total(26_843_546, 65_745_715), "25.6 of 62.7 GiB");
+    }
+
+    #[test]
+    fn network_rates_share_one_unit() {
+        assert_eq!(
+            net_figures(0.028, 0.026),
+            ("↓ 28".to_string(), "↑ 26".to_string(), "KB/s")
+        );
+        assert_eq!(
+            net_figures(2.5, 0.01),
+            ("↓ 2.5".to_string(), "↑ 0.0".to_string(), "MB/s")
+        );
+        assert_eq!(net_figures(0.0, 0.0).2, "B/s");
     }
 
     #[test]

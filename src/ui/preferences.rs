@@ -1,7 +1,7 @@
 pub(crate) const PREFERENCE_DEFAULTS: &[(&str, &str)] = &[
     ("ui_font_family", "Outfit, Inter, Noto Sans, sans-serif"),
     ("ui_font_size", "15"),
-    ("ui_density", "compact"),
+    ("ui_density", "comfortable"),
     ("ui_theme", "system"),
     ("ui_renderer", "cairo"),
     ("show_status_strip", "true"),
@@ -56,8 +56,8 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
             ("ui_hints", "Tips under the search"),
             ("status_items", "Status items"),
             ("dashboard_enabled", "Dashboard enabled"),
-            ("dashboard_poll_interval_ms", "Refresh interval (ms)"),
-            ("clipboard_enter_action", "Enter on clipboard & snippets"),
+            ("dashboard_poll_interval_ms", "Refresh interval"),
+            ("clipboard_enter_action", "Enter on clipboard and snippets"),
         ],
     },
     PrefSection {
@@ -119,11 +119,11 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
 ];
 
 use gtk::prelude::*;
-use gtk::{Box as GtkBox, Entry, Label, Orientation, Paned, Stack};
+use gtk::{Box as GtkBox, Entry, Label, Orientation, Stack};
 use std::collections::HashMap;
 
 /// The settings sidebar's width in px (≈170, R7.8); style.css matches it.
-const SIDEBAR_WIDTH: i32 = 170;
+const SIDEBAR_WIDTH: i32 = 216;
 
 #[derive(Clone)]
 pub struct PreferencesView {
@@ -182,7 +182,23 @@ fn preference_field_row(
     label.set_xalign(0.0);
     label.set_hexpand(true);
     label.set_valign(gtk::Align::Center);
-    row.append(&label);
+    // A unit or a hint goes under the name ("Milliseconds"), not in it.
+    if let Some(note) = field_note(key) {
+        let text = GtkBox::new(Orientation::Vertical, 2);
+        text.set_valign(gtk::Align::Center);
+        text.append(&label);
+        let note_label = Label::new(Some(note));
+        note_label.add_css_class("pref-field-note");
+        note_label.set_xalign(0.0);
+        text.append(&note_label);
+        label
+            .bind_property("hexpand", &text, "hexpand")
+            .sync_create()
+            .build();
+        row.append(&text);
+    } else {
+        row.append(&label);
+    }
 
     let default_val = PREFERENCE_DEFAULTS
         .iter()
@@ -258,24 +274,18 @@ fn preference_field_row(
             &entry,
         ));
     } else if key == "dashboard_poll_interval_ms" {
-        let spin = gtk::SpinButton::with_range(500.0, 5000.0, 100.0);
-        spin.add_css_class("pref-entry");
-        spin.set_value(effective_val.parse::<f64>().unwrap_or(1000.0));
-        spin.set_valign(gtk::Align::Center);
-        let entry_c = entry.clone();
-        spin.connect_value_changed(move |s| {
-            entry_c.set_text(&format!("{}", s.value() as u32));
-        });
-        row.append(&spin);
+        let value = effective_val.parse::<i32>().unwrap_or(1000);
+        row.append(&stepper(value, (500, 5000), 100, &entry));
     } else if is_numeric {
         entry.set_input_purpose(gtk::InputPurpose::Digits);
         row.append(&entry);
     } else {
-        // Text values (lists, endpoints…) can be long: let the
-        // field take the row's free width so they aren't clipped.
-        label.set_hexpand(false);
-        entry.set_hexpand(true);
+        // Text values (lists, endpoints…) get a wide field of one fixed
+        // width, so the fields line up down the page (direction C); a longer
+        // value scrolls inside it.
+        entry.set_hexpand(false);
         entry.set_width_chars(0);
+        entry.set_size_request(TEXT_FIELD_WIDTH, -1);
         // Mask secrets.
         if key.ends_with("_api_key") {
             entry.set_visibility(false);
@@ -287,6 +297,67 @@ fn preference_field_row(
     fields.push((key.to_string(), entry));
     fields_box.append(&row);
     row
+}
+
+/// The width of a text setting's field (px).
+const TEXT_FIELD_WIDTH: i32 = 380;
+
+/// "− 1000 +": a number between `bounds`, stepped by `step`, mirrored into
+/// the setting's `entry` (which the auto-save watches).
+fn stepper(value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
+    let (min, max) = bounds;
+    let current = std::rc::Rc::new(std::cell::Cell::new(value.clamp(min, max)));
+    let stepper = GtkBox::new(Orientation::Horizontal, 0);
+    stepper.add_css_class("pref-stepper");
+    stepper.set_valign(gtk::Align::Center);
+    let minus = gtk::Button::with_label("−");
+    let shown = Label::new(Some(&current.get().to_string()));
+    let plus = gtk::Button::with_label("+");
+    minus.set_tooltip_text(Some("Decrease"));
+    plus.set_tooltip_text(Some("Increase"));
+    for button in [&minus, &plus] {
+        button.add_css_class("pref-stepper-button");
+    }
+    shown.add_css_class("pref-stepper-value");
+    shown.set_width_chars(5);
+    let set_bounds = {
+        let (minus, plus) = (minus.clone(), plus.clone());
+        move |value: i32| {
+            minus.set_sensitive(value > min);
+            plus.set_sensitive(value < max);
+        }
+    };
+    set_bounds(current.get());
+    for (button, delta) in [(&minus, -step), (&plus, step)] {
+        let current = current.clone();
+        let shown = shown.clone();
+        let entry = entry.clone();
+        let set_bounds = set_bounds.clone();
+        button.connect_clicked(move |_| {
+            let value = step_value(current.get(), delta, bounds);
+            current.set(value);
+            shown.set_text(&value.to_string());
+            entry.set_text(&value.to_string());
+            set_bounds(value);
+        });
+    }
+    stepper.append(&minus);
+    stepper.append(&shown);
+    stepper.append(&plus);
+    stepper
+}
+
+/// One step of a [`stepper`], kept within its bounds.
+fn step_value(value: i32, delta: i32, (min, max): (i32, i32)) -> i32 {
+    value.saturating_add(delta).clamp(min, max)
+}
+
+/// The line under a setting's name, when it has a unit or a hint.
+fn field_note(key: &str) -> Option<&'static str> {
+    match key {
+        "dashboard_poll_interval_ms" => Some("Milliseconds"),
+        _ => None,
+    }
 }
 
 /// Whether a setting holds code, a path, a URL or an identifier (set in the
@@ -420,10 +491,7 @@ fn append_keyboard_cheat_sheet(fields_box: &GtkBox, rows: &mut SearchRows) {
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
         row.append(&lbl);
-        let kbd = Label::new(Some(key));
-        kbd.add_css_class("keycap");
-        kbd.set_valign(gtk::Align::Center);
-        row.append(&kbd);
+        row.append(&crate::ui::keycaps(key, false));
         fields_box.append(&row);
         rows.push((row.upcast(), format!("{desc} {key} shortcut")));
     }
@@ -469,13 +537,11 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
 
     // No in-view title/search: the nav header already shows "‹ Preferences",
     // and the design goes straight to the sidebar + content panes.
-    let paned = Paned::new(Orientation::Horizontal);
-    paned.set_vexpand(true);
-    paned.set_hexpand(true);
-    // R7.8: wide enough for "Search settings" and every section name.
-    paned.set_position(SIDEBAR_WIDTH);
-    paned.set_shrink_start_child(false);
-    paned.set_shrink_end_child(false);
+    // The sidebar and the fields share the window: a plain row, no handle
+    // (a Paned always draws its separator line).
+    let panes = GtkBox::new(Orientation::Horizontal, 0);
+    panes.set_vexpand(true);
+    panes.set_hexpand(true);
 
     let sidebar = super::results_list();
     sidebar.add_css_class("pref-sidebar");
@@ -504,6 +570,11 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
         let fields_box = GtkBox::new(Orientation::Vertical, 6);
         fields_box.add_css_class("pref-content");
         fields_box.set_vexpand(true);
+        // The section's name heads its page (direction C).
+        let heading = Label::new(Some(section.name));
+        heading.add_css_class("pref-section-title");
+        heading.set_xalign(0.0);
+        fields_box.append(&heading);
 
         // Special static sections
         match section.name {
@@ -574,17 +645,29 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
         content_stack.set_visible_child_name(first.name);
     }
 
-    let search = gtk::SearchEntry::new();
+    // Bare text after the drawn magnifier, like the main search (the theme's
+    // search icon drew as "O-" in some icon themes).
+    let search = Entry::new();
     search.set_placeholder_text(Some("Search settings"));
-    search.add_css_class("pref-search");
+    search.set_hexpand(true);
+    let search_row = GtkBox::new(Orientation::Horizontal, 0);
+    search_row.add_css_class("pref-search");
+    search_row.append(&crate::ui::widgets::search_glyph(14));
+    search_row.append(&search);
+    search.set_width_chars(1);
     let start_pane = GtkBox::new(Orientation::Vertical, 6);
-    start_pane.append(&search);
+    // R7.8: wide enough for "Search settings" and every section name. It
+    // keeps that width: the search's hexpand used to spread to it, and the
+    // sidebar took half the window.
+    start_pane.set_size_request(SIDEBAR_WIDTH, -1);
+    start_pane.set_hexpand(false);
+    start_pane.append(&search_row);
     start_pane.append(&sidebar_scroller);
 
     {
         let sidebar = sidebar.clone();
         let content_stack = content_stack.clone();
-        search.connect_search_changed(move |search| {
+        search.connect_changed(move |search| {
             filter_settings(
                 search.text().as_str(),
                 &searchable,
@@ -595,9 +678,9 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
         });
     }
 
-    paned.set_start_child(Some(&start_pane));
-    paned.set_end_child(Some(&content_stack));
-    outer.append(&paned);
+    panes.append(&start_pane);
+    panes.append(&content_stack);
+    outer.append(&panes);
 
     // No Save/Cancel buttons (not in the mockup): changes auto-save, wired in
     // ui/launcher/wire/preferences.rs against each field's `changed` signal.
@@ -610,6 +693,13 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_stays_within_bounds() {
+        assert_eq!(step_value(1000, 100, (500, 5000)), 1100);
+        assert_eq!(step_value(500, -100, (500, 5000)), 500);
+        assert_eq!(step_value(4950, 100, (500, 5000)), 5000);
+    }
 
     #[test]
     fn only_code_like_settings_use_the_mono_face() {

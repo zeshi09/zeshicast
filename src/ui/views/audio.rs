@@ -199,7 +199,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     vol_row.set_margin_bottom(8);
 
     let mute_output = Button::from_icon_name(mute_icon(MuteKind::Output, false));
-    mute_output.add_css_class("action-bar-btn");
+    mute_output.add_css_class("mute-tile");
     mute_output.set_tooltip_text(Some("Toggle mute"));
     crate::ui::a11y::name(&mute_output, "Toggle mute", None);
     mute_output.set_valign(gtk::Align::Center);
@@ -211,7 +211,6 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     let output_bar_scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     output_bar_scale.set_draw_value(false);
     output_bar_scale.set_hexpand(true);
-    output_bar_scale.add_css_class("audio-volume-bar");
     {
         let suppress = Rc::clone(&suppress_volume_cb);
         let sink_drag = Rc::clone(&sink_drag);
@@ -260,7 +259,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     in_vol_row.set_margin_top(4);
 
     let mute_input = Button::from_icon_name(mute_icon(MuteKind::Input, false));
-    mute_input.add_css_class("action-bar-btn");
+    mute_input.add_css_class("mute-tile");
     mute_input.set_tooltip_text(Some("Toggle microphone mute"));
     crate::ui::a11y::name(&mute_input, "Toggle microphone mute", None);
     mute_input.set_valign(gtk::Align::Center);
@@ -272,7 +271,6 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     let input_bar_scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     input_bar_scale.set_draw_value(false);
     input_bar_scale.set_hexpand(true);
-    input_bar_scale.add_css_class("audio-volume-bar");
     {
         let suppress = Rc::clone(&suppress_volume_cb);
         let source_drag = Rc::clone(&source_drag);
@@ -368,8 +366,18 @@ pub fn set_audio_snapshot(view: &AudioView, snapshot: &AudioSnapshot) {
     );
 
     // Real device lists (click a row to make it the default device).
-    populate_audio_device_list(view, &view.output_devices, &snapshot.output_devices);
-    populate_audio_device_list(view, &view.input_devices, &snapshot.input_devices);
+    populate_audio_device_list(
+        view,
+        &view.output_devices,
+        &snapshot.output_devices,
+        MuteKind::Output,
+    );
+    populate_audio_device_list(
+        view,
+        &view.input_devices,
+        &snapshot.input_devices,
+        MuteKind::Input,
+    );
 
     // No device: one empty state instead of a list, a slider and a "--".
     let show_output =
@@ -531,7 +539,12 @@ pub fn activate_selected_audio_device(window: &gtk::ApplicationWindow, view: &Au
 /// Fill a device ListBox from real devices; clicking a row sets it as the
 /// system default (`wpctl set-default <id>`) and repopulates from a fresh
 /// snapshot gathered off the main thread.
-fn populate_audio_device_list(_view: &AudioView, list: &ListBox, devices: &[AudioDeviceOption]) {
+fn populate_audio_device_list(
+    _view: &AudioView,
+    list: &ListBox,
+    devices: &[AudioDeviceOption],
+    kind: MuteKind,
+) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
@@ -542,7 +555,7 @@ fn populate_audio_device_list(_view: &AudioView, list: &ListBox, devices: &[Audi
     }
 
     for device in devices {
-        let row = audio_device_row(&device.name, device.is_default);
+        let row = audio_device_row(&device.name, device.is_default, kind);
         if let Some(id) = device.id {
             row.set_widget_name(&format!("audio_dev:{id}"));
             let row_weak = row.downgrade();
@@ -580,41 +593,60 @@ fn section_has_controls(device_count: usize, has_default: bool) -> bool {
     device_count > 0 || has_default
 }
 
-fn audio_device_row(name: &str, active: bool) -> gtk::ListBoxRow {
+/// A device's glyph: headphones by name, else speakers; a microphone for an
+/// input.
+fn device_icon(name: &str, kind: MuteKind) -> &'static str {
+    match kind {
+        MuteKind::Input => "audio-input-microphone-symbolic",
+        MuteKind::Output if name.to_lowercase().contains("headphone") => "audio-headset-symbolic",
+        MuteKind::Output => "audio-speakers-symbolic",
+    }
+}
+
+/// A device's second line: "Default output" / "Default input" / "Available".
+fn device_subtitle(active: bool, kind: MuteKind) -> &'static str {
+    match (active, kind) {
+        (true, MuteKind::Output) => "Default output",
+        (true, MuteKind::Input) => "Default input",
+        (false, _) => "Available",
+    }
+}
+
+/// Direction C: the device's glyph on a tile, its name over its role, and an
+/// accent check on the default one.
+fn audio_device_row(name: &str, active: bool, kind: MuteKind) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 10);
+    let layout = GtkBox::new(Orientation::Horizontal, 12);
     layout.set_margin_start(crate::ui::GUTTER);
     layout.set_margin_end(crate::ui::GUTTER);
     layout.set_valign(gtk::Align::Center);
 
-    // Radio dot
-    let dot = GtkBox::new(Orientation::Vertical, 0);
-    dot.set_width_request(7);
-    dot.set_height_request(7);
-    dot.set_valign(gtk::Align::Center);
-    dot.add_css_class(if active {
-        "radio-dot-active"
-    } else {
-        "radio-dot-inactive"
-    });
-    layout.append(&dot);
+    layout.append(&crate::ui::widgets::row_icon(
+        device_icon(name, kind),
+        name,
+        32,
+    ));
 
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
     let label = Label::new(Some(name));
-    label.add_css_class(if active {
-        "result-title"
-    } else {
-        "result-subtitle"
-    });
+    label.add_css_class("result-title");
     label.set_xalign(0.0);
-    label.set_hexpand(true);
-    layout.append(&label);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.append(&label);
+    let sub = Label::new(Some(device_subtitle(active, kind)));
+    sub.add_css_class("result-subtitle");
+    sub.set_xalign(0.0);
+    text.append(&sub);
+    layout.append(&text);
 
     if active {
-        let default_lbl = Label::new(Some("default"));
-        default_lbl.add_css_class("clipboard-time");
-        layout.append(&default_lbl);
+        let check = crate::ui::widgets::check_glyph(18, "device-check");
+        crate::ui::a11y::name(&check, "Default device", None);
+        layout.append(&check);
     }
 
     row.set_child(Some(&layout));
@@ -693,7 +725,6 @@ fn audio_stream_row(stream: &AudioStreamSnapshot) -> gtk::ListBoxRow {
     text.append(&subtitle);
 
     let bar = ProgressBar::new();
-    bar.add_css_class("audio-volume-bar");
     bar.set_show_text(false);
     bar.set_fraction(
         stream
@@ -775,6 +806,21 @@ mod tests {
         assert_eq!(
             mute_icon(MuteKind::Input, true),
             "microphone-sensitivity-muted-symbolic"
+        );
+    }
+
+    #[test]
+    fn a_device_row_says_its_role() {
+        assert_eq!(device_subtitle(true, MuteKind::Output), "Default output");
+        assert_eq!(device_subtitle(true, MuteKind::Input), "Default input");
+        assert_eq!(device_subtitle(false, MuteKind::Output), "Available");
+        assert_eq!(
+            device_icon("USB headphones", MuteKind::Output),
+            "audio-headset-symbolic"
+        );
+        assert_eq!(
+            device_icon("Built-in speakers", MuteKind::Output),
+            "audio-speakers-symbolic"
         );
     }
 

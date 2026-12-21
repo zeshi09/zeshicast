@@ -825,12 +825,8 @@ fn apply_window_snap(
     window_grid_view: &crate::ui::WindowGridView,
     target_pos: crate::services::compositor::WindowSnapPosition,
 ) {
-    *window_grid_view.current_position.borrow_mut() = target_pos;
-    window_grid_view.drawing_area.queue_draw();
     crate::services::compositor::snap_window(target_pos);
-    window_grid_view
-        .status_label
-        .set_text(&format!("Applied: {}", target_pos.label()));
+    window_grid_view.show_position(target_pos, true);
 }
 
 /// Delete in the clipboard view: Ctrl+Delete clears the history, Delete

@@ -28,6 +28,8 @@ pub struct NotificationEntrySnapshot {
     pub summary: String,
     pub body: Option<String>,
     pub timestamp: Option<String>,
+    /// When it arrived (Unix seconds), for the Today / Earlier groups.
+    pub received_at: Option<u64>,
     /// A `critical` notification: marked in the history and in the toast.
     pub critical: bool,
 }
@@ -654,6 +656,7 @@ pub fn notification_snapshot() -> NotificationSnapshot {
                 summary: entry.summary.clone(),
                 body: non_empty_string(&entry.body),
                 timestamp: Some(format_notif_time(entry.received_at)),
+                received_at: Some(entry.received_at),
                 critical: entry.critical,
             })
             .collect(),
@@ -662,14 +665,19 @@ pub fn notification_snapshot() -> NotificationSnapshot {
 
 fn format_notif_time(unix_secs: u64) -> String {
     let diff = now_secs().saturating_sub(unix_secs);
-    if diff < 60 {
+    notif_age_text(diff)
+}
+
+/// "now", "5 min ago", "1 h ago", "2 d ago".
+fn notif_age_text(age_secs: u64) -> String {
+    if age_secs < 60 {
         "now".to_string()
-    } else if diff < 3600 {
-        format!("{}m", diff / 60)
-    } else if diff < 86400 {
-        format!("{}h", diff / 3600)
+    } else if age_secs < 3600 {
+        format!("{} min ago", age_secs / 60)
+    } else if age_secs < 86400 {
+        format!("{} h ago", age_secs / 3600)
     } else {
-        format!("{}d", diff / 86400)
+        format!("{} d ago", age_secs / 86400)
     }
 }
 
@@ -681,6 +689,14 @@ fn non_empty_string(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_age_reads_as_words() {
+        assert_eq!(notif_age_text(5), "now");
+        assert_eq!(notif_age_text(5 * 60 + 3), "5 min ago");
+        assert_eq!(notif_age_text(3600), "1 h ago");
+        assert_eq!(notif_age_text(2 * 86400), "2 d ago");
+    }
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 

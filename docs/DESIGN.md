@@ -15,7 +15,8 @@ background.
 Direction C ("Вместе", chosen 2026-12-20 on the Design canvas
 https://claude.ai/artifact/TQCrXULKudKrwxRUB3w4qL): the simplicity of a single
 surface with hairlines (A) plus the pleasant parts of a layered look (B):
-32px icon tiles, two-line rows, one amber accent, filled dashboard cards.
+32px icon tiles, two-line rows, one accent, filled dashboard cards. The
+mockups draw the accent amber; the launcher takes it from the GTK theme.
 
 ## Core Shell
 
@@ -32,40 +33,49 @@ surface with hairlines (A) plus the pleasant parts of a layered look (B):
 | [icon] Dashboard            system overview      [Core]  |
 | [icon] Network              Wi-Fi / VPN / DNS    [Core]  |
 +----------------------------------------------------------+
-| 14:32 Sun 20 Dec  Ethernet  62%  ▶ Song   Open [↵] Actions [Ctrl+K] | 48
+| 14:32 Sun 20 Dec  Ethernet  62%  ▶ Song      Actions [Ctrl] [K] | 48
 +----------------------------------------------------------+
 ```
 
 The footer is one 48px bar (`.footer`): the status strip on the left, on the
-right the root's Open (Enter, the amber keycap) and Actions (Ctrl+K) buttons
-(`.footer-action`), or in a sub-view label + keycap pairs generated from the
-shortcut table (`src/ui/shortcuts.rs`), the Enter one amber. In a sub-view the
-status keeps only the clock so the hints always fit. "8 of 24" sits at the end
-of the search bar.
+right the root's Actions (Ctrl+K) button (`.footer-action`), or in a sub-view
+label + keycap pairs generated from the shortcut table (`src/ui/shortcuts.rs`).
+The view's main action (Enter, or Play / pause and Snap window where it is not
+on Enter) is the one accent keycap; of alternatives ("hjkl, arrows") only the
+first is. In a sub-view the status keeps the clock and one chip, never the
+view's own: the volume under Media and Network, the track under Audio, the
+connection elsewhere, so the hints always fit. A view that counts or targets
+something says so instead of the chip (`set_footer_context`: "3 entries",
+"503 processes", "Workspace 1"). Plain lists (Clipboard, Notifications) do not
+offer "Move ↑ ↓". The search bar ends with the result count ("33
+results"); typing groups the results (Applications, Commands, Windows, …) in
+the order of their best match, and the selected row shows "Open ↵" instead of
+its kind.
 
 ## Tokens
 
-Direction C gives the launcher its own colours instead of the GTK theme's, so
-it looks the same on any desktop; `ui_theme` (system / dark / light) still
-picks the theme. Everything is defined once at the top of
-`resources/style.css`, with per-theme values filled in by `src/ui/style.rs`
+The colours come from the GTK theme, including the user's `gtk.css` (Stylix
+writes one), so the launcher matches the desktop; `ui_theme` (system / dark /
+light) still picks light or dark. The theme gives the window pair and the
+accent as a pair it keeps readable; everything else is derived at the top of
+`resources/style.css`, with per-theme alphas filled in by `src/ui/style.rs`
 (dark / light):
 
 ```text
-window_bg_color  #1B1B1E / #F7F7F8                      the one window surface
-window_fg_color  #ECECEE / #1C1C1F                      primary text
-accent_color     #F5A524 / #D98200                      the amber fill
-accent_text      #F5A524 / #8A4F00                      the accent as text
-surface_fill     alpha(@window_fg_color, 0.045 / 0.055) the one fill step
-fg_secondary     alpha(@window_fg_color, 0.68 / 0.80)   secondary text
-fg_tertiary      alpha(@window_fg_color, 0.56 / 0.72)   labels, captions
-row_selected     alpha(@window_fg_color, 0.08 / 0.07)   selected row pill
-row_hover        alpha(@window_fg_color, 0.045)         hovered row fill
-shadow           alpha(black, 0.45 / 0.18)              floating cards (OSD)
-on_accent        #1C1404                                text on an amber fill
-ac_amber         #F5A623 / #A14A08                      warning, in progress
-ac_green         #4BD98A / #137537                      success
-ac_red           #FF867B / #C81E1E                      danger, critical
+window_bg_color  theme                                   the one window surface
+window_fg_color  theme                                   primary text
+accent_bg_color  theme                                   the accent fill
+on_accent        @accent_fg_color (theme)                text on an accent fill
+accent_text      @accent_color (theme)                   the accent as text
+surface_fill     alpha(@window_fg_color, 0.045 / 0.055)  the one fill step
+fg_secondary     alpha(@window_fg_color, 0.68 / 0.80)    secondary text
+fg_tertiary      alpha(@window_fg_color, 0.60 / 0.72)    labels, captions
+row_selected     alpha(@window_fg_color, 0.08 / 0.07)    selected row pill
+row_hover        alpha(@window_fg_color, 0.045)          hovered row fill
+shadow           alpha(black, 0.45 / 0.18)               floating cards (OSD)
+ac_amber         #F5A623 / #A14A08                       warning, in progress
+ac_green         #4BD98A / #137537                       success
+ac_red           #FF867B / #C81E1E                       danger, critical
 ```
 `scripts/contrast-check.py` measures every text token (and the component
 pairs below) against the base, selected and card surfaces in both themes and
@@ -77,16 +87,18 @@ fails under 4.5:1 (3:1 for non-text parts such as the slider thumb).
   cards, tiles, controls and the clipboard preview. No nested cards, and no
   borders or separators inside the window except two hairlines: under the
   search bar and above the footer.
-- **Data is neutral.** The amber accent means the primary action (the Enter
+- **Data is neutral.** The accent means the primary action (the Enter
   keycap, Play when a player is ready, Send), the focused dashboard card (its
   label, bar and graph) and an active state (connected, enabled switch).
   Levels (sliders, bars), counts, kinds and instructions are neutral.
 - **Selection.** One recipe for every list (results, actions, clipboard,
   snippets, notifications, preferences sidebar): a soft `@row_selected` pill,
   radius 10, inset 8px from the window edge. No leading stripe. A critical
-  notification is a red trailing `dialog-warning-symbolic`, a connected
-  network the accent status text and a trailing check, a critical OSD card a
-  red 1px border.
+  notification is a red letter tile and a red "Critical, 1 h ago"; the
+  default audio device and a connected network carry a drawn accent check
+  (`check_glyph`); a critical OSD card a red 1px border. A Wi-Fi network's
+  tile draws only the arcs its signal reaches (`wifi_tile`): theme icons
+  draw the unlit ones too.
 - **Floating card.** Actions (Ctrl+K) is the one view that floats: a card
   (`.action-popover`, one step above the window, radius 12, a soft shadow)
   bottom right over the results, which stay visible. `LauncherView::floats`
@@ -94,16 +106,18 @@ fails under 4.5:1 (3:1 for non-text parts such as the slider thumb).
   click outside closes it.
 - **Switches** for on/off state (Do not disturb, preferences), never a
   toggle button plus a status chip.
-- **Keys.** One keycap style (`.keycap`, a borderless plain label in the body
-  face with tabular numerals) for `Ctrl+K`, footer hints, action shortcuts and
-  window-grid keys. The primary action's key adds `.primary`: amber.
+- **Keys.** One keycap style (`.keycap`) for footer hints, action shortcuts
+  and window-grid keys, one cap per key: `keycaps("Ctrl+K")` draws "Ctrl"
+  "K", Enter is "↵". The main action's caps add `.primary` (the accent fill).
 - **No dot-joined meta strings.** Use layout instead: grid columns, a
   subtitle plus a right-aligned value, keycap + label pairs.
 - **Empty states.** `empty_state(icon, title, hint)` (`src/ui/empty_state.rs`);
   controls with no target are hidden or insensitive, never live-looking.
-- **Header.** A sub-view's header is the back chip; its count or state goes
-  right-aligned via `crate::ui::set_header_status(view, text)`, never as a
-  second title under the chip.
+- **Header.** A sub-view's header (56px, no hairline) is the way back: a
+  chevron and the view's name. Its count or state goes right-aligned via
+  `crate::ui::set_header_status(view, text)`, never as a second title under
+  it; its controls (Notifications' Do not disturb and Clear all, Clipboard's
+  kind filter) sit after the status, from the view's `header_tools`.
 - **Motion.** The row entrance plays on the first render after the palette is
   shown, not per keystroke; no hover lift; CSS animations and the OSD level
   glide follow `gtk-enable-animations`.
@@ -132,15 +146,20 @@ Geometry:
   symbolic command icons sit at 18px on a 32px `@surface_fill` tile.
 - Radius scale: 5 keycap, 8 control and tile, 10 row pill and chip, 12-14
   card, 14-16 window and OSD (the level OSD is a capsule).
-- Search header: 64px. Section header: 28px.
-- Rows: 44px compact (default), 52px comfortable (`ui_density`); the vertical
-  padding follows density, labels carry no min-height.
+- Search header: 64px with a drawn magnifier, query 20px; a sub-view's
+  header 56px. Section header: 28px.
+- Rows: 52px comfortable (default), 44px compact (`ui_density`); the vertical
+  padding follows density, labels carry no min-height. The Actions card's
+  rows stay 40px.
+- Sliders: a 4px trough and a 14px thumb.
 - Footer: one 48px bar, 1px top hairline (status left, actions or hints right).
 - Controls (`.widget-btn`, `dropdown > button`, `.linked > button`): 32px,
   13px/500, neutral surface.
-- Preferences sidebar: 190px on the window surface (no panel, no divider),
+- Preferences sidebar: 216px on the window surface (no panel, no divider),
   14px labels in `@fg_secondary` (primary when selected, on the row pill);
-  field labels 14px/500 in the primary colour, rows without dividers.
+  field labels 14px/500 in the primary colour, rows without dividers. Text
+  fields are one 380px width; numbers are a "− 1000 +" stepper
+  (`.pref-stepper`) on one surface.
 
 Dashboard numbers: metric figures are 26px (52px on the large cards) at
 weight 500 with tabular numerals, units 13px on the figure's baseline.
@@ -166,7 +185,7 @@ Command Center
 FooterHints (sub-views):
 
 ```text
-[↑ / ↓] Move   [Enter] Open   [Delete] Dismiss   [Esc] Back
+Open [↵]   Dismiss [Del]   Back [Esc]
 ```
 
 MetricCard:

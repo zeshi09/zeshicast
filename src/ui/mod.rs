@@ -35,8 +35,8 @@ pub use launcher::{
     present_launcher_with_query, run_command_by_id, toggle_launcher,
 };
 pub use layer_shell::configure_launcher;
-pub(crate) use navigation::show_header_status_for;
-pub use navigation::{LauncherView, NavigationStack, set_header_status};
+pub use navigation::{LauncherView, NavigationStack, set_footer_context, set_header_status};
+pub(crate) use navigation::{show_footer_context_for, show_header_status_for};
 pub use osd::{
     Level, LevelKind, NotificationToast, ToastKind, change_brightness, change_volume,
     destroy_cached_windows, dismiss_notification_osd, exit_deadline, exit_is_due,
@@ -135,7 +135,7 @@ pub use views::{
     toggle_default_mute, wifi_intent, wifi_pending, window_grid_view,
 };
 pub use widgets::{
-    EDGE, GUTTER, ICON_SLOT, action_panel, icon_slot, letter_icon, letter_icon_with,
+    EDGE, GUTTER, ICON_SLOT, action_panel, icon_slot, keycaps, letter_icon, letter_icon_with,
     move_selection, move_selection_by_page, move_selection_to_edge, panel_root, panel_title,
     result_row, results_list, scrollable_list, secondary_action_row, section_header,
     select_row_clamped, selection_target,

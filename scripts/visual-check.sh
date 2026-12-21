@@ -12,6 +12,9 @@
 #
 # Environment:
 #   ZESHICAST_BIN   path to zeshicast-gtk (default: target/debug/zeshicast-gtk)
+#   ZESHICAST_GTK_CONFIG  a GTK 4 config dir (e.g. ~/.config/gtk-4.0) whose
+#                    gtk.css and settings.ini are copied into the temp HOME,
+#                    to see the launcher with a desktop's own theme colours
 #   ZESHICAST_VISUAL_WRAPPED=1  set internally when re-execing through nix shell
 set -euo pipefail
 
@@ -73,6 +76,12 @@ run_theme() {
 
   cp "$ROOT_DIR"/src/resources/fonts/*.ttf "$TH/.local/share/fonts/zeshicast/"
   printf 'ui_theme = "%s"\n' "$THEME" > "$TH/.config/zeshicast/preferences.toml"
+  if [ -n "${ZESHICAST_GTK_CONFIG:-}" ]; then
+    mkdir -p "$TH/.config/gtk-4.0"
+    for f in gtk.css settings.ini; do
+      if [ -e "$ZESHICAST_GTK_CONFIG/$f" ]; then cp -L "$ZESHICAST_GTK_CONFIG/$f" "$TH/.config/gtk-4.0/$f"; fi
+    done
+  fi
   cat > "$TH/.local/share/applications/longname.desktop" <<'EOD'
 [Desktop Entry]
 Type=Application

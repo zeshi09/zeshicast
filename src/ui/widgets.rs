@@ -474,7 +474,7 @@ pub fn result_row(action: &Action) -> ListBoxRow {
     text.append(&title);
     text.append(&subtitle);
 
-    let category = Label::new(Some(&action.category));
+    let category = Label::new(Some(kind_label(&action.category)));
     category.add_css_class("result-badge");
     category.set_xalign(0.5);
     category.set_valign(gtk::Align::Center);
@@ -485,10 +485,155 @@ pub fn result_row(action: &Action) -> ListBoxRow {
     layout.append(&text);
     // Calculator mode already shows its own pill in the search bar.
     if action.category != "Calculator" {
-        layout.append(&category);
+        // The kind, or on the selected row what Enter does: "Open ↵".
+        let accessory = gtk::Stack::new();
+        accessory.set_widget_name(ROW_ACCESSORY);
+        accessory.set_hhomogeneous(false);
+        accessory.set_valign(gtk::Align::Center);
+        accessory.add_named(&category, Some("kind"));
+        let open = GtkBox::new(Orientation::Horizontal, 8);
+        let open_label = Label::new(Some("Open"));
+        open_label.add_css_class("row-primary-label");
+        open.append(&open_label);
+        open.append(&keycaps("Enter", true));
+        accessory.add_named(&open, Some("open"));
+        accessory.set_visible_child_name("kind");
+        layout.append(&accessory);
     }
     row.set_child(Some(&layout));
     row
+}
+
+/// The widget name of a result row's trailing kind / "Open ↵" switch.
+const ROW_ACCESSORY: &str = "row-accessory";
+
+/// Show "Open ↵" on the selected result row and the kind on the others.
+pub(crate) fn show_row_selected(row: &ListBoxRow, selected: bool) {
+    let accessory = row
+        .child()
+        .and_then(|layout| layout.last_child())
+        .filter(|widget| widget.widget_name() == ROW_ACCESSORY)
+        .and_then(|widget| widget.downcast::<gtk::Stack>().ok());
+    if let Some(accessory) = accessory {
+        accessory.set_visible_child_name(if selected { "open" } else { "kind" });
+    }
+}
+
+/// The row's kind as the trailing word: Application, Command, or the
+/// category's own name (Snippet, Clipboard, an extension's kind).
+pub(crate) fn kind_label(category: &str) -> &str {
+    match category {
+        "App" => "Application",
+        "Zeshicast" | "System" | "Audio" | "Network" | "Media" | "Notifications" => "Command",
+        other => other,
+    }
+}
+
+/// A `size`px magnifier in the text colour of `.search-glyph`, drawn rather
+/// than taken from the icon theme so it is the same outline everywhere.
+pub(crate) fn search_glyph(size: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(size)
+        .content_height(size)
+        .valign(gtk::Align::Center)
+        .build();
+    area.add_css_class("search-glyph");
+    area.set_draw_func(|area, cr, width, height| {
+        #[allow(deprecated)] // the GTK 4.8 way to read the CSS colour
+        let color = area.style_context().color();
+        let scale = f64::from(width.min(height)) / 24.0;
+        cr.scale(scale, scale);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.set_line_width(2.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.arc(11.0, 11.0, 7.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        cr.move_to(16.5, 16.5);
+        cr.line_to(20.0, 20.0);
+        let _ = cr.stroke();
+    });
+    area
+}
+
+/// A `size`px check mark in the text colour of its CSS class, drawn so its
+/// weight matches the magnifier whatever the icon theme (Colloid's is a
+/// hairline that read as grey).
+pub(crate) fn check_glyph(size: i32, css_class: &str) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(size)
+        .content_height(size)
+        .valign(gtk::Align::Center)
+        .build();
+    area.add_css_class(css_class);
+    area.set_draw_func(|area, cr, width, height| {
+        #[allow(deprecated)] // the GTK 4.8 way to read the CSS colour
+        let color = area.style_context().color();
+        let scale = f64::from(width.min(height)) / 24.0;
+        cr.scale(scale, scale);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        cr.set_line_width(2.4);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.move_to(5.0, 12.5);
+        cr.line_to(10.0, 17.5);
+        cr.line_to(19.5, 7.0);
+        let _ = cr.stroke();
+    });
+    area
+}
+
+/// A Wi-Fi network's tile: a dot and the `bars` arcs (0 to 3) the signal
+/// reaches, drawn in the tile's colour. Theme icons draw the missing arcs
+/// too, and in Colloid the lit ones barely stand out from them.
+pub(crate) fn wifi_tile(bars: u8, size: i32) -> gtk::Widget {
+    let area = gtk::DrawingArea::builder()
+        .content_width(GLYPH_SIZE)
+        .content_height(GLYPH_SIZE)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    area.set_draw_func(move |area, cr, width, height| {
+        #[allow(deprecated)] // the GTK 4.8 way to read the CSS colour
+        let color = area.style_context().color();
+        let scale = f64::from(width.min(height)) / 24.0;
+        cr.scale(scale, scale);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        let (cx, cy) = (12.0, 19.0);
+        cr.arc(cx, cy, 1.8, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        cr.set_line_width(2.2);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        let quarter = std::f64::consts::FRAC_PI_4;
+        for bar in 1..=bars.min(3) {
+            let radius = 1.0 + 4.5 * f64::from(bar);
+            cr.new_sub_path();
+            cr.arc(cx, cy, radius, -3.0 * quarter, -quarter);
+            let _ = cr.stroke();
+        }
+    });
+    let tile = GtkBox::new(Orientation::Horizontal, 0);
+    tile.add_css_class("row-icon-tile");
+    tile.set_size_request(size, size);
+    tile.set_hexpand(false);
+    tile.set_valign(gtk::Align::Center);
+    tile.append(&area);
+    tile.upcast()
 }
 
 pub fn section_header(title: &str) -> ListBoxRow {
@@ -534,13 +679,98 @@ pub fn secondary_action_row_with_shortcut(
     layout.append(&icon);
     layout.append(&label);
     if let Some(shortcut) = shortcut {
-        let badge = Label::new(Some(shortcut));
-        badge.add_css_class("keycap");
-        badge.set_valign(gtk::Align::Center);
-        layout.append(&badge);
+        layout.append(&keycaps(shortcut, false));
     }
     row.set_child(Some(&layout));
     row
+}
+
+/// The caps a key string is drawn as: one cap per key, as on a keyboard.
+/// "Ctrl+K" is Ctrl and K, "↑ / ↓" is ↑ and ↓, "h/j/k/l, arrows" is five
+/// caps; Enter is drawn as its glyph ↵ and Delete as Del (direction C).
+pub(crate) fn key_caps(keys: &str) -> Vec<&str> {
+    keys.split(", ")
+        .flat_map(|part| part.split(" / "))
+        .flat_map(|part| part.split(' '))
+        .flat_map(|part| split_keys(part, '+'))
+        .flat_map(|part| split_keys(part, '/'))
+        .filter(|cap| !cap.is_empty())
+        .map(|cap| match cap {
+            "Enter" | "Return" => "↵",
+            "Delete" => "Del",
+            other => other,
+        })
+        .collect()
+}
+
+/// Split on `sep`, except where `sep` is itself the key ("Ctrl++", "/").
+fn split_keys(part: &str, sep: char) -> Vec<&str> {
+    if part.len() <= sep.len_utf8() {
+        return vec![part];
+    }
+    let mut caps = Vec::new();
+    let mut rest = part;
+    // The first character is never a separator: it is the key ("+", "/").
+    let skip = |s: &str| s.chars().next().map_or(0, char::len_utf8);
+    while let Some(at) = rest[skip(rest)..].find(sep).map(|i| i + skip(rest)) {
+        caps.push(&rest[..at]);
+        rest = &rest[at + sep.len_utf8()..];
+        if rest.is_empty() {
+            // A trailing separator was the key itself: "Ctrl++".
+            caps.push(&part[part.len() - sep.len_utf8()..]);
+            return caps;
+        }
+    }
+    caps.push(rest);
+    caps
+}
+
+/// A key string drawn as its caps, 4px apart. `primary` gives the accent
+/// fill to the key that runs the view's main action: the first of
+/// comma-separated alternatives ("hjkl, arrows": hjkl), as in the mock.
+pub fn keycaps(keys: &str, primary: bool) -> GtkBox {
+    let caps = GtkBox::new(Orientation::Horizontal, 4);
+    caps.set_valign(gtk::Align::Center);
+    let accented = keys
+        .split(", ")
+        .next()
+        .map_or(0, |first| key_caps(first).len());
+    for (index, cap) in key_caps(keys).into_iter().enumerate() {
+        let label = Label::new(Some(cap));
+        label.add_css_class("keycap");
+        if primary && index < accented {
+            label.add_css_class("primary");
+        }
+        caps.append(&label);
+    }
+    caps.update_property(&[gtk::accessible::Property::Label(keys)]);
+    caps
+}
+
+#[cfg(test)]
+mod key_cap_tests {
+    use super::key_caps;
+
+    #[test]
+    fn a_key_string_becomes_one_cap_per_key() {
+        assert_eq!(key_caps("Ctrl+K"), ["Ctrl", "K"]);
+        assert_eq!(key_caps("Ctrl+Shift+F"), ["Ctrl", "Shift", "F"]);
+        assert_eq!(key_caps("↑ / ↓"), ["↑", "↓"]);
+        assert_eq!(key_caps("PgUp / PgDn"), ["PgUp", "PgDn"]);
+        assert_eq!(key_caps("h/j/k/l, arrows"), ["h", "j", "k", "l", "arrows"]);
+        assert_eq!(key_caps("Enter / Space"), ["↵", "Space"]);
+        assert_eq!(key_caps("Ctrl+Enter"), ["Ctrl", "↵"]);
+        assert_eq!(key_caps("Delete"), ["Del"]);
+        assert_eq!(key_caps("Esc"), ["Esc"]);
+    }
+
+    #[test]
+    fn a_separator_that_is_the_key_stays_a_cap() {
+        assert_eq!(key_caps("Ctrl+,"), ["Ctrl", ","]);
+        assert_eq!(key_caps("Ctrl++"), ["Ctrl", "+"]);
+        assert_eq!(key_caps("Ctrl+/"), ["Ctrl", "/"]);
+        assert_eq!(key_caps("/"), ["/"]);
+    }
 }
 
 #[cfg(test)]

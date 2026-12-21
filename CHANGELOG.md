@@ -9,6 +9,58 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-21
+
+### Changed
+
+- The launcher takes its colours from the GTK theme again, including your
+  `gtk.css` (Stylix writes one): background, text and the accent follow the
+  desktop. The amber of 0.6.0 is gone.
+- Closer to the "direction C" mockups everywhere:
+  - Search: a magnifier before the query; typed results are grouped
+    (Applications, Commands, Windows, …); the selected row shows "Open ↵";
+    the counter reads "33 results". Rows are 52px by default (the
+    comfortable density; compact is still in Preferences). The Open button
+    left the footer: Enter and a click open as before.
+  - Keys are drawn one cap per key ("Ctrl" "K", "↵").
+  - Sub-views: a lower header with a chevron and no line under it. The
+    footer keeps the clock and one status item (the volume under Media and
+    Network, the track under Audio, the connection elsewhere), or says what
+    the view holds: "3 entries" in Clipboard, "503 processes" in System
+    monitor, "Workspace 1" in Window grid. Plain lists no longer show a
+    "Move ↑ ↓" hint.
+  - Dashboard: the clock on the left with the stats beside it, four metric
+    cards with CPU and memory graphs, and control cards with an icon tile
+    and a second line ("eno1, 10.0.0.24"); the media card shows the track's
+    cover.
+  - System monitor: four overview cards (CPU, Memory, Disk, Network), a
+    compact pressure / IO / GPU table, and a red Terminate on the selected
+    process.
+  - Notifications: the count, Do not disturb and Clear all are in the
+    header; the list is grouped Today / Earlier; times read "5 min ago"; a
+    critical one says "Critical, …" in red; app icons from the icon theme.
+  - Audio: device rows with an icon, "Default output" / "Available" and an
+    accent check; mute buttons are tiles; thinner sliders.
+  - Clipboard: the kind filter is in the header, rows say "Text, just now",
+    the preview reads "31 characters, just now" and lost its Copy button
+    (Enter copies).
+  - Window grid: the target region names itself, its key is highlighted, and
+    the status is in the header.
+  - Network: a Wi-Fi glyph that lights as many arcs as the signal reaches,
+    "Connected, 10.0.0.24".
+  - Media: the seek buttons are bare glyphs, the play button is larger.
+  - Preferences: the section's name heads its page, the search is bare text
+    after a magnifier, units go under the setting ("Milliseconds"), text
+    fields share one width and the refresh interval is a "− 1000 +" stepper.
+  - The dashboard's footer hint reads "Move ← → · Open ↵" (Space still
+    activates a card); the window grid's reads "Snap window hjkl arrows".
+
+### Fixed
+
+- The Enter key in the Actions card lost its accent on the selected row.
+- Sliders were drawn 8px thick under some themes.
+- The Preferences sidebar took half the window instead of its 216px.
+
 ## [0.6.0] — 2026-12-20
 
 ### Changed

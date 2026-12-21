@@ -204,7 +204,7 @@ pub fn media_view(snapshot: &MediaSnapshot) -> MediaView {
     player_box.append(&time_row);
 
     // ── Playback controls ────────────────────────────────────────────────────
-    let controls = GtkBox::new(Orientation::Horizontal, 14);
+    let controls = GtkBox::new(Orientation::Horizontal, 24);
     controls.set_halign(gtk::Align::Center);
     controls.set_margin_top(18);
 
@@ -312,7 +312,7 @@ fn media_play_btn(_icon: &str) -> Button {
     btn.add_css_class("media-btn-primary");
     btn.set_tooltip_text(Some("Play or pause"));
     crate::ui::a11y::name(&btn, "Play or pause", None);
-    btn.set_size_request(52, 52);
+    btn.set_size_request(60, 60);
     btn.set_halign(gtk::Align::Center);
     btn.set_valign(gtk::Align::Center);
     btn
@@ -322,32 +322,45 @@ fn media_play_btn(_icon: &str) -> Button {
 /// `http(s)://` is fetched on a background thread (cached by URL so we don't
 /// refetch on every refresh tick). Falls back to the generic audio icon when absent.
 fn update_media_art(view: &MediaView, art_url: Option<&str>) {
-    if view.art_url.borrow().as_deref() == art_url {
+    update_art(&view.art_picture, &view.art_icon, &view.art_url, art_url);
+}
+
+/// Show the cover at `art_url` in `picture`, or `icon` while there is none;
+/// `current` remembers the URL so an unchanged one is not loaded again, and
+/// so a late result for a track that moved on is dropped. The dashboard's
+/// media card shares it.
+pub(crate) fn update_art(
+    picture: &Image,
+    icon: &Image,
+    current: &Rc<RefCell<Option<String>>>,
+    art_url: Option<&str>,
+) {
+    if current.borrow().as_deref() == art_url {
         return; // unchanged — nothing to do
     }
-    *view.art_url.borrow_mut() = art_url.map(str::to_string);
+    *current.borrow_mut() = art_url.map(str::to_string);
 
-    let show_placeholder = |view: &MediaView| {
-        view.art_picture.clear();
-        view.art_picture.set_visible(false);
-        view.art_icon.set_visible(true);
+    let show_placeholder = || {
+        picture.clear();
+        picture.set_visible(false);
+        icon.set_visible(true);
     };
 
     let Some(url) = art_url else {
-        show_placeholder(view);
+        show_placeholder();
         return;
     };
 
     if url.starts_with("file://") {
         let Some(path) = crate::services::media::confine_art_path(url) else {
-            show_placeholder(view);
+            show_placeholder();
             return;
         };
         // Decoded off the main thread; skip the result if the track moved on.
-        let view_picture = view.art_picture.clone();
-        let view_icon = view.art_icon.clone();
+        let view_picture = picture.clone();
+        let view_icon = icon.clone();
         let expected = url.to_string();
-        let art_url = Rc::clone(&view.art_url);
+        let art_url = Rc::clone(current);
         crate::ui::thumbnails::load_file_async(
             path,
             crate::services::media::ART_MAX_BYTES,
@@ -374,17 +387,17 @@ fn update_media_art(view: &MediaView, art_url: Option<&str>) {
     }
 
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        show_placeholder(view);
+        show_placeholder();
         return;
     }
 
     // Remote art: fetch off-thread under a deadline and a size cap (N-7), then
     // deliver bytes back to the UI thread.
     let fetch_url = url.to_string();
-    let picture = view.art_picture.clone();
-    let icon = view.art_icon.clone();
+    let picture = picture.clone();
+    let icon = icon.clone();
     let expected = url.to_string();
-    let art_url = Rc::clone(&view.art_url);
+    let art_url = Rc::clone(current);
     crate::ui::worker::spawn_blocking_then(
         move || {
             ureq::get(&fetch_url)

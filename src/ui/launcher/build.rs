@@ -175,7 +175,15 @@ fn build_chrome() -> LauncherChrome {
     mode_badge.set_visible(false);
     mode_badge.set_valign(gtk::Align::Center);
 
+    // The way back: a chevron and the view's name (direction C).
+    let back_label = Label::new(None);
+    let back_content = GtkBox::new(Orientation::Horizontal, 6);
+    let chevron = gtk::Image::from_icon_name("go-previous-symbolic");
+    chevron.set_pixel_size(16);
+    back_content.append(&chevron);
+    back_content.append(&back_label);
     let back_btn = Button::new();
+    back_btn.set_child(Some(&back_content));
     back_btn.add_css_class("nav-back");
     back_btn.set_valign(gtk::Align::Center);
     back_btn.set_visible(false);
@@ -200,18 +208,26 @@ fn build_chrome() -> LauncherChrome {
     // header (instead of a second title under the back chip).
     let header_status = Label::new(None);
     header_status.add_css_class("meta-text");
-    header_status.set_hexpand(true);
     header_status.set_halign(gtk::Align::End);
     header_status.set_valign(gtk::Align::Center);
     header_status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     header_status.set_visible(false);
 
+    let header_tools = gtk::Stack::new();
+    header_tools.set_hhomogeneous(false);
+    header_tools.set_vhomogeneous(false);
+    header_tools.set_valign(gtk::Align::Center);
+    header_tools.add_named(&GtkBox::new(Orientation::Horizontal, 0), Some("none"));
+    header_tools.set_visible(false);
+
     LauncherChrome {
         mode_badge,
         back_btn,
+        back_label,
         hint_label,
         view_hints,
         header_status,
+        header_tools,
     }
 }
 
@@ -337,8 +353,29 @@ fn assemble_layout(ctx: &LauncherContext) {
     search_shell.set_valign(gtk::Align::Center);
     search_shell.append(&ctx.chrome.back_btn);
     search_shell.append(&ctx.chrome.mode_badge);
+    // The magnifier before the query, with the entry (direction C).
+    let glyph = crate::ui::widgets::search_glyph(20);
+    ctx.entry
+        .bind_property("visible", &glyph, "visible")
+        .sync_create()
+        .build();
+    search_shell.append(&glyph);
     search_shell.append(&ctx.entry);
-    search_shell.append(&ctx.chrome.header_status);
+    // The status and the view's controls share the header's right end.
+    let header_right = GtkBox::new(Orientation::Horizontal, 16);
+    header_right.set_hexpand(true);
+    header_right.set_halign(gtk::Align::End);
+    header_right.set_valign(gtk::Align::Center);
+    ctx.chrome.header_status.set_hexpand(false);
+    header_right.append(&ctx.chrome.header_status);
+    let tools = &ctx.chrome.header_tools;
+    tools.add_named(
+        &ctx.views.notifications_view.header_tools,
+        Some("notifications"),
+    );
+    tools.add_named(&ctx.views.clipboard_view.header_tools, Some("clipboard"));
+    header_right.append(tools);
+    search_shell.append(&header_right);
     // The counter belongs to the root search: its slot shows with the entry,
     // so a render that updates it never puts it in a sub-view's header.
     let counter_slot = GtkBox::new(Orientation::Horizontal, 0);

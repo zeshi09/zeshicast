@@ -339,7 +339,7 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         layout.set_valign(gtk::Align::Center);
 
         let sig = network.signal_percent.unwrap_or(0);
-        layout.append(&crate::ui::icon_slot(&signal_bars(sig as u32)));
+        layout.append(&crate::ui::widgets::wifi_tile(wifi_bars(sig as u32), 32));
 
         let text = GtkBox::new(Orientation::Vertical, 2);
         text.set_hexpand(true);
@@ -487,9 +487,6 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
     row.set_widget_name(&format!("iface:{}", iface.name));
 
     let connected = iface.state.eq_ignore_ascii_case("up") && !iface.ipv4_addresses.is_empty();
-    if connected {
-        row.add_css_class("network-active");
-    }
 
     let layout = GtkBox::new(Orientation::Horizontal, 12);
     layout.set_margin_start(crate::ui::GUTTER);
@@ -498,10 +495,11 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
     layout.set_margin_bottom(8);
     layout.set_valign(gtk::Align::Center);
 
-    let icon = gtk::Image::from_icon_name("network-wired-symbolic");
-    icon.set_pixel_size(16);
-    icon.add_css_class("network-wired-icon");
-    layout.append(&crate::ui::icon_slot(&icon));
+    layout.append(&crate::ui::widgets::row_icon(
+        "network-wired-symbolic",
+        &iface.name,
+        32,
+    ));
 
     let text = GtkBox::new(Orientation::Vertical, 2);
     text.set_hexpand(true);
@@ -516,31 +514,24 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
     let subtitle = Label::new(None);
     subtitle.set_xalign(0.0);
     subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let mut address = None;
+    // "Connected, 10.0.0.24" (direction C): the state and the address on
+    // one line, the check says "connected".
+    subtitle.add_css_class("result-subtitle");
     if connected {
         let ip = iface.ipv4_addresses[0]
             .split('/')
             .next()
             .unwrap_or(&iface.ipv4_addresses[0]);
-        subtitle.set_text("Connected");
-        subtitle.add_css_class("network-status-connected");
-        address = Some(ip.to_string());
+        subtitle.set_text(&format!("Connected, {ip}"));
     } else {
         subtitle.set_text("Disconnected");
-        subtitle.add_css_class("result-subtitle");
     }
 
     text.append(&title);
     text.append(&subtitle);
     layout.append(&text);
 
-    if let Some(address) = address {
-        let ip = Label::new(Some(&address));
-        ip.add_css_class("meta-text");
-        ip.add_css_class("tabular");
-        ip.set_xalign(1.0);
-        ip.set_valign(gtk::Align::Center);
-        layout.append(&ip);
+    if connected {
         layout.append(&connected_check());
     }
 
@@ -549,11 +540,9 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
 }
 
 /// Trailing "connected" mark; accent, no stripe or tint on the row itself.
-fn connected_check() -> gtk::Image {
-    let check = gtk::Image::from_icon_name("object-select-symbolic");
-    check.set_pixel_size(16);
-    check.add_css_class("network-connected-check");
-    check.set_valign(gtk::Align::Center);
+fn connected_check() -> gtk::DrawingArea {
+    let check = crate::ui::widgets::check_glyph(18, "network-connected-check");
+    crate::ui::a11y::name(&check, "Connected", None);
     check
 }
 
@@ -576,29 +565,28 @@ pub fn wifi_enter_hint(network: &WifiNetworkSnapshot) -> &'static str {
     }
 }
 
-fn signal_bars(signal_percent: u32) -> GtkBox {
-    let container = GtkBox::new(Orientation::Horizontal, 2);
-    container.set_valign(gtk::Align::Center);
-    container.set_height_request(14);
-    let filled = ((signal_percent as f64 / 100.0) * 4.0).round() as usize;
-    for (i, &h) in [4i32, 7, 10, 13].iter().enumerate() {
-        let bar = GtkBox::new(Orientation::Vertical, 0);
-        bar.set_width_request(3);
-        bar.set_height_request(h);
-        bar.set_valign(gtk::Align::End);
-        bar.add_css_class(if i < filled {
-            "signal-bar-filled"
-        } else {
-            "signal-bar-empty"
-        });
-        container.append(&bar);
+/// The Wi-Fi glyph for a signal strength, from the icon theme's four.
+/// How many arcs a network's Wi-Fi glyph lights.
+fn wifi_bars(signal_percent: u32) -> u8 {
+    match signal_percent {
+        75.. => 3,
+        50..=74 => 2,
+        25..=49 => 1,
+        _ => 0,
     }
-    container
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wifi_glyph_follows_the_signal() {
+        assert_eq!(wifi_bars(92), 3);
+        assert_eq!(wifi_bars(64), 2);
+        assert_eq!(wifi_bars(41), 1);
+        assert_eq!(wifi_bars(5), 0);
+    }
 
     fn network(active: bool, saved: bool, security: Option<&str>) -> WifiNetworkSnapshot {
         WifiNetworkSnapshot {

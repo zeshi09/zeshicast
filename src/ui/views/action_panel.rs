@@ -39,7 +39,8 @@ pub fn action_panel_view() -> ActionPanelView {
     root.set_margin_top(12);
     root.set_margin_start(16);
 
-    // Header: the filter, with the selected row's name at the end.
+    // Header: only the filter (direction C); the selected row's name stays
+    // in the list behind the card, the title label is kept for its text.
     let header = GtkBox::new(Orientation::Horizontal, 8);
     header.add_css_class("action-panel-header");
     header.set_valign(gtk::Align::Center);
@@ -56,6 +57,7 @@ pub fn action_panel_view() -> ActionPanelView {
     title.set_max_width_chars(18);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title.set_valign(gtk::Align::Center);
+    title.set_visible(false);
 
     let subtitle = Label::new(None);
     subtitle.set_visible(false);
@@ -150,7 +152,23 @@ fn action_row(icon_name: &str, title: &str, shortcut: Option<&str>) -> gtk::List
     layout.set_margin_start(crate::ui::GUTTER);
     layout.set_margin_end(crate::ui::GUTTER);
 
-    layout.append(&super::row_icon(panel_icon_name(icon_name), title, 24));
+    // A bare 16px glyph in a 20px slot, no tile: the card is a menu.
+    let glyph = panel_icon_name(icon_name);
+    let theme_has = |name: &str| {
+        gtk::gdk::Display::default()
+            .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name))
+    };
+    if crate::ui::widgets::row_icon_kind(glyph, theme_has) == crate::ui::widgets::RowIconKind::Glyph
+    {
+        let image = gtk::Image::from_icon_name(glyph);
+        image.set_pixel_size(16);
+        image.set_size_request(20, 20);
+        image.add_css_class("action-row-glyph");
+        image.set_valign(gtk::Align::Center);
+        layout.append(&image);
+    } else {
+        layout.append(&super::row_icon(glyph, title, 20));
+    }
 
     let label = Label::new(Some(title));
     label.add_css_class("result-title");
@@ -161,15 +179,10 @@ fn action_row(icon_name: &str, title: &str, shortcut: Option<&str>) -> gtk::List
     layout.append(&label);
 
     if let Some(shortcut) = shortcut {
-        let keycap = Label::new(Some(shortcut));
-        keycap.add_css_class("keycap");
-        // The primary action's key is the amber one, as in the footer.
-        if shortcut == "Enter" {
-            keycap.add_css_class("primary");
-        }
-        keycap.set_halign(gtk::Align::End);
-        keycap.set_valign(gtk::Align::Center);
-        layout.append(&keycap);
+        // The primary action's key is the accent one, as in the footer.
+        let keycaps = crate::ui::keycaps(shortcut, shortcut == "Enter");
+        keycaps.set_halign(gtk::Align::End);
+        layout.append(&keycaps);
     }
     row.set_child(Some(&layout));
     row

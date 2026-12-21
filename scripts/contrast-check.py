@@ -141,10 +141,13 @@ def measure_surfaces(theme_dir: Path, theme: str):
 
     bg = common(dashboard)
     selected = common(search, exclude={bg})
-    # The accent is read from the selected row's 3px leading stripe: it is
-    # the one place the accent is guaranteed to be painted (views keep data
-    # neutral, so a view's most common non-grey colour is not reliable).
-    accent = stripe_accent(search) or common(clipboard, exclude={bg, selected})
+    # The accent comes from the GTK theme, so it is measured where it is
+    # guaranteed to be painted: the selected row's "Open ↵" keycap is the
+    # accent fill
+    # (@accent_bg_color) with @accent_fg_color text on it, and the focused
+    # dashboard card's label is the accent as text (@accent_color).
+    accent, on_accent = keycap_accent(search)
+    accent_text = label_accent(dashboard, bg) or accent
 
     # The clock is painted alpha 0.95 over the window foreground; undo the
     # alpha to recover the theme foreground (what every text alpha is based on).
@@ -157,27 +160,58 @@ def measure_surfaces(theme_dir: Path, theme: str):
     fg = tuple(min(255, max(0, round((measured_fg[i] - 0.05 * bg[i]) / 0.95))) for i in range(3))
     if contrast(fg, bg) < contrast(measured_fg, bg) + 0.5:
         fg = measured_fg  # no clock found; fall back to the measured extreme
-    return {"bg": bg, "selected": selected, "accent": accent, "fg": fg, "measured_fg": measured_fg}
+    return {"bg": bg, "selected": selected, "accent": accent, "on_accent": on_accent,
+            "accent_text": accent_text, "fg": fg, "measured_fg": measured_fg}
 
 
-def stripe_accent(img):
-    """The most common saturated colour in the frame's leftmost columns."""
+def saturated(c, floor=40):
+    return max(c) - min(c) > floor
+
+
+def keycap_accent(img):
+    """The accent fill and the text on it, from the Enter keycap of the
+    selected row's "Open ↵" (frame x 1100-1240, y 230-282, right of the app
+    icon).
+
+    The fill is the most common saturated colour there; the text is the pixel
+    inside the keycap that differs most from that fill.
+    """
     width, height, bpp, rows = img
     counts = Counter()
-    for y in range(160, min(840, height)):
-        row = rows[y]
-        for x in range(340, min(362, width)):
-            i = x * bpp
-            c = (row[i], row[i + 1], row[i + 2])
-            if max(c) - min(c) > 40:
+    where = []
+    for y in range(230, min(282, height)):
+        for x in range(1100, min(1240, width)):
+            c = pixel(img, x, y)
+            if saturated(c):
                 counts[c] += 1
-    return counts.most_common(1)[0][0] if counts else None
+                where.append((x, y, c))
+    if not counts:
+        raise SystemExit("contrast-check: no accent keycap found on the selected search row")
+    fill = counts.most_common(1)[0][0]
+    xs = [x for x, _, c in where if c == fill]
+    ys = [y for _, y, c in where if c == fill]
+    inside = [pixel(img, x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
+    text = max(inside, key=lambda c: contrast(c, fill))
+    return fill, text
+
+
+def label_accent(img, bg):
+    """The accent as text: the most saturated, highest-contrast pixel of the
+    focused dashboard card's label (window x 20-440, y 250-300)."""
+    width, height, _, _ = img
+    best = None
+    for y in range(370, min(420, height)):
+        for x in range(370, min(790, width)):
+            c = pixel(img, x, y)
+            if saturated(c) and (best is None or contrast(c, bg) > contrast(best, bg)):
+                best = c
+    return best
 
 
 def parse_style_rs(style_rs: Path):
     """Theme-dependent constants from src/ui/style.rs.
 
-    Returns (accents, alphas, on_accent), each keyed by theme. Alphas hold the
+    Returns (accents, alphas), each keyed by theme. Alphas hold the
     fg_secondary / fg_tertiary values; the constants are [dark, light] arrays.
     """
     text = style_rs.read_text() if style_rs.exists() else ""
@@ -197,7 +231,6 @@ def parse_style_rs(style_rs: Path):
 
     sec = pair("FG_SECONDARY_ALPHA", ("0.62", "0.62"))
     ter = pair("FG_TERTIARY_ALPHA", ("0.50", "0.50"))
-    acc = pair("ON_ACCENT", ("#FFFFFF", "#FFFFFF"))
     tro = pair("TROUGH_ALPHA", ("0.40", "0.58"))
     fil = pair("FILL_ALPHA", ("0.045", "0.055"))
     alphas = {
@@ -206,15 +239,7 @@ def parse_style_rs(style_rs: Path):
         "light": {"fg_secondary": float(sec[1]), "fg_tertiary": float(ter[1]),
                   "slider_trough": float(tro[1]), "surface_fill": float(fil[1])},
     }
-    on_accent = {"dark": hex_rgb(acc[0]), "light": hex_rgb(acc[1])}
-    # Direction C: the accent fill and the accent as text are style.rs
-    # constants, no longer measured from a selection stripe.
-    fill = pair("ACCENT", ("#F5A524", "#D98200"))
-    text_ = pair("ACCENT_TEXT", ("#F5A524", "#8A4F00"))
-    for i, theme in enumerate(("dark", "light")):
-        accents[theme]["accent"] = hex_rgb(fill[i])
-        accents[theme]["accent_text"] = hex_rgb(text_[i])
-    return accents, alphas, on_accent
+    return accents, alphas
 
 
 def parse_css(css: Path, theme_alphas: dict[str, float]):
@@ -318,9 +343,9 @@ def component_pairs(css: Path, alphas: dict[str, float]):
     # Text on a tinted fill of its own: (name, text selector, fill selector, surface).
     for name, text_sel, fill_sel, surface in (
         ("keycap text", ".keycap", ".keycap", "base"),
-        ("keycap text on a selected row", ".keycap", ".result-row:selected .keycap", "selected"),
+        ("keycap text on a selected row", ".keycap", ".result-row:selected .keycap:not(.primary)", "selected"),
         ("stat chip key", ".stat-chip .metric-label", ".stat-chip", "base"),
-        ("stat chip value", ".stat-chip label", ".stat-chip", "base"),
+        ("stat chip value", ".stat-chip label.stat-chip-value", ".stat-chip", "base"),
         ("OSD +N badge", ".osd-notification-badge", ".osd-notification-badge", "base"),
     ):
         text = fg_alpha(declaration(rules, text_sel, "color"), alphas)
@@ -349,7 +374,7 @@ def main() -> int:
     if not css.exists():
         print(f"contrast-check: CSS not found: {css}", file=sys.stderr)
         return 2
-    accents_by_theme, theme_alphas, on_accent = parse_style_rs(Path(args.style_rs))
+    accents_by_theme, theme_alphas = parse_style_rs(Path(args.style_rs))
     accents = accents_by_theme
 
     failures = 0
@@ -363,7 +388,7 @@ def main() -> int:
         alphas, accent_text, semantic, white_lines = parse_css(css, theme_alphas[theme])
         s = measure_surfaces(theme_dir, theme)
         bg, selected, fg = s["bg"], s["selected"], s["fg"]
-        accent = accents[theme]["accent"]
+        accent, on_accent = s["accent"], s["on_accent"]
         card = over(fg, bg, theme_alphas[theme]["surface_fill"])
         surfaces = {"base": bg, "selected": selected, "card": card}
         print(f"\n{theme}: bg={bg} selected={selected} accent={accent} fg={fg}  ({theme_dir})")
@@ -377,7 +402,7 @@ def main() -> int:
                 name += f" (+{len(sources) - 1})"
             rows.append((name, lambda surf, a=alpha, f=fg: over(f, surf, a), sources))
         for source in accent_text:
-            colour = accents[theme]["accent_text"]
+            colour = s["accent_text"]
             rows.append((f"accent text ({source})", lambda surf, c=colour: c, [source]))
         for token in sorted(semantic):
             colour = accents[theme][token]
@@ -408,7 +433,7 @@ def main() -> int:
             print(f"{name:<44} {value:>7.2f} {'':>9} {'':>7}  {'ok' if ok else 'FAIL'} (min {minimum})")
 
         # Text on an accent fill (@on_accent) is measured against the accent itself.
-        value = contrast(on_accent[theme], accent)
+        value = contrast(on_accent, accent)
         ok = value >= args.min
         if not ok:
             failures += 1

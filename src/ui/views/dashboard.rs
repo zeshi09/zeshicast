@@ -30,10 +30,16 @@ pub struct DashboardView {
     pub workspace: StatChip,
     pub load: Label,
     pub load_sub: Label,
+    /// "8 cores", at the end of the CPU card's heading.
+    pub load_detail: Label,
     pub memory: Label,
     pub memory_sub: Label,
+    /// "of 62.7 GiB".
+    pub memory_detail: Label,
     pub disk: Label,
     pub disk_sub: Label,
+    /// "255 of 468 GiB".
+    pub disk_detail: Label,
     pub thermal: Label,
     pub network: Label,
     pub network_sub: Label,
@@ -47,6 +53,12 @@ pub struct DashboardView {
     pub media: Label,
     pub media_sub: Label,
     pub media_detail: Label,
+    /// The media card's glyph, hidden while the track's cover is shown.
+    pub media_icon: gtk::Image,
+    /// The track's cover on the media card's tile.
+    pub media_art: gtk::Image,
+    /// The cover's URL, so an unchanged one is not loaded again.
+    media_art_url: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     pub notifications: Label,
     pub load_bar: ProgressBar,
     pub memory_bar: ProgressBar,
@@ -125,12 +137,16 @@ impl StatChip {
     }
 }
 
-/// The key and value labels a chip holds (also the power-profile button's child).
+/// The key and value labels a chip holds (also the power-profile button's
+/// child): the quiet key above the value (direction C).
 fn stat_chip_content(key: &str) -> (GtkBox, Label) {
-    let root = GtkBox::new(Orientation::Horizontal, 6);
+    let root = GtkBox::new(Orientation::Vertical, 2);
     let key = Label::new(Some(key));
     key.add_css_class("metric-label");
+    key.set_xalign(0.0);
     let value = Label::new(None);
+    value.add_css_class("stat-chip-value");
+    value.set_xalign(0.0);
     root.append(&key);
     root.append(&value);
     (root, value)
@@ -159,9 +175,11 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     root.set_vexpand(true);
     scroll.set_child(Some(&root));
 
-    // ── Clock & date (full width, stacked) ───────────────────────────────────
+    // ── Clock & date on the left, the stat chips on the right ────────────────
+    let top = GtkBox::new(Orientation::Horizontal, 12);
+    top.set_margin_bottom(32);
     let clock_block = GtkBox::new(Orientation::Vertical, 2);
-    clock_block.set_margin_bottom(12);
+    clock_block.set_hexpand(true);
 
     let clock = Label::new(None);
     clock.add_css_class("dashboard-clock");
@@ -173,7 +191,8 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
 
     clock_block.append(&clock);
     clock_block.append(&date);
-    root.append(&clock_block);
+    top.append(&clock_block);
+    root.append(&top);
 
     // The clock; the colon stays put (a blinking one was decoration). The
     // 1 s tick lives only while the dashboard is mapped on screen (R4.7):
@@ -182,14 +201,15 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     clock_tick();
 
     // ── Stat chips row ───────────────────────────────────────────────────────
-    let stats_row = GtkBox::new(Orientation::Horizontal, 6);
-    stats_row.set_margin_bottom(14);
+    let stats_row = GtkBox::new(Orientation::Horizontal, 8);
+    stats_row.set_valign(gtk::Align::End);
+    stats_row.set_halign(gtk::Align::End);
 
     let uptime = StatChip::new("Uptime");
     let battery = StatChip::new("Battery");
     battery.set_visible(false);
     let (power_profile, power_profile_value) = power_profile_chip();
-    let processes = StatChip::new("Procs");
+    let processes = StatChip::new("Processes");
     let workspace = StatChip::new("Workspace");
     workspace.set_visible(false);
     uptime.append_to(&stats_row);
@@ -197,21 +217,33 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     stats_row.append(&power_profile);
     processes.append_to(&stats_row);
     workspace.append_to(&stats_row);
-    root.append(&stats_row);
+    top.append(&stats_row);
 
-    // ── Metric 2×2 grid ──────────────────────────────────────────────────────
-    let (load_card, load, load_sub, load_bar) = dashboard_metric_card("CPU");
-    let (memory_card, memory, memory_sub, memory_bar) = dashboard_metric_card("Memory");
-    let (disk_card, disk, disk_sub, disk_bar) = dashboard_metric_card("Disk");
+    // ── Four metric cards in one row ─────────────────────────────────────────
+    let (load_card, load, load_sub, load_bar, load_detail) = dashboard_metric_card("CPU");
+    let (memory_card, memory, memory_sub, memory_bar, memory_detail) =
+        dashboard_metric_card("Memory");
+    let (disk_card, disk, disk_sub, disk_bar, disk_detail) = dashboard_metric_card("Disk");
 
-    let (thermal_card, thermal, thermal_unit, thermal_bar) = dashboard_metric_card("Temp");
+    let (thermal_card, thermal, thermal_unit, thermal_bar, thermal_detail) =
+        dashboard_metric_card("Temperature");
     thermal_unit.set_text("°C");
+    thermal_detail.set_text("CPU");
 
-    // Sparklines are kept for data continuity but not shown on dashboard cards
-    // (the mockup shows a single thin progress bar per metric).
+    // CPU and memory draw their history (the CPU's in the accent when the card
+    // is focused); disk and temperature are levels, so they keep the bar.
     let load_graph = metric_graph();
     let memory_graph = metric_graph();
     let disk_graph = metric_graph();
+    for (card, bar, graph) in [
+        (&load_card, &load_bar, &load_graph),
+        (&memory_card, &memory_bar, &memory_graph),
+    ] {
+        bar.set_visible(false);
+        graph.area.set_size_request(-1, 48);
+        card.append(&graph.area);
+        card.add_css_class("graph-card");
+    }
 
     root.append(&metric_grid([
         &load_card,
@@ -221,7 +253,8 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
     ]));
 
     // ── 3-column control cards ───────────────────────────────────────────────
-    let control_row = GtkBox::new(Orientation::Horizontal, 7);
+    let control_row = GtkBox::new(Orientation::Horizontal, 12);
+    control_row.set_vexpand(false);
     control_row.set_hexpand(true);
     // Equal-width cards however long each card's text is.
     control_row.set_homogeneous(true);
@@ -230,8 +263,16 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
         dashboard_control_card("Network", network_card_icon(None));
     let (audio_card, audio, audio_row, _) =
         dashboard_control_card("Audio", "audio-volume-high-symbolic");
-    let (media_card, media, media_row, _) =
+    let (media_card, media, media_row, media_icon) =
         dashboard_control_card("Media", "media-playback-start-symbolic");
+    // Direction C: the track's cover fills the tile when the player has one.
+    let media_art = gtk::Image::new();
+    media_art.set_pixel_size(36);
+    media_art.set_visible(false);
+    if let Some(tile) = media_icon.parent().and_downcast::<GtkBox>() {
+        tile.set_overflow(gtk::Overflow::Hidden);
+        tile.append(&media_art);
+    }
     // Keep notifications_card for struct compat (hidden)
     let (notifications_card, notifications, notify_row, _) =
         dashboard_control_card("Notifications", "preferences-system-notifications-symbolic");
@@ -309,10 +350,13 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
         workspace,
         load,
         load_sub,
+        load_detail,
         memory,
         memory_sub,
+        memory_detail,
         disk,
         disk_sub,
+        disk_detail,
         thermal,
         network,
         network_sub,
@@ -324,6 +368,9 @@ pub fn dashboard_view(snapshot: &SystemSnapshot) -> DashboardView {
         media,
         media_sub,
         media_detail,
+        media_icon,
+        media_art,
+        media_art_url: std::rc::Rc::new(std::cell::RefCell::new(None)),
         notifications,
         load_bar,
         memory_bar,
@@ -408,19 +455,19 @@ fn tick_clock_while_mapped(outer: &GtkBox, clock_tick: Rc<dyn Fn()>) {
     });
 }
 
-/// The 2×2 grid of the CPU, memory, disk and temperature cards.
+/// The CPU, memory, disk and temperature cards, one row of equal columns.
 fn metric_grid(cards: [&GtkBox; 4]) -> Grid {
-    let [load_card, memory_card, disk_card, thermal_card] = cards;
     let metric_grid = Grid::new();
-    metric_grid.set_column_spacing(7);
-    metric_grid.set_row_spacing(7);
+    metric_grid.set_column_spacing(12);
     metric_grid.set_column_homogeneous(true);
     metric_grid.set_hexpand(true);
-    metric_grid.set_margin_bottom(8);
-    metric_grid.attach(load_card, 0, 0, 1, 1);
-    metric_grid.attach(memory_card, 1, 0, 1, 1);
-    metric_grid.attach(disk_card, 0, 1, 1, 1);
-    metric_grid.attach(thermal_card, 1, 1, 1, 1);
+    // The figure row's vexpand centres it in its card; it must not stretch
+    // the cards to the window's height.
+    metric_grid.set_vexpand(false);
+    metric_grid.set_margin_bottom(12);
+    for (col, card) in cards.into_iter().enumerate() {
+        metric_grid.attach(card, col as i32, 0, 1, 1);
+    }
     metric_grid
 }
 
@@ -435,21 +482,33 @@ fn power_profile_chip() -> (Button, Label) {
     (power_profile, value)
 }
 
-/// A CPU/memory/disk/temperature card: a quiet title, the figure with its unit
-/// on the figure's baseline, and a thin bar. Returns the card, the figure, the
-/// unit and the bar.
-fn dashboard_metric_card(title: &str) -> (GtkBox, Label, Label, ProgressBar) {
+/// A CPU/memory/disk/temperature card: a quiet title with a detail at its end
+/// ("8 cores"), the figure with its unit on the figure's baseline, and a thin
+/// bar. Returns the card, the figure, the unit, the bar and the detail.
+fn dashboard_metric_card(title: &str) -> (GtkBox, Label, Label, ProgressBar, Label) {
     let card = GtkBox::new(Orientation::Vertical, 6);
     card.add_css_class("metric-card");
     card.set_hexpand(true);
+    card.set_size_request(-1, 184);
 
+    let heading = GtkBox::new(Orientation::Horizontal, 8);
     let title_label = Label::new(Some(title));
     title_label.add_css_class("metric-label");
     title_label.set_xalign(0.0);
-    card.append(&title_label);
+    title_label.set_hexpand(true);
+    let detail = Label::new(None);
+    detail.add_css_class("metric-detail");
+    detail.set_xalign(1.0);
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    heading.append(&title_label);
+    heading.append(&detail);
+    card.append(&heading);
 
-    // Figure and unit share one text baseline, whatever their sizes.
+    // Figure and unit share one text baseline, whatever their sizes; the row
+    // takes the card's spare height, so the figure sits mid-card.
     let value_row = GtkBox::new(Orientation::Horizontal, 4);
+    value_row.set_vexpand(true);
+    value_row.set_valign(gtk::Align::Center);
     let value_label = Label::new(Some("—"));
     value_label.add_css_class("metric-value");
     value_label.set_xalign(0.0);
@@ -466,54 +525,73 @@ fn dashboard_metric_card(title: &str) -> (GtkBox, Label, Label, ProgressBar) {
     let bar = ProgressBar::new();
     bar.add_css_class("dashboard-metric-bar");
     card.append(&bar);
-    (card, value_label, unit_label, bar)
+    (card, value_label, unit_label, bar, detail)
 }
 
-/// A network/audio/media card: its glyph inline with the heading (no tile), then
-/// the value and an actions row. Returns the card, the value, the row and the glyph.
+/// A network/audio/media card: the glyph on a 36px tile, then the value over
+/// a muted line (direction C: no heading, the glyph says what it is).
+/// Returns the card, the value, the text column (for the sub line) and the
+/// glyph.
 fn dashboard_control_card(title: &str, icon_name: &str) -> (GtkBox, Label, GtkBox, gtk::Image) {
-    let card = GtkBox::new(Orientation::Vertical, 6);
+    let card = GtkBox::new(Orientation::Horizontal, 12);
     card.add_css_class("control-card");
     card.set_hexpand(true);
+    card.set_size_request(-1, 76);
+    crate::ui::a11y::name(&card, title, None);
 
-    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let tile = GtkBox::new(Orientation::Horizontal, 0);
+    tile.add_css_class("control-card-tile");
+    tile.set_size_request(36, 36);
+    tile.set_hexpand(false);
+    tile.set_valign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(icon_name);
     icon.set_pixel_size(16);
+    icon.set_hexpand(true);
+    icon.set_halign(gtk::Align::Center);
     icon.add_css_class("card-heading-icon");
-    let heading = Label::new(Some(title));
-    heading.add_css_class("control-card-heading");
-    heading.set_xalign(0.0);
-    heading.set_hexpand(true);
-    header.append(&icon);
-    header.append(&heading);
-    card.append(&header);
+    tile.append(&icon);
+    card.append(&tile);
 
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_valign(gtk::Align::Center);
+    text.set_hexpand(true);
     let value = Label::new(None);
     value.add_css_class("control-card-value");
     value.set_xalign(0.0);
     value.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    card.append(&value);
-
-    let actions = GtkBox::new(Orientation::Horizontal, 8);
-    actions.add_css_class("control-card-actions");
-    card.append(&actions);
-    (card, value, actions, icon)
+    text.append(&value);
+    card.append(&text);
+    (card, value, text, icon)
 }
 
-/// The muted line under a control card's value: a detail that gives way to
-/// ellipsis, and a second one that keeps its width at the right edge.
-fn card_sub_pair(row: &GtkBox) -> (Label, Label) {
+/// The muted line under a control card's value: one label that ellipsizes
+/// ("eno1, 10.0.0.24"), and the detail label it used to share the line with,
+/// kept hidden: [`set_card_sub`] joins the two.
+fn card_sub_pair(text: &GtkBox) -> (Label, Label) {
     let label = Label::new(None);
     label.add_css_class("result-subtitle");
     label.set_xalign(0.0);
-    label.set_hexpand(true);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    row.append(&label);
+    text.append(&label);
     let detail = Label::new(None);
-    detail.add_css_class("result-subtitle");
-    detail.set_xalign(1.0);
-    row.append(&detail);
+    detail.set_visible(false);
+    text.append(&detail);
     (label, detail)
+}
+
+/// A control card's sub line: the parts that say something, comma-joined.
+fn card_sub_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn set_card_sub(sub: &Label, detail: &Label, parts: &[&str]) {
+    sub.set_text(&card_sub_text(parts));
+    detail.set_text("");
 }
 
 /// A card's action button: kept for keyboard and IPC use, not shown.
@@ -559,17 +637,17 @@ fn dashboard_nav(
             "Open system monitor",
             open_system,
         ),
-        (2, 0, disk_card, "Disk", "Open system monitor", open_system),
+        (1, 2, disk_card, "Disk", "Open system monitor", open_system),
         (
-            2,
             1,
+            3,
             thermal_card,
             "Temperature",
             "Open system monitor",
             open_system,
         ),
         (
-            3,
+            2,
             0,
             network_card,
             "Network",
@@ -577,17 +655,17 @@ fn dashboard_nav(
             open_network,
         ),
         (
-            3,
+            2,
             1,
             audio_card,
             "Audio",
             "Open the audio mixer",
             open_audio,
         ),
-        (3, 2, media_card, "Media", "Open media controls", open_media),
+        (2, 2, media_card, "Media", "Open media controls", open_media),
     ];
-    // R2.10: 2-D arrow navigation. Row 0 is the switchable stat chips, rows
-    // 1-2 the 2x2 metric grid, row 3 the control cards. Cards activate their
+    // R2.10: 2-D arrow navigation. Row 0 is the switchable stat chips, row 1
+    // the four metric cards, row 2 the control cards. Cards activate their
     // hidden action button; the power-profile chip activates on its own click.
     let nav = Rc::new(RefCell::new(DashboardNav::default()));
     let mut targets: Vec<DashboardTarget> = Vec::new();
@@ -673,6 +751,12 @@ pub fn set_dashboard_snapshot(view: &DashboardView, snapshot: &SystemSnapshot) {
         .unwrap_or_else(|| "—".to_string());
     view.load.set_text(&load_val);
     view.load_sub.set_text("%");
+    view.load_detail.set_text(
+        &snapshot
+            .cpu_count
+            .map(|n| format!("{n} cores"))
+            .unwrap_or_default(),
+    );
     set_bar_level(&view.load_bar, load_fraction);
     push_metric_graph(&view.load_graph, load_fraction);
 
@@ -686,12 +770,13 @@ pub fn set_dashboard_snapshot(view: &DashboardView, snapshot: &SystemSnapshot) {
         .map(|k| format!("{:.1}", k as f64 / 1024.0 / 1024.0))
         .unwrap_or_else(|| "—".to_string());
     view.memory.set_text(&mem_gb);
+    view.memory_sub.set_text("GiB");
     // Used memory alone does not say whether it is a lot.
-    view.memory_sub.set_text(
+    view.memory_detail.set_text(
         &snapshot
             .memory_total_kib
-            .map(|total| format!("GiB of {:.1}", total as f64 / 1024.0 / 1024.0))
-            .unwrap_or_else(|| "GiB".to_string()),
+            .map(|total| format!("of {:.1} GiB", total as f64 / 1024.0 / 1024.0))
+            .unwrap_or_default(),
     );
     set_bar_level(&view.memory_bar, memory_fraction);
     push_metric_graph(&view.memory_graph, memory_fraction);
@@ -707,6 +792,16 @@ pub fn set_dashboard_snapshot(view: &DashboardView, snapshot: &SystemSnapshot) {
         .unwrap_or_else(|| "—".to_string());
     view.disk.set_text(&disk_pct);
     view.disk_sub.set_text("%");
+    view.disk_detail.set_text(
+        &snapshot
+            .disk_used_kib
+            .zip(snapshot.disk_total_kib)
+            .map(|(used, total)| {
+                let gib = |kib: u64| (kib as f64 / 1024.0 / 1024.0).round() as u64;
+                format!("{} of {} GiB", gib(used), gib(total))
+            })
+            .unwrap_or_default(),
+    );
     set_bar_level(&view.disk_bar, disk_fraction);
     push_metric_graph(&view.disk_graph, disk_fraction);
 
@@ -763,8 +858,7 @@ pub fn set_dashboard_network_snapshot(view: &DashboardView, snapshot: &NetworkSn
 
     let Some(interface) = selected else {
         view.network.set_text("Disconnected");
-        view.network_sub.set_text("");
-        view.network_detail.set_text("");
+        set_card_sub(&view.network_sub, &view.network_detail, &[]);
         view.network_icon
             .set_icon_name(Some(network_card_icon(None)));
         return;
@@ -783,8 +877,13 @@ pub fn set_dashboard_network_snapshot(view: &DashboardView, snapshot: &NetworkSn
         .or_else(|| interface.ipv6_addresses.first())
         .map(String::as_str)
         .unwrap_or("");
-    view.network_sub.set_text(&interface.name);
-    view.network_detail.set_text(address);
+    // The prefix length says nothing at a glance: "10.0.0.24", not "/24".
+    let address = address.split('/').next().unwrap_or(address);
+    set_card_sub(
+        &view.network_sub,
+        &view.network_detail,
+        &[&interface.name, address],
+    );
     view.network_icon
         .set_icon_name(Some(network_card_icon(Some(interface.is_wireless))));
 }
@@ -817,44 +916,43 @@ pub fn set_dashboard_audio_snapshot(view: &DashboardView, snapshot: &AudioSnapsh
         };
         view.audio.set_text(&status);
         // The card ellipsizes a long device name itself.
-        view.audio_sub
-            .set_text(output.name.as_deref().unwrap_or("Built-in output"));
-        view.audio_detail.set_text(
-            &snapshot
-                .input
-                .as_ref()
-                .map(|i| format!("mic {}%", i.volume_percent))
-                .unwrap_or_default(),
+        let mic = snapshot
+            .input
+            .as_ref()
+            .map(|i| format!("mic {}%", i.volume_percent))
+            .unwrap_or_default();
+        set_card_sub(
+            &view.audio_sub,
+            &view.audio_detail,
+            &[output.name.as_deref().unwrap_or("Built-in output"), &mic],
         );
     } else {
         view.audio.set_text("No device");
-        view.audio_sub.set_text("");
-        view.audio_detail.set_text("");
+        set_card_sub(&view.audio_sub, &view.audio_detail, &[]);
     }
 }
 
 pub fn set_dashboard_media_snapshot(view: &DashboardView, snapshot: &MediaSnapshot) {
+    let art = snapshot
+        .is_active()
+        .then_some(snapshot.art_url.as_deref())
+        .flatten();
+    super::media::update_art(&view.media_art, &view.media_icon, &view.media_art_url, art);
     if !snapshot.is_active() {
         view.media.set_text("No player");
-        view.media_sub.set_text("");
-        view.media_detail.set_text("");
+        set_card_sub(&view.media_sub, &view.media_detail, &[]);
         return;
     }
 
-    // Value = track title; the sub line holds the artist, the player at the right.
+    // Value = track title; the sub line is the artist, or the player without one.
     let title = snapshot.title.as_deref().unwrap_or("Unknown track");
     view.media.set_text(title);
     let player = snapshot.player.as_deref().unwrap_or("MPRIS");
-    match snapshot.artist.as_deref() {
-        Some(artist) if !artist.is_empty() => {
-            view.media_sub.set_text(artist);
-            view.media_detail.set_text(player);
-        }
-        _ => {
-            view.media_sub.set_text(player);
-            view.media_detail.set_text("");
-        }
-    }
+    let by = match snapshot.artist.as_deref() {
+        Some(artist) if !artist.is_empty() => artist,
+        _ => player,
+    };
+    set_card_sub(&view.media_sub, &view.media_detail, &[by]);
 }
 
 pub fn set_dashboard_notification_snapshot(view: &DashboardView, snapshot: &NotificationSnapshot) {
@@ -1036,16 +1134,17 @@ pub fn activate_focused_dashboard_card(view: &DashboardView) {
 mod tests {
     use super::*;
 
+    /// The power chip, four metric cards in a row, three control cards.
     fn dashboard_positions() -> Vec<(usize, usize)> {
         vec![
             (0, 0),
             (1, 0),
             (1, 1),
+            (1, 2),
+            (1, 3),
             (2, 0),
             (2, 1),
-            (3, 0),
-            (3, 1),
-            (3, 2),
+            (2, 2),
         ]
     }
 
@@ -1053,16 +1152,33 @@ mod tests {
     fn dashboard_grid_moves_in_two_dimensions_without_wrapping() {
         let positions = dashboard_positions();
         assert_eq!(dashboard_grid_step(&positions, 1, 1, 0), 2);
-        assert_eq!(dashboard_grid_step(&positions, 2, 1, 0), 2);
-        assert_eq!(dashboard_grid_step(&positions, 1, 0, 1), 3);
-        assert_eq!(dashboard_grid_step(&positions, 3, 0, 1), 5);
-        assert_eq!(dashboard_grid_step(&positions, 3, 1, 0), 4);
-        assert_eq!(dashboard_grid_step(&positions, 4, 0, 1), 6);
+        assert_eq!(
+            dashboard_grid_step(&positions, 4, 1, 0),
+            4,
+            "no wrap at the row end"
+        );
+        assert_eq!(dashboard_grid_step(&positions, 1, 0, 1), 5);
+        assert_eq!(dashboard_grid_step(&positions, 3, 0, 1), 7);
+        assert_eq!(
+            dashboard_grid_step(&positions, 4, 0, 1),
+            7,
+            "temperature goes down to the nearest card, media"
+        );
         assert_eq!(dashboard_grid_step(&positions, 7, 1, 0), 7);
         assert_eq!(dashboard_grid_step(&positions, 7, 0, 1), 7);
-        assert_eq!(dashboard_grid_step(&positions, 7, 0, -1), 4);
-        assert_eq!(dashboard_grid_step(&positions, 6, 0, -1), 4);
+        assert_eq!(dashboard_grid_step(&positions, 7, 0, -1), 3);
+        assert_eq!(dashboard_grid_step(&positions, 6, 0, -1), 2);
         assert_eq!(dashboard_grid_step(&positions, 0, 0, 1), 1);
+    }
+
+    #[test]
+    fn a_control_card_sub_line_joins_what_it_has() {
+        assert_eq!(card_sub_text(&["eno1", "10.0.0.24"]), "eno1, 10.0.0.24");
+        assert_eq!(
+            card_sub_text(&["Built-in speakers", ""]),
+            "Built-in speakers"
+        );
+        assert_eq!(card_sub_text(&[]), "");
     }
 
     #[test]

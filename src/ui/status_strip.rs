@@ -2,7 +2,7 @@ use chrono::Local;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Label, Orientation};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -21,11 +21,34 @@ pub struct StatusStrip {
     audio: Chip,
     media: Chip,
     layout: Chip,
-    /// The network, battery, audio, media and layout chips, hidden together
-    /// in a sub-view (`set_compact`).
-    chips: GtkBox,
+    /// What the current view's list holds or where it acts, in place of the
+    /// chips (see `set_footer_context`).
+    context: Label,
     /// The chips enabled through the `status_items` preference.
     items: Rc<RefCell<HashSet<String>>>,
+    /// In a sub-view the footer keeps the clock and one chip (`set_compact`):
+    /// `Some(own)`, where `own` is the chip the view itself is about.
+    compact: Rc<Cell<Option<Option<&'static str>>>>,
+}
+
+/// The chips a sub-view's footer may keep, most telling first, for the
+/// chip the view is about (direction C mocks): the volume under the player
+/// and the networks, the track under the volume, the connection elsewhere.
+fn compact_order(own: Option<&str>) -> [&'static str; 3] {
+    match own {
+        Some("media" | "network") => ["audio", "media", "network"],
+        Some("audio") => ["media", "network", "audio"],
+        _ => ["network", "media", "audio"],
+    }
+}
+
+/// The one chip a sub-view's footer keeps: the first of [`compact_order`]
+/// that has something to show, skipping the one the view is about (Audio
+/// does not repeat the volume it shows in large).
+fn compact_chip<'a>(shown: impl Fn(&str) -> bool, own: Option<&str>) -> Option<&'a str> {
+    compact_order(own)
+        .into_iter()
+        .find(|name| Some(*name) != own && shown(name))
 }
 
 /// Whether a chip should be on screen. `has_data` is what the latest snapshot
@@ -61,7 +84,7 @@ impl StatusStrip {
         left.append(&date);
 
         // Status chips
-        let right = GtkBox::new(Orientation::Horizontal, 8);
+        let right = GtkBox::new(Orientation::Horizontal, 14);
         right.set_valign(gtk::Align::Center);
 
         let network = status_chip();
@@ -76,7 +99,14 @@ impl StatusStrip {
         right.append(&media.root);
         right.append(&layout.root);
 
+        let context = Label::new(None);
+        context.add_css_class("status-context");
+        context.set_valign(gtk::Align::Center);
+        context.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        context.set_visible(false);
+
         root.append(&left);
+        root.append(&context);
         root.append(&right);
 
         let strip = Self {
@@ -88,12 +118,23 @@ impl StatusStrip {
             audio,
             media,
             layout,
-            chips: right,
+            context,
             items: Rc::new(RefCell::new(default_items())),
+            compact: Rc::new(Cell::new(None)),
         };
         strip.refresh();
         strip.start_clock();
+        // A view's own context replaces the chips while it is shown.
+        let strip_cb = strip.clone();
         strip
+            .context
+            .connect_visible_notify(move |_| strip_cb.apply_chips());
+        strip
+    }
+
+    /// The label a view's footer context is shown in.
+    pub(crate) fn context_label(&self) -> &Label {
+        &self.context
     }
 
     /// Append the strip to `parent`, keeping the root box private.
@@ -108,16 +149,44 @@ impl StatusStrip {
 
     pub fn set_items(&self, items: &[String]) {
         self.items.replace(items.iter().cloned().collect());
-        for (widget, name) in [
-            (self.clock.upcast_ref::<gtk::Widget>(), "clock"),
-            (self.date.upcast_ref(), "date"),
-            (self.network.root.upcast_ref(), "network"),
-            (self.battery.root.upcast_ref(), "battery"),
-            (self.audio.root.upcast_ref(), "audio"),
-            (self.media.root.upcast_ref(), "media"),
-            (self.layout.root.upcast_ref(), "layout"),
-        ] {
-            widget.set_visible(self.items.borrow().contains(name));
+        let compact = self.compact.get().is_some();
+        self.clock
+            .set_visible(self.items.borrow().contains("clock"));
+        self.date
+            .set_visible(!compact && self.items.borrow().contains("date"));
+        self.apply_chips();
+    }
+
+    fn named_chips(&self) -> [(&Chip, &'static str); 5] {
+        [
+            (&self.network, "network"),
+            (&self.battery, "battery"),
+            (&self.audio, "audio"),
+            (&self.media, "media"),
+            (&self.layout, "layout"),
+        ]
+    }
+
+    /// Show each chip that is enabled and has data; in a sub-view, only the
+    /// one [`compact_chip`] picks.
+    fn apply_chips(&self) {
+        let items = self.items.borrow();
+        let wanted = |chip: &Chip, name: &str| chip_visible(&items, name, chip.has_data.get());
+        let chips = self.named_chips();
+        let kept = self.compact.get().map(|own| {
+            compact_chip(
+                |name| chips.iter().any(|(chip, n)| *n == name && wanted(chip, n)),
+                own,
+            )
+        });
+        let context_shown = self.context.is_visible();
+        for (chip, name) in chips {
+            let shown = !context_shown
+                && match kept {
+                    None => wanted(chip, name),
+                    Some(kept) => kept == Some(name),
+                };
+            chip.root.set_visible(shown);
         }
     }
 
@@ -129,17 +198,20 @@ impl StatusStrip {
         self.date.set_visible(shown && items.contains("date"));
     }
 
-    /// A sub-view's key hints share the footer: keep only the clock there.
-    pub fn set_compact(&self, compact: bool) {
-        self.chips.set_visible(!compact);
-        if compact {
+    /// A sub-view's key hints share the footer: keep the clock and one chip
+    /// there, never `own_chip` (the one the view shows in large). `None`
+    /// shows every enabled chip again (Root, the dashboard).
+    pub fn set_compact(&self, compact: Option<Option<&'static str>>) {
+        self.compact.set(compact);
+        if compact.is_some() {
             self.date.set_visible(false);
         }
+        self.apply_chips();
     }
 
-    fn show_chip(&self, chip: &Chip, name: &str, has_data: bool) {
-        chip.root
-            .set_visible(chip_visible(&self.items.borrow(), name, has_data));
+    fn show_chip(&self, chip: &Chip, _name: &str, has_data: bool) {
+        chip.has_data.set(has_data);
+        self.apply_chips();
     }
 
     fn refresh(&self) {
@@ -314,6 +386,8 @@ struct Chip {
     root: GtkBox,
     icon: gtk::Image,
     text: Label,
+    /// The latest snapshot has something for this chip to show.
+    has_data: Rc<Cell<bool>>,
 }
 
 impl Chip {
@@ -333,7 +407,12 @@ fn status_chip() -> Chip {
     let text = Label::new(None);
     root.append(&icon);
     root.append(&text);
-    Chip { root, icon, text }
+    Chip {
+        root,
+        icon,
+        text,
+        has_data: Rc::new(Cell::new(false)),
+    }
 }
 
 /// Milliseconds from `now` to the next minute boundary, plus a little so
@@ -386,6 +465,24 @@ mod tests {
         assert!(
             !chip_visible(&enabled, "network", true),
             "arriving data must not override the status_items preference"
+        );
+    }
+
+    #[test]
+    fn a_sub_view_keeps_one_chip_and_never_its_own() {
+        let all = |_: &str| true;
+        assert_eq!(compact_chip(all, None), Some("network"));
+        assert_eq!(compact_chip(all, Some("media")), Some("audio"));
+        assert_eq!(compact_chip(all, Some("network")), Some("audio"));
+        assert_eq!(compact_chip(all, Some("audio")), Some("media"));
+        let no_audio = |name: &str| name != "audio";
+        assert_eq!(compact_chip(no_audio, Some("network")), Some("media"));
+        assert_eq!(compact_chip(no_audio, Some("media")), Some("network"));
+        assert_eq!(compact_chip(|_| false, None), None);
+        assert_eq!(
+            compact_chip(|name| name == "battery", None),
+            None,
+            "battery and layout stay off a sub-view's footer"
         );
     }
 

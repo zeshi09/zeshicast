@@ -17,6 +17,9 @@
 # Environment:
 #   ZESHICAST_BIN    path to zeshicast-gtk (default: target/debug/zeshicast-gtk)
 #   README_ONLY      space-separated views to capture (dark only), for quick checks
+#   ZESHICAST_GTK_CONFIG  a GTK 4 config dir (e.g. ~/.config/gtk-4.0) whose
+#                    gtk.css and settings.ini are copied into the temp HOME,
+#                    to see the launcher with a desktop's own theme colours
 #   README_RENDERER  wlroots renderer: pixman (default) or gles2 (GPU; set
 #                    WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 if needed)
 set -euo pipefail
@@ -70,6 +73,12 @@ capture() {
 
   cp "$ROOT_DIR"/src/resources/fonts/*.ttf "$TH/.local/share/fonts/zeshicast/"
   printf 'ui_theme = "%s"\n' "$THEME" > "$TH/.config/zeshicast/preferences.toml"
+  if [ -n "${ZESHICAST_GTK_CONFIG:-}" ]; then
+    mkdir -p "$TH/.config/gtk-4.0"
+    for f in gtk.css settings.ini; do
+      if [ -e "$ZESHICAST_GTK_CONFIG/$f" ]; then cp -L "$ZESHICAST_GTK_CONFIG/$f" "$TH/.config/gtk-4.0/$f"; fi
+    done
+  fi
   cat > "$TH/.config/zeshicast/snippets.txt" <<'EOD'
 Signature | email = Best regards, Alex
 Rust test | rust,test = #[test] fn it_works() { assert_eq!(2 + 2, 4); }
@@ -159,6 +168,9 @@ EOC
     sway -c "$RUNTIME/sway.conf" >"$RUN_DIR/sway.log" 2>&1 &
     for _ in $(seq 50); do [ -S "$RUNTIME/wayland-1" ] && break; sleep 0.2; done
     export WAYLAND_DISPLAY=wayland-1
+    # The app asks the compositor for the workspace (window grid footer).
+    SWAYSOCK="$(ls "$RUNTIME"/sway-ipc.*.sock 2>/dev/null | head -n1)"
+    export SWAYSOCK
 
     "$BIN" --daemon >"$RUN_DIR/daemon.log" 2>&1 &
     local DPID=$!
@@ -173,9 +185,10 @@ EOC
     wl-copy 'fn main() { println!("hello from the clipboard"); }'; sleep 1.5
     wl-copy "Meeting moved to 15:30, room 4B"; sleep 1.5
     for _ in 1 2 3 4 5; do
-      notify-send -a "Firefox" "Download complete" "release-notes.pdf (2.3 MB)" 2>/dev/null && break
+      notify-send -u critical -a "Power" "Battery low" "9% left. Plug in the charger." 2>/dev/null && break
       sleep 1
     done
+    notify-send -a "Firefox" "Download complete" "release-notes.pdf (2.3 MB)" 2>/dev/null || true
     notify-send -a "Calendar" "Standup in 10 minutes" "Daily sync, room 4B" 2>/dev/null || true
     notify-send -a "Telegram" "Alex" "Pushed the fix, CI is green" 2>/dev/null || true
     sleep 7

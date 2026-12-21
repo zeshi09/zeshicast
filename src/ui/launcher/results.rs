@@ -379,10 +379,7 @@ pub(crate) fn render_results(
     let displayed_actions = if query.trim().is_empty() {
         append_grouped_root_actions(launcher, list, actions)
     } else if !actions.is_empty() {
-        for action in &actions {
-            list.append(&crate::ui::result_row(action));
-        }
-        actions
+        append_typed_groups(list, actions)
     } else if !query.starts_with('=') {
         let header_row = gtk::ListBoxRow::new();
         header_row.set_selectable(false);
@@ -433,23 +430,28 @@ pub(crate) fn render_results(
     let fallback = if same_query { previous_index } else { 0 };
     select_action_row(list, results, anchor, fallback);
 
-    // Update overflow counter: show total when > threshold. The position is
-    // read from the row that is actually selected now (R2.12): reselecting a
-    // row after Pin/Delete used to be overwritten back to "1 of N". Without an
-    // explicit counter the footer's own is used, so no refresh skips it (L2).
+    // The search's count, "33 results", while there is a query (direction
+    // C). Without an explicit counter the search bar's own is used, so no
+    // refresh skips it (L2).
     let attached = results.borrow().counter.clone();
     if let Some(ctr) = counter.or(attached.as_ref()) {
-        const OVERFLOW_THRESHOLD: usize = 6;
-        if total > OVERFLOW_THRESHOLD {
-            let position = list
-                .selected_row()
-                .map(|row| selectable_position_of(list, &row))
-                .unwrap_or(1);
-            ctr.set_text(&format!("{position} of {total}"));
-            ctr.set_visible(true);
-        } else {
-            ctr.set_visible(false);
+        match result_count_text(query, total) {
+            Some(text) => {
+                ctr.set_text(&text);
+                ctr.set_visible(true);
+            }
+            None => ctr.set_visible(false),
         }
+    }
+}
+
+/// "1 result", "33 results"; nothing for an empty query or no results.
+fn result_count_text(query: &str, total: usize) -> Option<String> {
+    match total {
+        _ if query.trim().is_empty() => None,
+        0 => None,
+        1 => Some("1 result".to_string()),
+        n => Some(format!("{n} results")),
     }
 }
 
@@ -499,22 +501,6 @@ fn mark_row_entrance(list: &ListBox) {
         }
         child = widget.next_sibling();
     }
-}
-
-/// 1-based position of the selected row among selectable rows.
-fn selectable_position_of(list: &ListBox, selected: &gtk::ListBoxRow) -> usize {
-    let mut position = 0;
-    let mut index = 0;
-    while let Some(row) = list.row_at_index(index) {
-        if row.is_selectable() {
-            position += 1;
-            if row == *selected {
-                return position;
-            }
-        }
-        index += 1;
-    }
-    position.max(1)
 }
 
 /// Select the action row that matches `identity`, or the row at
@@ -650,6 +636,49 @@ fn append_grouped_root_actions(
     displayed_actions
 }
 
+/// A query's results under one header per kind (Applications, Commands, …),
+/// the kinds in the order their best result ranked, each kind's results in
+/// rank order: the first row is still the best match (direction C).
+fn append_typed_groups(list: &ListBox, actions: Vec<Action>) -> Vec<Action> {
+    let mut groups: Vec<(&'static str, Vec<Action>)> = Vec::new();
+    for action in actions {
+        let section = typed_section(&action.category);
+        match groups.iter_mut().find(|(name, _)| *name == section) {
+            Some((_, members)) => members.push(action),
+            None => groups.push((section, vec![action])),
+        }
+    }
+    let mut displayed = Vec::new();
+    for (section, members) in groups {
+        list.append(&crate::ui::section_header(section));
+        for action in members {
+            list.append(&crate::ui::result_row(&action));
+            displayed.push(action);
+        }
+    }
+    displayed
+}
+
+/// The header a query's result is grouped under.
+fn typed_section(category: &str) -> &'static str {
+    match category {
+        "App" => "Applications",
+        "Zeshicast" | "System" | "Audio" | "Network" | "Media" | "Notifications" | "Binary" => {
+            "Commands"
+        }
+        "Window" | "Niri" | "Hyprland" | "Sway" => "Windows",
+        "Snippet" => "Snippets",
+        "Clipboard" => "Clipboard",
+        "Quicklink" => "Quicklinks",
+        "Script" => "Scripts",
+        "Browser tab" => "Browser tabs",
+        "Ext" => "Extensions",
+        "Calculator" => "Calculator",
+        // Extension and custom commands name their own kind.
+        _ => "Commands",
+    }
+}
+
 fn root_action_section(
     launcher: &Zeshicast,
     action: &Action,
@@ -728,7 +757,28 @@ pub(crate) fn action_index_from_tag(tag: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingEnter, RowEntrance, entrance_classes};
+    use super::{PendingEnter, RowEntrance, entrance_classes, result_count_text, typed_section};
+
+    #[test]
+    fn a_query_counts_its_results() {
+        assert_eq!(result_count_text("fi", 33).as_deref(), Some("33 results"));
+        assert_eq!(result_count_text("fi", 1).as_deref(), Some("1 result"));
+        assert_eq!(result_count_text("fi", 0), None);
+        assert_eq!(
+            result_count_text("  ", 12),
+            None,
+            "no count without a query"
+        );
+    }
+
+    #[test]
+    fn query_results_group_by_kind() {
+        assert_eq!(typed_section("App"), "Applications");
+        assert_eq!(typed_section("Zeshicast"), "Commands");
+        assert_eq!(typed_section("Network"), "Commands");
+        assert_eq!(typed_section("Niri"), "Windows");
+        assert_eq!(typed_section("Deploy"), "Commands");
+    }
 
     #[test]
     fn rows_enter_once_per_show_not_per_keystroke() {

@@ -38,19 +38,18 @@ pub(crate) fn wire(ctx: &LauncherContext, enter_gate: &Rc<EnterGate>) {
     cancel_enter_when_context_changes(ctx, enter_gate);
     reset_query_when_hidden(ctx);
 
-    // Footer counter follows selection: "8 of 24". Non-selectable rows
-    // (group headers, the informational row) are not counted.
+    // The selected row says what Enter does ("Open ↵"); the one it replaces
+    // goes back to its kind.
     {
-        let result_counter = ctx.result_counter.clone();
-        ctx.list.connect_row_selected(move |list, row| {
-            const OVERFLOW_THRESHOLD: usize = 6;
-            let Some(row) = row else {
-                return;
-            };
-            let (position, total) = selectable_position(list, row);
-            if total > OVERFLOW_THRESHOLD && position > 0 {
-                result_counter.set_text(&format!("{position} of {total}"));
-                result_counter.set_visible(true);
+        let previous: Rc<RefCell<Option<gtk::glib::WeakRef<gtk::ListBoxRow>>>> =
+            Rc::new(RefCell::new(None));
+        ctx.list.connect_row_selected(move |_, row| {
+            if let Some(old) = previous.borrow_mut().take().and_then(|weak| weak.upgrade()) {
+                crate::ui::widgets::show_row_selected(&old, false);
+            }
+            if let Some(row) = row {
+                crate::ui::widgets::show_row_selected(row, true);
+                *previous.borrow_mut() = Some(row.downgrade());
             }
         });
     }
@@ -147,27 +146,6 @@ fn reset_query_when_hidden(ctx: &LauncherContext) {
     });
 }
 
-/// The 1-based position of `row` among the *selectable* rows of `list`, and the
-/// total number of selectable rows. Headers and informational rows do not count:
-/// the footer used to include them because it formatted the raw widget index.
-fn selectable_position(list: &ListBox, row: &gtk::ListBoxRow) -> (usize, usize) {
-    let mut position = 0;
-    let mut total = 0;
-    let mut child = list.first_child();
-    while let Some(widget) = child {
-        if let Some(candidate) = widget.downcast_ref::<gtk::ListBoxRow>()
-            && candidate.is_selectable()
-        {
-            total += 1;
-            if candidate == row {
-                position = total;
-            }
-        }
-        child = widget.next_sibling();
-    }
-    (position, total)
-}
-
 /// Rebuild the footer's key hints for `view` from the shortcut table and
 /// what the view currently shows (the selected network row, an empty list).
 pub(crate) fn refresh_view_hints(ctx: &LauncherContext, view: crate::ui::LauncherView) {
@@ -235,6 +213,44 @@ fn has_actionable_row(list: &ListBox) -> bool {
     false
 }
 
+/// Where the window grid acts, for its footer: "Workspace 1", or the
+/// workspace's own name when it has one. The cached snapshot shows at once;
+/// a fresh one (the user may have switched since) follows from a worker.
+fn show_grid_workspace() {
+    let cached = crate::services::poll_cache::cached_workspace_snapshot();
+    crate::ui::set_footer_context(
+        crate::ui::LauncherView::WindowGrid,
+        &workspace_label(cached.active_idx, cached.active_name.as_deref()),
+    );
+    crate::ui::worker::spawn_blocking_then(
+        crate::services::compositor::workspace_snapshot,
+        |fresh| {
+            let text = workspace_label(fresh.active_idx, fresh.active_name.as_deref());
+            if !text.is_empty() {
+                crate::ui::set_footer_context(crate::ui::LauncherView::WindowGrid, &text);
+            }
+        },
+    );
+}
+
+fn workspace_label(index: u32, name: Option<&str>) -> String {
+    match name.filter(|name| !name.trim().is_empty()) {
+        Some(name) => format!("Workspace {name}"),
+        None if index > 0 => format!("Workspace {index}"),
+        None => String::new(),
+    }
+}
+
+/// The header-tools page a view shows ("none" for a header with only the
+/// way back).
+fn header_tools_page(view: crate::ui::LauncherView) -> &'static str {
+    match view {
+        crate::ui::LauncherView::Notifications => "notifications",
+        crate::ui::LauncherView::Clipboard => "clipboard",
+        _ => "none",
+    }
+}
+
 /// The search bar and footer follow the current view: the back button, the
 /// key hints and the status strip's clock.
 pub(crate) fn wire_chrome(ctx: &LauncherContext) {
@@ -244,28 +260,57 @@ pub(crate) fn wire_chrome(ctx: &LauncherContext) {
         let entry_cb = ctx.entry.clone();
         let action_bar_cb = ctx.action_bar.clone();
         let back_btn_cb = ctx.chrome.back_btn.clone();
+        let back_label_cb = ctx.chrome.back_label.clone();
         let status_strip_cb = ctx.status_strip.clone();
         let hints_ctx = ctx.clone();
         let header_status_cb = ctx.chrome.header_status.clone();
+        let header_tools_cb = ctx.chrome.header_tools.clone();
         ctx.navigation.connect_view_changed(move |view| {
             let is_root = view == crate::ui::LauncherView::Root;
             // A floating view (Actions) opens over the search, which stays.
             let shows_search = is_root || view.floats();
             refresh_view_hints(&hints_ctx, view);
             crate::ui::show_header_status_for(&header_status_cb, view);
+            if view == crate::ui::LauncherView::WindowGrid {
+                show_grid_workspace();
+            }
+            crate::ui::show_footer_context_for(status_strip_cb.context_label(), view);
+            let tools_page = header_tools_page(view);
+            header_tools_cb.set_visible_child_name(tools_page);
+            header_tools_cb.set_visible(tools_page != "none");
             // The dashboard's own clock is the big one; no second copy below.
             status_strip_cb.show_clock(view != crate::ui::LauncherView::Dashboard);
-            // A sub-view's key hints share the footer: the status keeps only
-            // the clock there, so the hints always fit.
-            status_strip_cb.set_compact(!is_root);
+            // A sub-view's key hints share the footer: the status keeps the
+            // clock and one chip there, so the hints always fit. The
+            // dashboard has no clock below, so it keeps every chip.
+            status_strip_cb.set_compact(match view {
+                crate::ui::LauncherView::Root | crate::ui::LauncherView::Dashboard => None,
+                crate::ui::LauncherView::Audio => Some(Some("audio")),
+                crate::ui::LauncherView::Media => Some(Some("media")),
+                crate::ui::LauncherView::Network => Some(Some("network")),
+                _ => Some(None),
+            });
             entry_cb.set_visible(shows_search);
             action_bar_cb.set_visible(is_root);
             back_btn_cb.set_visible(!shows_search);
+            // A sub-view's header (only the way back) is lower, no hairline.
+            if let Some(bar) = back_btn_cb.parent() {
+                if shows_search {
+                    bar.remove_css_class("sub-view");
+                } else {
+                    bar.add_css_class("sub-view");
+                }
+            }
             if is_root {
                 // R2.3: only coming back to Root puts focus in the search entry.
                 entry_cb.grab_focus();
             } else if !shows_search {
-                back_btn_cb.set_label(&format!("‹  {}", view.back_label()));
+                back_label_cb.set_text(view.back_label());
+                crate::ui::a11y::name(
+                    &back_btn_cb,
+                    &format!("Back from {}", view.back_label()),
+                    None,
+                );
             }
         });
     }
@@ -299,4 +344,17 @@ pub(crate) fn wire_keys(ctx: &LauncherContext, enter_gate: &Rc<EnterGate>) {
     // typing still reaches the entry.
     key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     ctx.window.add_controller(key_controller);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_label;
+
+    #[test]
+    fn the_grid_footer_names_the_workspace() {
+        assert_eq!(workspace_label(1, None), "Workspace 1");
+        assert_eq!(workspace_label(2, Some("dev")), "Workspace dev");
+        assert_eq!(workspace_label(3, Some(" ")), "Workspace 3");
+        assert_eq!(workspace_label(0, None), "");
+    }
 }

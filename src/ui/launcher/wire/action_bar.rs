@@ -1,12 +1,11 @@
-//! The root footer's actions: Open (the primary action, Enter) and Actions
-//! (Ctrl+K). Show in files, Pin and Copy stay on their keys and in the
+//! The root footer's action: Actions (Ctrl+K). Enter's "Open ↵" sits on the
+//! selected row; Show in files, Pin and Copy stay on their keys and in the
 //! action panel (direction C: one quiet footer, no icon row).
 
 use super::*;
 
 /// The footer's buttons, built before the context that their handlers need.
 pub(crate) struct ActionBarButtons {
-    run: Button,
     actions: Button,
 }
 
@@ -23,20 +22,13 @@ pub(crate) fn build() -> (GtkBox, Label, ActionBarButtons) {
     counter.set_valign(gtk::Align::Center);
     counter.set_visible(false);
 
-    let run = footer_button("Open", "Enter", true);
     let actions = footer_button("Actions", "Ctrl+K", false);
-    bar.append(&run);
     bar.append(&actions);
-    let buttons = ActionBarButtons { run, actions };
+    let buttons = ActionBarButtons { actions };
     (bar, counter, buttons)
 }
 
 pub(crate) fn wire(ctx: &LauncherContext, buttons: &ActionBarButtons) {
-    {
-        let ctx = ctx.clone();
-        buttons.run.connect_clicked(move |_| run_selected(&ctx));
-    }
-
     {
         let ctx = ctx.clone();
         buttons.actions.connect_clicked(move |_| {
@@ -100,16 +92,13 @@ pub(crate) fn toggle_pin_selected(
 fn footer_button(label: &str, keys: &str, primary: bool) -> Button {
     let content = GtkBox::new(Orientation::Horizontal, 8);
     let text = Label::new(Some(label));
-    let keycap = Label::new(Some(keys));
-    keycap.add_css_class("keycap");
     content.append(&text);
-    content.append(&keycap);
+    content.append(&crate::ui::keycaps(keys, primary));
     let button = Button::new();
     button.set_child(Some(&content));
     button.add_css_class("footer-action");
     if primary {
         button.add_css_class("primary");
-        keycap.add_css_class("primary");
     }
     button.set_tooltip_text(Some(&format!("{label}  {keys}")));
     crate::ui::a11y::name(&button, label, Some(&format!("{label}  {keys}")));

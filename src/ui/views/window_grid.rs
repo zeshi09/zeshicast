@@ -14,6 +14,35 @@ pub struct WindowGridView {
     pub drawing_area: DrawingArea,
     pub status_label: Label,
     pub current_position: Rc<RefCell<WindowSnapPosition>>,
+    /// Every hint cell and its keycap, to mark the current target.
+    hints: Rc<Vec<(WindowSnapPosition, Button, Label)>>,
+}
+
+impl WindowGridView {
+    /// Show `pos` as the target: the region, its hint cell and, once the
+    /// window was snapped there, "Applied: …" in the header.
+    pub fn show_position(&self, pos: WindowSnapPosition, applied: bool) {
+        *self.current_position.borrow_mut() = pos;
+        self.drawing_area.queue_draw();
+        mark_current_hint(&self.hints, pos);
+        if applied {
+            let text = format!("Applied: {}", pos.label());
+            self.status_label.set_text(&text);
+            crate::ui::set_header_status(crate::ui::LauncherView::WindowGrid, &text);
+        }
+    }
+}
+
+fn mark_current_hint(hints: &[(WindowSnapPosition, Button, Label)], pos: WindowSnapPosition) {
+    for (hint_pos, button, key) in hints {
+        if *hint_pos == pos {
+            button.add_css_class("grid-hint-current");
+            key.add_css_class("primary");
+        } else {
+            button.remove_css_class("grid-hint-current");
+            key.remove_css_class("primary");
+        }
+    }
 }
 
 /// Key, label and target of every snap hint, one inner slice per grid row.
@@ -56,13 +85,14 @@ pub fn window_grid_view() -> WindowGridView {
     root.set_margin_top(12);
     root.set_margin_bottom(12);
 
-    // The back chip above already names the view; the header row carries only
-    // the status, in the secondary tone (an instruction is not a selection).
+    // The status rides in the launcher header, right of the way back
+    // (direction C); the label keeps the text for compat.
     let status_label = Label::new(Some("Select window tile region"));
-    status_label.add_css_class("window-grid-status");
-    status_label.set_xalign(1.0);
-    status_label.set_hexpand(true);
-    root.append(&status_label);
+    status_label.set_visible(false);
+    crate::ui::set_header_status(
+        crate::ui::LauncherView::WindowGrid,
+        "Select window tile region",
+    );
 
     let current_position = Rc::new(RefCell::new(WindowSnapPosition::LeftHalf));
 
@@ -87,6 +117,7 @@ pub fn window_grid_view() -> WindowGridView {
     root.append(&drawing_area);
 
     // Keyboard shortcuts: one homogeneous grid, so the cells align in columns.
+    let hint_cells = Rc::new(RefCell::new(Vec::new()));
     let hints = gtk::Grid::new();
     hints.add_css_class("grid-hints-box");
     hints.set_column_homogeneous(true);
@@ -95,40 +126,33 @@ pub fn window_grid_view() -> WindowGridView {
     hints.set_row_spacing(6);
     for (row, items) in HINT_ROWS.iter().enumerate() {
         for (col, (key, label, pos)) in items.iter().enumerate() {
-            hints.attach(
-                &grid_hint_btn(
-                    key,
-                    label,
-                    *pos,
-                    &current_position,
-                    &drawing_area,
-                    &status_label,
-                ),
-                col as i32,
-                row as i32,
-                1,
-                1,
-            );
+            let (button, keycap) = grid_hint_btn(key, label);
+            hint_cells.borrow_mut().push((*pos, button.clone(), keycap));
+            hints.attach(&button, col as i32, row as i32, 1, 1);
         }
     }
     root.append(&hints);
 
-    WindowGridView {
+    let view = WindowGridView {
         root,
         drawing_area,
         status_label,
         current_position,
+        hints: Rc::new(hint_cells.take()),
+    };
+    for (pos, button, _) in view.hints.iter() {
+        let pos = *pos;
+        let view_c = view.clone();
+        button.connect_clicked(move |_| {
+            snap_window(pos);
+            view_c.show_position(pos, true);
+        });
     }
+    mark_current_hint(&view.hints, *view.current_position.borrow());
+    view
 }
 
-fn grid_hint_btn(
-    key: &str,
-    label: &str,
-    pos: WindowSnapPosition,
-    current_pos: &Rc<RefCell<WindowSnapPosition>>,
-    area: &DrawingArea,
-    status: &Label,
-) -> Button {
+fn grid_hint_btn(key: &str, label: &str) -> (Button, Label) {
     let btn = Button::builder().hexpand(true).build();
     btn.add_css_class("dashboard-button");
 
@@ -150,18 +174,7 @@ fn grid_hint_btn(
     h_box.append(&text_lbl);
     btn.set_child(Some(&h_box));
     crate::ui::a11y::name(&btn, label, Some(&format!("Key {key}")));
-
-    let cur_pos_c = Rc::clone(current_pos);
-    let area_c = area.clone();
-    let status_c = status.clone();
-    btn.connect_clicked(move |_| {
-        *cur_pos_c.borrow_mut() = pos;
-        area_c.queue_draw();
-        snap_window(pos);
-        status_c.set_text(&format!("Applied: {}", pos.label()));
-    });
-
-    btn
+    (btn, key_lbl)
 }
 
 fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: WindowSnapPosition) {
@@ -300,13 +313,37 @@ fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: Wind
 
     // The target region is the selection, so it takes the accent.
     let (ar, ag, ab) = theme.accent;
-    cr.set_source_rgba(ar, ag, ab, 0.16);
+    cr.set_source_rgba(ar, ag, ab, 0.22);
     cr.fill_preserve().ok();
 
     cr.set_source_rgba(ar, ag, ab, 0.90);
     cr.set_line_width(2.0);
     cr.stroke().ok();
+
+    // The region names itself in its middle ("Left half").
+    let name = region_caption(pos);
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(14.0);
+    if let Ok(extents) = cr.text_extents(name) {
+        cr.move_to(
+            hx + (hw - extents.width()) / 2.0 - extents.x_bearing(),
+            hy + (hh - extents.height()) / 2.0 - extents.y_bearing(),
+        );
+        cr.set_source_rgba(ar, ag, ab, 1.0);
+        cr.show_text(name).ok();
+    }
     cr.restore().ok();
+}
+
+/// The caption drawn in the target region: the hint's own short name, so
+/// the region and its cell read the same ("Left ⅓").
+fn region_caption(pos: WindowSnapPosition) -> &'static str {
+    HINT_ROWS
+        .iter()
+        .flat_map(|row| row.iter())
+        .find(|(_, _, hint_pos)| *hint_pos == pos)
+        .map(|(_, label, _)| *label)
+        .unwrap_or_else(|| pos.label())
 }
 
 #[cfg(test)]
@@ -323,6 +360,12 @@ mod tests {
                 assert!(a.2 != b.2, "one snap position per key: {}", a.1);
             }
         }
+    }
+
+    #[test]
+    fn the_region_caption_is_the_hint_name() {
+        assert_eq!(region_caption(WindowSnapPosition::LeftHalf), "Left half");
+        assert_eq!(region_caption(WindowSnapPosition::FirstThird), "Left ⅓");
     }
 
     #[test]

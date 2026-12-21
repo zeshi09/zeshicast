@@ -8,6 +8,8 @@ pub struct NotificationsView {
     pub backend: Label,
     pub count: Label,
     pub history: ListBox,
+    /// The switch and Clear all, shown in the launcher header.
+    pub header_tools: GtkBox,
     /// Do not disturb as a switch (direction C): its position is the state.
     pub toggle_dnd: gtk::Switch,
     pub close_all: Button,
@@ -18,26 +20,26 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.set_vexpand(true);
 
-    // Top bar: the Do not disturb switch on the left, Clear all on the right.
-    let top_bar = GtkBox::new(Orientation::Horizontal, 10);
-    top_bar.add_css_class("action-bar");
+    // Header tools (direction C): the Do not disturb switch and Clear all
+    // sit in the view's header, right of the count; the launcher puts
+    // `header_tools` there.
+    let header_tools = GtkBox::new(Orientation::Horizontal, 10);
+    header_tools.set_valign(gtk::Align::Center);
 
     let dnd_label = Label::new(Some("Do not disturb"));
     dnd_label.add_css_class("dnd-label");
     let toggle_dnd = gtk::Switch::new();
     toggle_dnd.set_valign(gtk::Align::Center);
     crate::ui::a11y::name(&toggle_dnd, "Do not disturb", None);
-    top_bar.append(&dnd_label);
-    top_bar.append(&toggle_dnd);
+    header_tools.append(&dnd_label);
+    header_tools.append(&toggle_dnd);
 
     let backend = Label::new(None);
-    backend.add_css_class("result-subtitle");
-    backend.set_hexpand(true);
-    backend.set_xalign(0.0);
-    top_bar.append(&backend);
+    backend.set_visible(false);
 
     let close_all = Button::with_label("Clear all");
     close_all.add_css_class("action-bar-more");
+    close_all.set_margin_start(6);
     // We're the notification daemon ourselves — there's no external panel to
     // open, so the Settings button is kept (struct compat) but hidden.
     let open_panel = Button::with_label("Settings");
@@ -46,9 +48,8 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
 
     // DND / Clear All are wired in launcher.rs (so they can refresh the view).
 
-    top_bar.append(&close_all);
-    top_bar.append(&open_panel);
-    root.append(&top_bar);
+    header_tools.append(&close_all);
+    header_tools.append(&open_panel);
 
     // Notification list
     let history = ListBox::new();
@@ -59,6 +60,20 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
     // row's close button, so the default key is never destructive.
     history.connect_row_activated(|_, row| {
         activate_notification_row(row);
+    });
+    // Today / Earlier as list headers: they are not rows, so selection and
+    // the row indices stay the notifications' own.
+    history.set_header_func(|row, before| {
+        let group = row_group(row);
+        if before.map(row_group) == Some(group) {
+            row.set_header(None::<&gtk::Widget>);
+        } else {
+            let label = Label::new(Some(group));
+            label.add_css_class("section-header");
+            label.set_xalign(0.0);
+            label.set_margin_start(crate::ui::GUTTER + 8);
+            row.set_header(Some(&label));
+        }
     });
 
     // The empty state is the list's placeholder: centred in the list area,
@@ -77,6 +92,7 @@ pub fn notifications_view(snapshot: &NotificationSnapshot) -> NotificationsView 
         backend,
         count,
         history,
+        header_tools,
         toggle_dnd,
         close_all,
         open_panel,
@@ -148,8 +164,16 @@ fn set_notification_history_rows(list: &ListBox, snapshot: &NotificationSnapshot
         list.remove(&row);
     }
 
+    let today_secs = seconds_since_local_midnight();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     for entry in snapshot.history.iter().take(12) {
-        list.append(&notification_history_row(entry));
+        let row = notification_history_row(entry);
+        let age = entry.received_at.map(|at| now.saturating_sub(at));
+        row.add_css_class(group_class(notification_group(age, today_secs)));
+        list.append(&row);
     }
 
     let names = snapshot
@@ -181,7 +205,13 @@ fn notification_history_row(
 
     // App icon 32×32 — colored letter square
     let app_str = entry.app_name.as_deref().unwrap_or("App");
-    let icon_area = crate::ui::letter_icon_with(app_str, 32, marker.tinted_tile);
+    // The app's own icon when the theme has it ("firefox"), else its letter;
+    // a critical one keeps the red letter tile.
+    let icon_area: gtk::Widget = if marker.tinted_tile {
+        crate::ui::letter_icon_with(app_str, 32, true).upcast()
+    } else {
+        crate::ui::widgets::row_icon(&app_str.to_lowercase(), app_str, 32)
+    };
     icon_area.set_valign(gtk::Align::Start);
     layout.append(&icon_area);
 
@@ -195,19 +225,17 @@ fn notification_history_row(
     app_name.set_xalign(0.0);
     app_name.set_hexpand(true);
     meta_row.append(&app_name);
-    // Before the time label, so "now" lines up on critical and normal rows.
-    if marker.warning_icon {
-        let warn = gtk::Image::from_icon_name("dialog-warning-symbolic");
-        warn.set_pixel_size(16);
-        warn.add_css_class("notif-critical-icon");
-        warn.set_valign(gtk::Align::Center);
-        warn.set_tooltip_text(Some("Critical"));
-        crate::ui::a11y::name(&warn, "Critical notification", None);
-        meta_row.append(&warn);
-    }
-    if let Some(ts) = &entry.timestamp {
-        let ts_lbl = Label::new(Some(ts.as_str()));
+    // A critical one says so in red beside its time ("Critical, 1 h ago").
+    let time_text = critical_time_text(
+        marker.warning_icon,
+        entry.timestamp.as_deref().unwrap_or(""),
+    );
+    if !time_text.is_empty() {
+        let ts_lbl = Label::new(Some(&time_text));
         ts_lbl.add_css_class("notif-time");
+        if marker.warning_icon {
+            ts_lbl.add_css_class("notif-critical-time");
+        }
         ts_lbl.set_xalign(1.0);
         meta_row.append(&ts_lbl);
     }
@@ -235,9 +263,8 @@ fn notification_history_row(
 
     // Dismiss button — closes the notification by id when available
     let dismiss = Button::from_icon_name("window-close-symbolic");
-    dismiss.add_css_class("action-bar-btn");
-    dismiss.add_css_class("kill-btn");
-    dismiss.set_valign(gtk::Align::Start);
+    dismiss.add_css_class("notif-dismiss");
+    dismiss.set_valign(gtk::Align::Center);
     dismiss.set_tooltip_text(Some("Dismiss notification"));
     // R3.8: an icon-only button needs a name a screen reader can read.
     crate::ui::a11y::name(&dismiss, "Dismiss notification", None);
@@ -254,6 +281,47 @@ fn notification_history_row(
 
     row.set_child(Some(&layout));
     row
+}
+
+/// The list group a notification belongs to: arrived since local midnight,
+/// or before (an unknown arrival time counts as today).
+fn notification_group(age_secs: Option<u64>, secs_since_midnight: u64) -> &'static str {
+    match age_secs {
+        Some(age) if age > secs_since_midnight => "Earlier",
+        _ => "Today",
+    }
+}
+
+fn group_class(group: &str) -> &'static str {
+    if group == "Earlier" {
+        "notif-earlier"
+    } else {
+        "notif-today"
+    }
+}
+
+fn row_group(row: &ListBoxRow) -> &'static str {
+    if row.has_css_class("notif-earlier") {
+        "Earlier"
+    } else {
+        "Today"
+    }
+}
+
+fn seconds_since_local_midnight() -> u64 {
+    gtk::glib::DateTime::now_local()
+        .map(|now| (now.hour() * 3600 + now.minute() * 60 + now.second()) as u64)
+        .unwrap_or(0)
+}
+
+/// The text on the right of a notification: its age, prefixed with
+/// "Critical" for a critical one.
+fn critical_time_text(critical: bool, age: &str) -> String {
+    match (critical, age.is_empty()) {
+        (true, true) => "Critical".to_string(),
+        (true, false) => format!("Critical, {age}"),
+        (false, _) => age.to_string(),
+    }
 }
 
 /// How a critical notification is marked in the list. Never on the leading
@@ -352,6 +420,21 @@ mod tests {
         assert_eq!(notification_count_text(0), "");
         assert_eq!(notification_count_text(1), "1 notification");
         assert_eq!(notification_count_text(3), "3 notifications");
+    }
+
+    #[test]
+    fn notifications_group_by_local_day() {
+        // 10:00 local: 36000 s since midnight.
+        assert_eq!(notification_group(Some(60), 36_000), "Today");
+        assert_eq!(notification_group(Some(36_001), 36_000), "Earlier");
+        assert_eq!(notification_group(None, 0), "Today");
+    }
+
+    #[test]
+    fn a_critical_age_says_critical() {
+        assert_eq!(critical_time_text(true, "1 h ago"), "Critical, 1 h ago");
+        assert_eq!(critical_time_text(false, "now"), "now");
+        assert_eq!(critical_time_text(true, ""), "Critical");
     }
 
     #[test]

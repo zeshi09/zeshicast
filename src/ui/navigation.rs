@@ -138,6 +138,40 @@ fn apply_header_status(label: &gtk::Label, view: LauncherView) {
     label.set_visible(text.is_some());
 }
 
+thread_local! {
+    static FOOTER_CONTEXTS: RefCell<HeaderStatuses> = RefCell::new(HeaderStatuses::default());
+    /// The footer's context label and the view the palette is showing.
+    static FOOTER_LABEL: RefCell<Option<(gtk::Label, LauncherView)>> = const { RefCell::new(None) };
+}
+
+/// What a view's footer says on the left, after the clock, in place of the
+/// status chips: what the list holds ("2 entries", "503 processes") or
+/// where it acts ("Workspace 1"). Kept per view like [`set_header_status`];
+/// an empty `text` clears it and the chips come back.
+pub fn set_footer_context(view: LauncherView, text: &str) {
+    FOOTER_CONTEXTS.with(|contexts| contexts.borrow_mut().set(view, text));
+    FOOTER_LABEL.with(|slot| {
+        if let Some((label, current)) = slot.borrow().as_ref()
+            && *current == view
+        {
+            apply_footer_context(label, view);
+        }
+    });
+}
+
+/// Called by the launcher when the view changes: shows that view's context.
+pub(crate) fn show_footer_context_for(label: &gtk::Label, view: LauncherView) {
+    FOOTER_LABEL.with(|slot| *slot.borrow_mut() = Some((label.clone(), view)));
+    apply_footer_context(label, view);
+}
+
+fn apply_footer_context(label: &gtk::Label, view: LauncherView) {
+    let text =
+        FOOTER_CONTEXTS.with(|contexts| contexts.borrow().text_for(view).map(str::to_string));
+    label.set_text(text.as_deref().unwrap_or_default());
+    label.set_visible(text.is_some());
+}
+
 type ViewCallback = Box<dyn Fn(LauncherView)>;
 
 type SavedFocus = Option<gtk::glib::WeakRef<gtk::Widget>>;

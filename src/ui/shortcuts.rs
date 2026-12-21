@@ -201,16 +201,10 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Actions,
         "Ctrl+K",
-        "Close panel",
+        "Close",
         ShortcutAction::CloseActions,
     ),
     view(LauncherView::Actions, "Esc", "Back", ShortcutAction::Back),
-    view(
-        LauncherView::Clipboard,
-        "↑ / ↓",
-        "Move",
-        ShortcutAction::MoveDown,
-    ),
     view(
         LauncherView::Clipboard,
         "Enter",
@@ -220,7 +214,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Clipboard,
         "Delete",
-        "Delete entry",
+        "Delete",
         ShortcutAction::DeleteItem,
     ),
     view(
@@ -255,12 +249,6 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
         ShortcutAction::EditSnippet,
     ),
     view(LauncherView::Snippets, "Esc", "Back", ShortcutAction::Back),
-    view(
-        LauncherView::Notifications,
-        "↑ / ↓",
-        "Move",
-        ShortcutAction::MoveDown,
-    ),
     view(
         LauncherView::Notifications,
         "Enter",
@@ -301,7 +289,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Audio,
         "Tab",
-        "Switch outputs / inputs",
+        "Outputs / inputs",
         ShortcutAction::SwitchAudioLists,
     ),
     view(
@@ -313,14 +301,14 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(LauncherView::Audio, "Esc", "Back", ShortcutAction::Back),
     view(
         LauncherView::Dashboard,
-        "Arrows",
-        "Move cards and chips",
+        "← / →",
+        "Move",
         ShortcutAction::MoveDashboard,
     ),
     view(
         LauncherView::Dashboard,
-        "Enter / Space",
-        "Activate",
+        "Enter",
+        "Open",
         ShortcutAction::ActivateDashboard,
     ),
     view(LauncherView::Dashboard, "Esc", "Back", ShortcutAction::Back),
@@ -365,7 +353,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::SystemMonitor,
         "Delete",
-        "Terminate process",
+        "Terminate",
         ShortcutAction::DeleteItem,
     ),
     view(
@@ -376,7 +364,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     ),
     view(
         LauncherView::WindowGrid,
-        "h/j/k/l, arrows",
+        "hjkl, arrows",
         "Snap window",
         ShortcutAction::SnapWindow,
     ),
@@ -488,6 +476,16 @@ pub(crate) fn footer_hints_in(view: LauncherView, context: HintContext) -> Vec<H
         if !applies || (context.list_empty && acts_on_selection(shortcut.action)) {
             continue;
         }
+        // A floating card (Actions) names only what it does and how it
+        // closes: moving in it is obvious, and Esc closes it like Ctrl+K.
+        if view.floats()
+            && matches!(
+                shortcut.action,
+                ShortcutAction::MoveDown | ShortcutAction::Back
+            )
+        {
+            continue;
+        }
         let label = match context.enter_label {
             Some(label) if shortcut.keys == "Enter" => label,
             _ => shortcut.label,
@@ -500,7 +498,8 @@ pub(crate) fn footer_hints_in(view: LauncherView, context: HintContext) -> Vec<H
             hints.push(hint);
         }
     }
-    if view != LauncherView::Root && !hints.iter().any(|hint| hint.keys == "Esc") {
+    if view != LauncherView::Root && !view.floats() && !hints.iter().any(|hint| hint.keys == "Esc")
+    {
         hints.push(Hint {
             keys: "Esc",
             label: "Back",
@@ -512,28 +511,43 @@ pub(crate) fn footer_hints_in(view: LauncherView, context: HintContext) -> Vec<H
 /// Fill the footer's right half with label + keycap pairs (owner decision 4:
 /// one keycap style, no dot-joined string). Labels ellipsize so a long list can
 /// never widen the window.
+/// Labels of the main action in views where it is not on Enter.
+const MAIN_ACTIONS_OFF_ENTER: &[&str] = &["Play / pause", "Snap window"];
+
+/// Which hint is the view's main action (the accent one): the Enter hint,
+/// or, in a view without one, its play or snap hint.
+fn main_hint(hints: &[Hint]) -> Option<usize> {
+    hints
+        .iter()
+        .position(|hint| hint.keys == "Enter")
+        .or_else(|| {
+            hints
+                .iter()
+                .position(|hint| MAIN_ACTIONS_OFF_ENTER.contains(&hint.label))
+        })
+}
+
 pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
     use gtk::prelude::*;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
-    for hint in hints {
+    let main = main_hint(hints);
+    for (index, hint) in hints.iter().enumerate() {
         let pair = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let keycap = gtk::Label::new(Some(hint.keys));
-        keycap.add_css_class("keycap");
-        keycap.set_valign(gtk::Align::Center);
+        // Direction C: the view's main action is the one accent key.
+        let primary = main == Some(index);
+        let keycaps = crate::ui::keycaps(hint.keys, primary);
         let label = gtk::Label::new(Some(hint.label));
         label.add_css_class("view-hint-label");
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_valign(gtk::Align::Center);
-        // Direction C: the view's main action (Enter) is the one amber key.
-        if hint.keys == "Enter" {
-            keycap.add_css_class("primary");
+        if primary {
             label.add_css_class("primary");
         }
-        // Label first, then its key: "Open  Enter", like the root footer.
+        // Label first, then its keys: "Open ↵", like the root footer.
         pair.append(&label);
-        pair.append(&keycap);
+        pair.append(&keycaps);
         container.append(&pair);
     }
 }
@@ -541,6 +555,20 @@ pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_hint_is_enter_or_the_views_own_action() {
+        let hint = |keys, label| Hint { keys, label };
+        assert_eq!(
+            main_hint(&[hint("Up / Down", "Move"), hint("Enter", "Open")]),
+            Some(1)
+        );
+        assert_eq!(
+            main_hint(&[hint("Space", "Play / pause"), hint("Esc", "Back")]),
+            Some(0)
+        );
+        assert_eq!(main_hint(&[hint("Esc", "Back")]), None);
+    }
 
     #[test]
     fn every_action_has_a_table_entry_and_every_entry_has_a_handler() {
@@ -593,7 +621,9 @@ mod tests {
         assert!(!root.iter().any(|hint| hint.keys == "Delete"));
         let clipboard = footer_hints(LauncherView::Clipboard);
         assert!(has(&clipboard, "Esc", "Back"));
-        assert!(has(&clipboard, "Delete", "Delete entry"));
+        assert!(has(&clipboard, "Delete", "Delete"));
+        // Moving in a plain list goes without saying (the mock has no Move).
+        assert!(!clipboard.iter().any(|hint| hint.label == "Move"));
         let emoji = footer_hints(LauncherView::Emoji);
         assert!(has(&emoji, "Enter", "Pick first result"));
     }
