@@ -27,7 +27,11 @@ pub struct ProcessSummary {
 
 impl SystemSnapshot {
     pub fn memory_used_kib(&self) -> Option<u64> {
-        Some(self.memory_total_kib? - self.memory_available_kib?)
+        // MemAvailable is an estimate; never let it underflow the total.
+        Some(
+            self.memory_total_kib?
+                .saturating_sub(self.memory_available_kib?),
+        )
     }
 
     pub fn memory_used_percent(&self) -> Option<f32> {

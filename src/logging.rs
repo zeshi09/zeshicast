@@ -78,11 +78,7 @@ pub(crate) fn level_for(filters: &[(String, log::LevelFilter)], target: &str) ->
     let mut best: Option<(usize, log::LevelFilter)> = None;
 
     for (prefix, level) in filters {
-        let matches = if prefix.is_empty() {
-            true
-        } else {
-            target == prefix || target.starts_with(&format!("{prefix}::"))
-        };
+        let matches = prefix.is_empty() || target_under(target, prefix);
         if matches && best.is_none_or(|(len, _)| prefix.len() >= len) {
             best = Some((prefix.len(), *level));
         }
@@ -94,6 +90,17 @@ pub(crate) fn level_for(filters: &[(String, log::LevelFilter)], target: &str) ->
         None if is_own_target(target) => DEFAULT_OWN_LEVEL,
         None => DEFAULT_LEVEL,
     }
+}
+
+/// Whether `target` is `prefix` or a submodule of it (`prefix::…`). Runs for
+/// every log call, so it does not allocate; ASCII case is ignored like in
+/// [`parse_filters`], which lowercases what the user wrote (a `Gtk` target
+/// never matched the `gtk` it became).
+fn target_under(target: &str, prefix: &str) -> bool {
+    let (target, prefix) = (target.as_bytes(), prefix.as_bytes());
+    target.len() >= prefix.len()
+        && target[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && matches!(&target[prefix.len()..], [] | [b':', b':', ..])
 }
 
 /// Whether `target` belongs to this crate (`zeshicast` or a submodule of it).
@@ -186,6 +193,10 @@ mod tests {
         let filters = parse_filters("info,zeshicast::services=trace");
 
         assert_eq!(level_for(&filters, "gtk"), log::LevelFilter::Info);
+        assert!(target_under("Gtk", "gtk"));
+        assert!(target_under("zeshicast::ui", "zeshicast"));
+        assert!(!target_under("zeshicast-extra", "zeshicast"));
+        assert!(!target_under("zeshicast:x", "zeshicast"));
         assert_eq!(
             level_for(&filters, "zeshicast::search"),
             log::LevelFilter::Info

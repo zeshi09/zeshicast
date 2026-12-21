@@ -126,10 +126,10 @@ pub(crate) struct Pusher<T> {
 }
 
 impl<T> Clone for Pusher<T> {
+    /// Counted like the first sender: `Drop` uncounts every one, and an
+    /// uncounted clone closed the stream for the senders still alive.
     fn clone(&self) -> Self {
-        Self {
-            mailbox: Arc::clone(&self.mailbox),
-        }
+        self.mailbox.pusher()
     }
 }
 
@@ -496,6 +496,17 @@ mod tests {
         // future finishes, so this is "the result arrived and was discarded".
         pump_until(&ctx, || Rc::strong_count(&delivered) == 1);
         assert!(!delivered.get());
+    }
+
+    #[test]
+    fn a_cloned_pusher_keeps_the_stream_open() {
+        let mailbox = Mailbox::<u32>::new();
+        let first = mailbox.pusher();
+        let second = first.clone();
+        drop(first);
+        assert!(second.send(1), "dropping one clone closed the stream");
+        drop(second);
+        assert!(!mailbox.push(2), "the last sender's drop ends the stream");
     }
 
     #[test]

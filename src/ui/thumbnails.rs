@@ -215,10 +215,18 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn check_dimensions(header: &[u8]) -> io::Result<(u32, u32)> {
     let (width, height) =
         image_dimensions(header).ok_or_else(|| io::Error::other("unrecognised image format"))?;
-    let (w, h) = (
-        i32::try_from(width).unwrap_or(i32::MAX),
-        i32::try_from(height).unwrap_or(i32::MAX),
-    );
+    // A zero side made "0 x 2^31" pass the pixel cap (the product is 0), and
+    // the caller's `as i32` then turned the other side negative.
+    let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+        return Err(io::Error::other(format!(
+            "image is {width}x{height}, over the pixel limit"
+        )));
+    };
+    if w == 0 || h == 0 {
+        return Err(io::Error::other(format!(
+            "image is {width}x{height}, empty"
+        )));
+    }
     if over_pixel_cap(w, h) {
         return Err(io::Error::other(format!(
             "image is {width}x{height}, over the pixel limit"
@@ -497,6 +505,25 @@ mod tests {
         assert_eq!(image_dimensions(b"not an image"), None);
         assert!(check_dimensions(b"not an image").is_err());
         assert!(check_dimensions(&gif).is_ok());
+    }
+
+    #[test]
+    fn an_empty_or_huge_side_is_refused() {
+        let gif = |w: u16, h: u16| {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend_from_slice(&w.to_le_bytes());
+            gif.extend_from_slice(&h.to_le_bytes());
+            gif
+        };
+        assert!(check_dimensions(&gif(0, 240)).is_err());
+        assert!(check_dimensions(&gif(320, 0)).is_err());
+        // 0 x 2^31: the product passed the cap, the cast went negative.
+        let mut bmp = vec![0u8; 26];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&0i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert_eq!(image_dimensions(&bmp), Some((0, 1 << 31)));
+        assert!(check_dimensions(&bmp).is_err());
     }
 
     #[test]

@@ -434,8 +434,10 @@ fn tick_clock_while_mapped(outer: &GtkBox, clock_tick: Rc<dyn Fn()>) {
         let timer = Rc::clone(&timer);
         move |_| {
             clock_tick();
-            if timer.take().is_some() {
-                timer.set(None);
+            // Already ticking: keep that timer (taking it out and dropping
+            // the id would leave it running with nothing able to stop it).
+            if let Some(id) = timer.take() {
+                timer.set(Some(id));
                 return;
             }
             let clock_tick = Rc::clone(&clock_tick);

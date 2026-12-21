@@ -9,6 +9,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# A newer push to the same PR supersedes the running checks. Pushes to main
+# all run to the end: the package-build leg fills the binary cache.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Least privilege: every job here only reads the repository (zizmor:
 # excessive-permissions).
 permissions:
@@ -18,6 +24,9 @@ jobs:
   rust:
     name: Rust / ${{ matrix.name }}
     runs-on: ubuntu-latest
+    # Warm runs take under a minute; a cold cache a few. A hung test must not
+    # burn the default 6 hours.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +60,8 @@ jobs:
   nix:
     name: Nix / ${{ matrix.name }}
     runs-on: ubuntu-latest
+    # Warm legs take 2-6 minutes; a cold store (no cache hits) much longer.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +121,7 @@ jobs:
   supply-chain:
     name: Supply Chain
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

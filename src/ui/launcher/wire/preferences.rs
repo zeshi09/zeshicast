@@ -44,7 +44,7 @@ impl PreferenceFieldCommit {
         *self.timer.borrow_mut() = Some(id);
     }
 
-    fn commit(&self) {
+    fn commit(self: &Rc<Self>) {
         self.disarm();
         self.dirty.set(false);
         let key = self.key.clone();
@@ -82,6 +82,7 @@ impl PreferenceFieldCommit {
                 let value = value.clone();
                 let launcher = Rc::clone(&self.launcher);
                 let status_strip = self.status_strip.clone();
+                let state = Rc::clone(self);
                 crate::ui::show_confirmation_panel(
                     &self.window,
                     "Lower clipboard retention",
@@ -99,13 +100,18 @@ impl PreferenceFieldCommit {
                         let outcome = launcher
                             .borrow_mut()
                             .update_preference(key.clone(), value.clone());
-                        if let Err(error) = outcome {
-                            let path = launcher.borrow().config_dir().join("preferences.toml");
-                            crate::ui::show_toast_osd(
-                                None,
-                                crate::ui::ToastKind::Error,
-                                &format!("Could not save {key} to {}: {error}", path.display()),
-                            );
+                        match outcome {
+                            // The field was reverted before the panel opened;
+                            // it shows the confirmed value again.
+                            Ok(_) => state.revert_to(&value),
+                            Err(error) => {
+                                let path = launcher.borrow().config_dir().join("preferences.toml");
+                                crate::ui::show_toast_osd(
+                                    None,
+                                    crate::ui::ToastKind::Error,
+                                    &format!("Could not save {key} to {}: {error}", path.display()),
+                                );
+                            }
                         }
                         apply_status_strip_preferences(&status_strip, &launcher);
                     },
@@ -113,11 +119,13 @@ impl PreferenceFieldCommit {
                 return;
             }
         }
-        match self
+        // Bound first: the Err arm reads the launcher's config dir, which
+        // panicked while the match still held the mutable borrow.
+        let outcome = self
             .launcher
             .borrow_mut()
-            .update_preference(key.clone(), value.clone())
-        {
+            .update_preference(key.clone(), value.clone());
+        match outcome {
             Ok(_) => {
                 if typed != value {
                     self.revert_to(&value);

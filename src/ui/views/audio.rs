@@ -560,7 +560,11 @@ fn populate_audio_device_list(
             row.set_widget_name(&format!("audio_dev:{id}"));
             let row_weak = row.downgrade();
             let gesture = gtk::GestureClick::new();
-            gesture.connect_released(move |_, _, _, _| {
+            gesture.connect_released(move |gesture, _, _, _| {
+                // Claimed, so the list's own single-click activation (it
+                // sees the same release after the row) does not run the
+                // row a second time.
+                gesture.set_state(gtk::EventSequenceState::Claimed);
                 if let Some(r) = row_weak.upgrade() {
                     r.activate();
                 }

@@ -131,7 +131,7 @@ pub(crate) fn uri_list_paths(uri_list: &str) -> Vec<String> {
         .collect()
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

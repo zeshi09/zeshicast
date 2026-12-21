@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -510,47 +509,29 @@ fn command_json_value(program: &str, args: &[&str]) -> Option<serde_json::Value>
     serde_json::from_str(text).ok()
 }
 
-fn command_output_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+/// The most a compositor reply may be: a busy session's `get_tree` is a few
+/// hundred KiB; a reply past this is not read into memory.
+const WINDOW_QUERY_STDOUT_CAP: usize = 16 << 20;
 
-    // Drain the pipe on a worker thread (M-5). A child that writes more than the
-    // 64 KiB pipe buffer blocks in `write` and therefore never exits; the
-    // watchdog below would read that as a hang, kill the child and throw its
-    // output away -- which is exactly what a big `swaymsg -t get_tree` looks
-    // like.
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut stdout = stdout;
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-
-    let started_at = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started_at.elapsed() >= timeout => {
-                // Killing closes the pipe, which releases the reader thread.
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => return None,
-        }
-    };
-
-    Some(Output {
-        status,
-        stdout: reader.join().ok()?,
-        stderr: Vec::new(),
-    })
+/// Run a compositor query under a deadline. `process::run_capped` drains the
+/// pipe on a thread (M-5: a big `swaymsg -t get_tree` would otherwise block
+/// in `write` and look like a hang), caps what it keeps, and kills and reaps
+/// the child on every path; the hand-rolled loop here read without a cap and
+/// left the child unreaped when `try_wait` failed.
+fn command_output_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<crate::process::CappedRun> {
+    let run = crate::process::run_capped(
+        Command::new(program).args(args),
+        timeout,
+        WINDOW_QUERY_STDOUT_CAP,
+        0,
+    )
+    .ok()?;
+    // A cut-off reply is not valid JSON; better none than a parse error.
+    (!run.timed_out && !run.stdout_truncated).then_some(run)
 }
 
 fn window_snapshot_actions(snapshot: &WindowSnapshot, mode: &WindowSearchQuery) -> Vec<Action> {

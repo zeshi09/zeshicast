@@ -91,9 +91,22 @@ fn expand(template: &str, context: &PlaceholderContext<'_>, shell_escape: bool) 
         // delimiter was quoted. Checked before the comment rule, because a `#`
         // inside a body is just text (P1.3b).
         if shell_escape && let Some(heredoc) = heredoc {
-            match render_placeholder(placeholder.trim(), context) {
-                Some(value) if heredoc_can_hold(&heredoc, &value) => {
-                    output.push_str(&heredoc_escape(&value, heredoc.quoted));
+            // The shell compares whole body lines with the delimiter, so the
+            // check covers the line the value lands on: the text before it on
+            // its first line and after it on its last ("E{{clipboard}}" with
+            // "OF\nid" makes an "EOF" line that would close the body early).
+            let line_prefix = output.rsplit('\n').next().unwrap_or_default();
+            let line_suffix = after_end[2..].split('\n').next().unwrap_or_default();
+            let escaped = render_placeholder(placeholder.trim(), context)
+                .map(|value| heredoc_escape(&value, heredoc.quoted));
+            match escaped {
+                Some(escaped)
+                    if heredoc_can_hold(
+                        &heredoc,
+                        &format!("{line_prefix}{escaped}{line_suffix}"),
+                    ) =>
+                {
+                    output.push_str(&escaped);
                 }
                 // Unknown placeholder, or a value that contains the delimiter
                 // line: no escaping can keep the body intact, so the template is
@@ -699,18 +712,46 @@ fn render_placeholder(placeholder: &str, context: &PlaceholderContext<'_>) -> Op
     Some(value)
 }
 
+/// A random (version 4) UUID. It used to be built from the clock alone: the
+/// last block was always zero and two `{{uuid}}` in one template could match.
 fn generate_simple_uuid() -> String {
-    use std::time::UNIX_EPOCH;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p1 = (nanos & 0xFFFFFFFF) as u32;
-    let p2 = ((nanos >> 32) & 0xFFFF) as u16;
-    let p3 = (((nanos >> 48) & 0x0FFF) | 0x4000) as u16;
-    let p4 = (((nanos >> 60) & 0x3FFF) | 0x8000) as u16;
-    let p5 = ((nanos >> 72) & 0xFFFFFFFFFFFF) as u64;
-    format!("{p1:08x}-{p2:04x}-{p3:04x}-{p4:04x}-{p5:012x}")
+    let mut bytes = random_uuid_bytes();
+    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // RFC 4122 variant
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// 16 bytes from the kernel's random source; the clock and a counter only if
+/// that fails (it does not on Linux), so two calls still differ.
+fn random_uuid_bytes() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match rustix::rand::getrandom(&mut bytes[filled..], rustix::rand::GetRandomFlags::empty()) {
+            Ok(read) => filled += read,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let nanos = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+                bytes[8..].copy_from_slice(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                break;
+            }
+        }
+    }
+    bytes
 }
 
 /// Whether a strftime template is invalid: chrono yields `Item::Error` for
@@ -1122,6 +1163,19 @@ mod tests {
     }
 
     #[test]
+    fn two_uuids_in_one_template_differ_and_are_version_4() {
+        let context = PlaceholderContext::new("", None);
+        let result = expand_placeholders("{{uuid}} {{uuid}}", &context);
+        let (first, second) = result.split_once(' ').unwrap();
+        assert_ne!(first, second);
+        for uuid in [first, second] {
+            assert_eq!(&uuid[14..15], "4", "{uuid}");
+            assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"), "{uuid}");
+            assert_ne!(&uuid[24..], "000000000000", "{uuid}");
+        }
+    }
+
+    #[test]
     fn a_placeholder_in_a_heredoc_body_is_escaped_for_that_body() {
         let ctx = PlaceholderContext::new("", Some(&"$(touch /tmp/pwned)".to_string()));
         let expanded = expand_placeholders_shell("cat <<EOF\n{{clipboard}}\nEOF\n", &ctx);
@@ -1156,6 +1210,43 @@ mod tests {
             expanded, "cat <<EOF\n{{clipboard}}\nEOF\n",
             "a value that ends the here-document must not be inserted"
         );
+    }
+
+    #[test]
+    fn a_value_that_completes_the_delimiter_with_its_line_is_not_substituted() {
+        // Text before the placeholder ("E") or after it ("F") joins the value's
+        // first or last line: the shell would see an "EOF" line and run "id".
+        let ctx = PlaceholderContext::new("", Some(&"OF\nid".to_string()));
+        let before = "cat <<EOF\nE{{clipboard}}\nEOF\n";
+        assert_eq!(expand_placeholders_shell(before, &ctx), before);
+
+        let ctx = PlaceholderContext::new("", Some(&"id\nEO".to_string()));
+        let after = "cat <<EOF\n{{clipboard}}F\nEOF\n";
+        assert_eq!(expand_placeholders_shell(after, &ctx), after);
+
+        // A harmless value on the same line still goes in.
+        let ctx = PlaceholderContext::new("", Some(&"x".to_string()));
+        assert_eq!(
+            expand_placeholders_shell(before, &ctx),
+            "cat <<EOF\nEx\nEOF\n"
+        );
+    }
+
+    #[test]
+    fn a_split_delimiter_cannot_run_a_command() {
+        let marker = std::env::temp_dir().join(format!("zeshicast-hd2-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let ctx = PlaceholderContext::new(
+            "",
+            Some(&format!("OF\ntouch {}\ncat <<EOF", marker.display())),
+        );
+        let expanded = expand_placeholders_shell("cat <<EOF\nE{{clipboard}}\nEOF\n", &ctx);
+
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&expanded)
+            .output();
+        assert!(!marker.exists(), "value executed: {expanded}");
     }
 
     #[test]

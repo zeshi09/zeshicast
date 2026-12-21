@@ -23,6 +23,10 @@ fn open(config_dir: &Path) -> Result<Connection> {
     }
     let db_path = config_dir.join(DB_FILE);
     let mut conn = Connection::open(&db_path)?;
+    // The daemon and the CLI share the file: a writer waits up to 5 s for the
+    // other instead of failing with SQLITE_BUSY. rusqlite opens with this
+    // timeout already; it is set here so the code does not rely on that.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     // P4.4: this used to be a silent `let _ =`. The database holds clipboard
     // history, so failing to restrict it to 0600 is worth a journal entry.
     if let Err(error) = secure_database_permissions(&db_path) {

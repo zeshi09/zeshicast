@@ -60,11 +60,23 @@ OUT="$(cd "$OUT" && pwd)"
 # The palette is 900px wide, centred on the 1600x1000 output.
 CROP="900x760+350+120"
 
+# A run that fails halfway (set -e) still removes its temp dirs and stops the
+# D-Bus daemon; the nested session's own children are stopped by the
+# subshell's trap (and by the PID namespace, when unshare is available).
+CLEANUP_DIRS=()
+CLEANUP_PIDS=()
+cleanup() {
+  [ "${#CLEANUP_PIDS[@]}" -eq 0 ] || kill "${CLEANUP_PIDS[@]}" 2>/dev/null || true
+  [ "${#CLEANUP_DIRS[@]}" -eq 0 ] || rm -rf "${CLEANUP_DIRS[@]}"
+}
+trap cleanup EXIT
+
 capture() {
   local THEME="$1"; shift
   local RUN_DIR TH RUNTIME RAW
   RUN_DIR="$(mktemp -d /tmp/zr-XXXXXX)"
   TH="$(mktemp -d /tmp/zrh-XXXXXX)"
+  CLEANUP_DIRS+=("$RUN_DIR" "$TH")
   RUNTIME="$RUN_DIR/runtime"
   RAW="$RUN_DIR/raw"
   mkdir -p -m 0700 "$RUNTIME"
@@ -130,12 +142,15 @@ EOS
   dbus-daemon --session --address="unix:path=$RUNTIME/bus" --nofork --nopidfile \
     >"$RUN_DIR/dbus.log" 2>&1 &
   local DBUSPID=$!
+  CLEANUP_PIDS+=("$DBUSPID")
   cat > "$RUNTIME/sway.conf" <<'EOC'
 output HEADLESS-1 resolution 1600x1000 bg #5f6f80 solid_color
 default_border none
 EOC
 
   (
+    # Stop pipewire, mpv, sway and the daemon however this subshell ends.
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
     unset WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE DISPLAY PIPEWIRE_REMOTE
     export XDG_RUNTIME_DIR="$RUNTIME"
     export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${README_RENDERER:-pixman}"
@@ -219,6 +234,8 @@ EOC
   local errors
   errors="$(grep -c "Theme parser error" "$RUN_DIR/daemon.log" || true)"
   for png in "$RAW"/*.png; do
+    # No frames at all: the glob stays literal; report 0 frames below.
+    [ -e "$png" ] || continue
     local name
     name="$(basename "$png" .png)"
     [ "$THEME" = dark ] || name="$name-light"

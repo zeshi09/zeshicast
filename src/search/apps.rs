@@ -66,7 +66,7 @@ pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
 
     let mut sources = Vec::new();
     for dir in dirs {
-        collect_desktop_files(&dir, &dir, &mut sources);
+        collect_desktop_files(&dir, &dir, &mut sources, &mut HashSet::new());
     }
 
     let current_desktops = env::var("XDG_CURRENT_DESKTOP")
@@ -83,7 +83,21 @@ pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
 
 /// Reads every `.desktop` file under `dir`, recursively, in directory order.
 /// The desktop-file id is the path relative to `root` with `/` turned into `-`.
-fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<DesktopSource>) {
+/// Symlinked directories are followed (NixOS profiles are made of them), but
+/// each real directory once: a link back up the tree read it again for every
+/// level the kernel allowed and listed its apps under ever longer ids.
+fn collect_desktop_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<DesktopSource>,
+    visited: &mut HashSet<PathBuf>,
+) {
+    let Ok(real) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(real) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -93,7 +107,7 @@ fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<DesktopSource>) 
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            collect_desktop_files(root, &path, out);
+            collect_desktop_files(root, &path, out, visited);
             continue;
         }
         if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
@@ -529,6 +543,20 @@ fn packaging_label(desktop_path: Option<&str>) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symlink_loop_lists_each_app_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        fs::create_dir_all(apps.join("sub")).unwrap();
+        fs::write(apps.join("sub/foo.desktop"), "[Desktop Entry]\nName=Foo\n").unwrap();
+        std::os::unix::fs::symlink(&apps, apps.join("sub/loop")).unwrap();
+
+        let mut sources = Vec::new();
+        collect_desktop_files(&apps, &apps, &mut sources, &mut HashSet::new());
+        let ids: Vec<&str> = sources.iter().map(|source| source.id.as_str()).collect();
+        assert_eq!(ids, ["sub-foo.desktop"]);
+    }
 
     #[test]
     fn desktop_actions_do_not_override_main_entry() {

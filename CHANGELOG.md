@@ -9,6 +9,71 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-21
+
+### Fixed
+
+- Saving a snippet, saving or removing an alias, Ctrl+Z (undo) and a
+  preference that failed to save could crash the palette (a RefCell was
+  still borrowed while the list refreshed).
+- Paste through wtype (Enter on clipboard and snippets with "Paste") typed
+  "-M ctrl v -m ctrl" as text instead of pressing Ctrl+V.
+- A value substituted into a here-document could complete the delimiter
+  with the text around the placeholder (`E{{clipboard}}` with "OF…") and run
+  the rest as commands; such a value is now left unsubstituted.
+- A client could not close its own transient notification over D-Bus
+  (`CloseNotification` was ignored), and the close signal was sent while
+  the notification state was locked.
+- Saved Wi-Fi profiles are read from NetworkManager over D-Bus again (the
+  call used did not exist, so nmcli was spawned every time).
+- A hung media player could freeze the palette for a moment when a media
+  key was pressed while the poller was asking it.
+- A copied event stream from a worker could close for every sender when one
+  copy was dropped.
+- A watcher child failing to start after the daemon exited no longer
+  allocates between fork and exec.
+- The `git-log` example command works: the workspace is a path under your
+  home directory and an empty query lists the whole history.
+- Notification icons sent as a file path show on NixOS (icon directories
+  there are links into /nix/store) and when the home directory is a link.
+- Covers whose path has spaces or non-ASCII characters are shown (Media and
+  the dashboard); a remote cover that fails to load no longer leaves the
+  previous track's cover up.
+- Ctrl shortcuts work with Caps Lock on.
+- Backspace goes back from a view opened from a search query.
+- Snapping a window no longer blocks the palette, and a failed snap says so
+  instead of "Applied".
+- One click on an audio device activates it once; a webcam is no longer
+  taken for the default microphone, nor camera streams for audio streams;
+  volume changes update promptly while PipeWire is busy.
+- Network speeds in System monitor no longer read 0 for every interface but
+  the first; saved Wi-Fi and VPN names with `:` are recognised by the nmcli
+  fallback; two Wi-Fi operations no longer clear each other's progress.
+- Copying to the clipboard can no longer freeze the palette when `wl-copy`
+  or `xclip` hangs on a large text; a text copied again shows its new age.
+- After confirming a lower clipboard retention, the field shows the new
+  value. A stopped AI answer says "Cancelled". Clicking an emoji category
+  keeps the typed search.
+- Typing `system` lists the system actions; `CALC 2+2` and `SHELL ls` work in
+  any letter case; a JSON command found by name shows its result list.
+- The calculator shows large whole numbers (1e20) instead of
+  9223372036854775807. `{{uuid}}` is a random version-4 UUID (two in one
+  template used to be equal).
+- Extension actions that open a `file://` URL need the `filesystem`
+  permission, as declared, instead of being refused; a `network`-only
+  extension can no longer open local files that way.
+- Extension registry and package downloads refuse redirects to plain http.
+- An AI or translate endpoint ending in `/` works; a streamed AI reply line
+  is capped at 1 MiB.
+- Config export fails instead of writing a truncated archive or an empty
+  command file; two imports within one second no longer collide.
+- Service search no longer hangs on an unresponsive `systemctl --user`; the
+  niri layout watcher stops when nothing listens to it any more.
+- A symlink loop in an applications directory no longer lists apps several
+  times. `RUST_LOG` filters match targets in any case.
+- The extension template answers with the request's own JSON-RPC id;
+  `scripts/install-user.sh` handles an install path with `&`, `|` or `\`.
+
 ## [0.7.0] — 2026-12-21
 
 ### Changed

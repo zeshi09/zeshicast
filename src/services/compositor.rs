@@ -235,10 +235,15 @@ fn watch_layout_niri_once(emit: &impl Fn(String) -> bool) -> bool {
                         .collect();
                 }
                 let idx = layouts["current_idx"].as_u64().map(|i| i as usize);
-                emit_layout_change(emit, &names, &mut last_idx, idx);
+                if !emit_layout_change(emit, &names, &mut last_idx, idx) {
+                    // Nobody listens any more: stop (the guard ends the stream).
+                    return false;
+                }
             } else if let Some(payload) = event.get("KeyboardLayoutSwitched") {
                 let idx = payload["idx"].as_u64().map(|i| i as usize);
-                emit_layout_change(emit, &names, &mut last_idx, idx);
+                if !emit_layout_change(emit, &names, &mut last_idx, idx) {
+                    return false;
+                }
             }
         }
 
@@ -250,18 +255,22 @@ fn watch_layout_niri_once(emit: &impl Fn(String) -> bool) -> bool {
     }
 }
 
+/// Emit the layout `idx` names when it changed. Returns `false` once the
+/// consumer is gone, so the reader stops instead of draining niri's stream
+/// for nobody.
 fn emit_layout_change(
     emit: &impl Fn(String) -> bool,
     names: &[String],
     last_idx: &mut Option<usize>,
     idx: Option<usize>,
-) {
-    let Some(idx) = idx else { return };
+) -> bool {
+    let Some(idx) = idx else { return true };
     // Don't fire on the initial state, only on an actual change.
     let changed = last_idx.is_some_and(|prev| prev != idx);
     *last_idx = Some(idx);
-    if changed && let Some(name) = names.get(idx) {
-        let _ = emit(layout_short_code(name));
+    match names.get(idx) {
+        Some(name) if changed => emit(layout_short_code(name)),
+        _ => true,
     }
 }
 
@@ -410,6 +419,18 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gone_consumer_stops_the_layout_reader() {
+        let names = vec!["English (US)".to_string(), "Russian".to_string()];
+        let mut last = None;
+        let gone = |_: String| false;
+        // The initial state emits nothing, so it never asks.
+        assert!(emit_layout_change(&gone, &names, &mut last, Some(0)));
+        assert!(!emit_layout_change(&gone, &names, &mut last, Some(1)));
+        let listening = |_: String| true;
+        assert!(emit_layout_change(&listening, &names, &mut last, Some(0)));
+    }
 
     #[test]
     fn the_focused_app_id_is_read_from_niri_and_sway() {

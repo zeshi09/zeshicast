@@ -628,14 +628,12 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     sidebar_scroller.add_css_class("pref-sidebar");
     sidebar_scroller.set_vexpand(true);
 
-    let sidebar_clone = sidebar.clone();
     let stack_clone = content_stack.clone();
     sidebar.connect_row_activated(move |_, row| {
         let index = row.index() as usize;
         if let Some(section) = PREFERENCE_SECTIONS.get(index) {
             stack_clone.set_visible_child_name(section.name);
         }
-        let _ = &sidebar_clone;
     });
 
     if let Some(row) = sidebar.row_at_index(0) {

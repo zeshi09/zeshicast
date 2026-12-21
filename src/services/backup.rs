@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::config::{EXPORT_SECRETS_PREFERENCE_KEY, load_preferences, unix_now, write_preferences};
 use crate::services::db_key::{KEY_FILE, export_key};
 
+/// The one top-level directory of an export archive.
+const ARCHIVE_ROOT: &str = "zeshicast";
+
 pub fn export_config_with_options(
     config_dir: &Path,
     dest: &Path,
@@ -24,9 +27,8 @@ pub fn export_config_with_options(
     let staging = tempfile::Builder::new()
         .prefix(".zeshicast-export-")
         .tempdir_in(parent)?;
-    let staged_config = staging
-        .path()
-        .join(config_dir.file_name().unwrap_or_default());
+    // The archive's root is always `zeshicast/`: import accepts nothing else.
+    let staged_config = staging.path().join(ARCHIVE_ROOT);
     fs::create_dir_all(&staged_config)?;
 
     copy_config_sanitized(
@@ -60,7 +62,9 @@ fn export_config_dir(config_dir: &Path, dest: &Path) -> io::Result<()> {
     // target's content (M-12).
     let base = config_dir.parent().unwrap_or(Path::new("/"));
     append_tree(&mut builder, base, config_dir)?;
-    builder.finish()?;
+    // Finish the gzip stream too: left to `Drop`, a failed trailer write (a
+    // full disk) was swallowed and a truncated archive reported as saved.
+    builder.into_inner()?.finish()?;
     Ok(())
 }
 
@@ -217,7 +221,9 @@ fn copy_config_file(
     if !include_secrets && is_command_toml(child_relative) {
         // `[env]` values are frequently tokens, so the safe export drops the
         // table (M-12).
-        let content = fs::read_to_string(path).unwrap_or_default();
+        // An unreadable command fails the export instead of being archived
+        // as an empty file.
+        let content = fs::read_to_string(path)?;
         return fs::write(dest_path, strip_env_table(&content));
     }
     fs::copy(path, dest_path)?;
@@ -421,7 +427,9 @@ pub(crate) fn import_config_with_limits(
 
     extract_archive(src, staging, limits)?;
 
-    let imported = staging.join(config_dir.file_name().unwrap_or_default());
+    // Members are only ever extracted under `zeshicast/`
+    // (`member_is_extractable`), whatever the config dir itself is called.
+    let imported = staging.join(ARCHIVE_ROOT);
     if !imported.is_dir() {
         return Err(io::Error::other("archive missing zeshicast/ directory"));
     }
@@ -431,7 +439,7 @@ pub(crate) fn import_config_with_limits(
     // old config is kept as a `.zeshicast-backup-*` sibling: a "safe" export
     // carries no history, so deleting it here used to destroy `zeshicast.db`
     // and the rest of the local state (N-8). On failure, restore it.
-    let backup = parent.join(format!(".zeshicast-backup-{}", unix_now()));
+    let backup = free_backup_path(parent, unix_now());
     let had_old = config_dir.exists();
     // The storage worker keeps one long-lived connection per config dir
     // (R4.2): close it before the swap, so the old database is flushed and no
@@ -466,6 +474,19 @@ pub(crate) fn import_config_with_limits(
 }
 
 const BACKUPS_TO_KEEP: usize = 3;
+
+/// A `.zeshicast-backup-<stamp>` path that does not exist yet. The stamp is
+/// in seconds, so a second import within the same second takes the next
+/// number instead of failing to move the config onto the first backup.
+fn free_backup_path(parent: &Path, mut stamp: i64) -> PathBuf {
+    loop {
+        let path = parent.join(format!(".zeshicast-backup-{stamp}"));
+        if !path.exists() {
+            return path;
+        }
+        stamp += 1;
+    }
+}
 
 /// Keep only the newest `.zeshicast-backup-*` siblings: each one holds the
 /// old database and possibly its key (R1.9).
@@ -555,7 +576,7 @@ fn member_is_extractable(path: &Path, entry_type: tar::EntryType) -> io::Result<
     }
     let mut components = path.components();
     match components.next() {
-        Some(Component::Normal(root)) if root == "zeshicast" => {}
+        Some(Component::Normal(root)) if root == ARCHIVE_ROOT => {}
         _ => {
             return Err(io::Error::other(format!(
                 "member outside zeshicast/: {member}"
@@ -673,6 +694,21 @@ fn reject_symlinks(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::config::unix_now;
+
+    #[test]
+    fn a_second_backup_in_the_same_second_gets_its_own_name() {
+        let dir = test_dir("backup-name");
+        fs::create_dir_all(dir.join(".zeshicast-backup-100")).unwrap();
+        assert_eq!(
+            free_backup_path(&dir, 100),
+            dir.join(".zeshicast-backup-101")
+        );
+        assert_eq!(
+            free_backup_path(&dir, 200),
+            dir.join(".zeshicast-backup-200")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

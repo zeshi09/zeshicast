@@ -86,7 +86,11 @@ check_unit_conflict
 render_template() {
   local src="$1"
   local dst="$2"
-  sed "s|@BIN@|$BIN_DIR|g" "$src" >"$dst"
+  # `\`, `&` and the `|` separator are special in a sed replacement; a bin
+  # dir containing one would corrupt the unit or fail.
+  local bin_escaped
+  bin_escaped="$(printf '%s' "$BIN_DIR" | sed 's/[\\&|]/\\&/g')"
+  sed "s|@BIN@|$bin_escaped|g" "$src" >"$dst"
 }
 
 cd "$ROOT_DIR"

@@ -5,10 +5,12 @@ set -eu
 
 request=$(head -n 1)
 method=$(printf '%s' "$request" | jq -r '.method')
+# Every reply carries the request's own id (JSON-RPC 2.0).
+request_id=$(printf '%s' "$request" | jq -c '.id')
 protocol=$(printf '%s' "$request" | jq -r '.params.protocol')
 
-reply() { jq -cn --argjson result "$1" '{jsonrpc: "2.0", id: 1, result: $result}'; }
-fail() { jq -cn --arg message "$1" '{jsonrpc: "2.0", id: 1, error: {code: -32600, message: $message}}'; }
+reply() { jq -cn --argjson id "$request_id" --argjson result "$1" '{jsonrpc: "2.0", id: $id, result: $result}'; }
+fail() { jq -cn --argjson id "$request_id" --arg message "$1" '{jsonrpc: "2.0", id: $id, error: {code: -32600, message: $message}}'; }
 
 if [ "$protocol" != 1 ]; then
   fail "template speaks protocol 1, host sent $protocol"
@@ -30,6 +32,6 @@ case "$method" in
     reply "$(jq -cn --arg id "$id" '{success: true, notify: ("Template ran " + $id)}')"
     ;;
   *)
-    jq -cn --arg m "$method" '{jsonrpc: "2.0", id: 1, error: {code: -32601, message: ("unknown method " + $m)}}'
+    jq -cn --argjson id "$request_id" --arg m "$method" '{jsonrpc: "2.0", id: $id, error: {code: -32601, message: ("unknown method " + $m)}}'
     ;;
 esac

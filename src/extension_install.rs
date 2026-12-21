@@ -371,31 +371,113 @@ pub fn read_registry(source: &str) -> Result<String, String> {
     }
 }
 
-/// HTTPS download with a size cap.
+/// How many redirects a download follows.
+const MAX_REDIRECTS: usize = 5;
+
+/// HTTPS download with a size cap. Redirects are followed here, not by
+/// ureq: it follows `Location` to any scheme, so an https registry could be
+/// sent on over plain http (where nothing checks a registry's bytes).
 pub fn download(url: &str) -> io::Result<Vec<u8>> {
-    if !url.starts_with("https://") {
-        return Err(io::Error::other("only https:// URLs are downloaded"));
-    }
-    let response = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(std::time::Duration::from_secs(60))
-        .call()
-        .map_err(io::Error::other)?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(DOWNLOAD_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > DOWNLOAD_LIMIT {
-        return Err(io::Error::other(format!(
-            "larger than {DOWNLOAD_LIMIT} bytes"
-        )));
+        .build();
+    let mut current = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        if !current.starts_with("https://") {
+            return Err(io::Error::other(format!(
+                "only https:// URLs are downloaded, not {current}"
+            )));
+        }
+        let response = agent.get(&current).call().map_err(io::Error::other)?;
+        if (300..400).contains(&response.status()) {
+            let location = response
+                .header("location")
+                .ok_or_else(|| io::Error::other("a redirect without a Location"))?;
+            current = redirect_target(&current, location)?;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(DOWNLOAD_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > DOWNLOAD_LIMIT {
+            return Err(io::Error::other(format!(
+                "larger than {DOWNLOAD_LIMIT} bytes"
+            )));
+        }
+        return Ok(bytes);
     }
-    Ok(bytes)
+    Err(io::Error::other(format!(
+        "more than {MAX_REDIRECTS} redirects"
+    )))
+}
+
+/// Where a redirect from `current` to `location` goes: an absolute URL as it
+/// is (the download loop checks its scheme), a scheme-relative one on https,
+/// a path on the current origin. Other relative forms are refused.
+fn redirect_target(current: &str, location: &str) -> io::Result<String> {
+    // The relative forms first: a path may carry "://" in its query
+    // ("/download?next=https://…") without being an absolute URL.
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("https://{rest}"));
+    }
+    if location.starts_with('/') {
+        let after_scheme = current.find("://").map_or(0, |at| at + 3);
+        let origin_end = current[after_scheme..]
+            .find(['/', '?', '#'])
+            .map_or(current.len(), |at| after_scheme + at);
+        return Ok(format!("{}{location}", &current[..origin_end]));
+    }
+    if location.contains("://") {
+        return Ok(location.to_string());
+    }
+    Err(io::Error::other(format!(
+        "unsupported redirect to {location}"
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_redirect_with_a_url_in_its_query_stays_on_the_origin() {
+        assert_eq!(
+            redirect_target(
+                "https://example.org/registry/index.json",
+                "/download?next=https://other.test/x"
+            )
+            .unwrap(),
+            "https://example.org/download?next=https://other.test/x"
+        );
+    }
+
+    #[test]
+    fn a_redirect_keeps_its_scheme_visible_to_the_https_check() {
+        let from = "https://example.org/registry/index.json?x=1";
+        assert_eq!(
+            redirect_target(from, "http://evil.test/r.json").unwrap(),
+            "http://evil.test/r.json",
+            "an absolute http target must reach the scheme check as http"
+        );
+        assert_eq!(
+            redirect_target(from, "//cdn.example.org/r.json").unwrap(),
+            "https://cdn.example.org/r.json"
+        );
+        assert_eq!(
+            redirect_target(from, "/v2/r.json").unwrap(),
+            "https://example.org/v2/r.json"
+        );
+        assert!(redirect_target(from, "r.json").is_err());
+    }
+
+    #[test]
+    fn a_plain_http_url_is_never_fetched() {
+        let error = download("http://example.org/r.json").unwrap_err();
+        assert!(error.to_string().contains("only https://"), "{error}");
+    }
 
     fn temp_root(name: &str) -> tempfile::TempDir {
         tempfile::Builder::new()

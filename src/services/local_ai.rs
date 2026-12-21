@@ -55,6 +55,35 @@ pub(crate) fn read_json_body(response: ureq::Response, cap: u64) -> Option<serde
     serde_json::from_slice(&body).ok()
 }
 
+/// Cap for one line of a streamed reply: each is one small JSON chunk, and a
+/// stream without newlines must not be buffered without bound.
+const MAX_STREAM_LINE_BYTES: u64 = 1024 * 1024;
+
+/// The next `\n`-terminated line (without it), `None` at the end of the
+/// stream, or an error for a line longer than `max` bytes.
+fn read_line_capped(reader: &mut impl BufRead, max: u64) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader.by_ref().take(max + 1).read_until(b'\n', &mut buf)?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    } else if buf.len() as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a streamed line is too long",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 /// List the models installed on an Ollama server (`GET {endpoint}/api/tags`).
 /// Blocking — call off the UI thread. Returns an empty list if unreachable.
 pub fn list_models(endpoint: &str) -> Vec<String> {
@@ -176,12 +205,18 @@ pub(crate) fn chat_local_ai_streaming_on(
             }
         };
 
-        let reader = BufReader::new(response.into_reader());
-        for line in reader.lines() {
+        let mut reader = BufReader::new(response.into_reader());
+        loop {
+            let line = read_line_capped(&mut reader, MAX_STREAM_LINE_BYTES);
             if cancel_clone.load(Ordering::Relaxed) {
                 send(StreamChunk::Cancelled);
                 return;
             }
+            let line = match line {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
             let Ok(line) = line else {
                 send(StreamChunk::Error(
                     "AI stream interrupted: the server stopped responding or the connection dropped"
@@ -227,6 +262,24 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn a_streamed_line_is_capped() {
+        let mut short = BufReader::new(&b"{\"a\":1}\r\nlast"[..]);
+        assert_eq!(
+            read_line_capped(&mut short, 64).unwrap().as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(
+            read_line_capped(&mut short, 64).unwrap().as_deref(),
+            Some("last")
+        );
+        assert_eq!(read_line_capped(&mut short, 64).unwrap(), None);
+
+        let endless = [b'x'; 200];
+        let mut long = BufReader::new(&endless[..]);
+        assert!(read_line_capped(&mut long, 64).is_err());
+    }
 
     #[test]
     fn chat_stream_delivers_tokens_from_chat_api() {

@@ -2,11 +2,15 @@ name = "Git Log"
 mode = "shell"
 keyword = "git-log"
 argument_hint = "<path>"
-command = "cd {{pref:workspace}} && git log --oneline -20 {{query}} | head -20"
+# Values are shell-quoted when expanded, so `~` would not expand inside the
+# workspace: it is a path under $HOME instead. An empty query lists the whole
+# history; a path limits it to that path.
+command = 'q={{query}}; cd "$HOME"/{{pref:workspace}} && git log --oneline -20 ${q:+-- "$q"}'
 description = "Show recent git commits"
 tags = ["dev", "git"]
 icon = "vcs-commit-symbolic"
 permissions = ["shell", "filesystem"]
 
 [preferences]
-workspace = "~/Code"
+# Relative to your home directory.
+workspace = "Code"

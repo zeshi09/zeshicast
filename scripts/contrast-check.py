@@ -125,7 +125,6 @@ def find_theme_dir(shots: Path, theme: str) -> Path | None:
 def measure_surfaces(theme_dir: Path, theme: str):
     dashboard = read_png(theme_dir / "view-dashboard.png")
     search = read_png(theme_dir / "search-firefox.png")
-    clipboard = read_png(theme_dir / "view-clipboard.png")
 
     def common(img, exclude=()):
         _, _, bpp, rows = img
@@ -253,7 +252,6 @@ def parse_css(css: Path, theme_alphas: dict[str, float]):
     accent_text: list[str] = []
     semantic: set[str] = set()
     white_lines: list[str] = []
-    in_white = False
 
     def add_alpha(a, source):
         alphas.setdefault(round(a, 3), []).append(source)
@@ -277,10 +275,6 @@ def parse_css(css: Path, theme_alphas: dict[str, float]):
                 semantic.add(name)
         if re.search(r'(?<![-\w])color:\s*white\b', line):
             white_lines.append(f"css:{number}")
-        if re.search(r'background(?:-color)?:\s*@accent_color', line):
-            in_white = True
-        if in_white and "}" in line:
-            in_white = False
     return alphas, accent_text, semantic, white_lines
 
 

@@ -434,7 +434,12 @@ fn schedule_minute_tick(strip: StatusStrip, timer: Rc<RefCell<Option<glib::Sourc
         }
         schedule_minute_tick(strip, Rc::clone(&pending));
     });
-    *timer.borrow_mut() = Some(id);
+    // A tick still pending is stopped, not orphaned: an overwritten id
+    // would leave it rescheduling itself with nothing able to remove it.
+    let previous = timer.borrow_mut().replace(id);
+    if let Some(previous) = previous {
+        previous.remove();
+    }
 }
 
 #[cfg(test)]

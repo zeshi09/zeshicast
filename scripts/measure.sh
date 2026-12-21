@@ -195,6 +195,6 @@ for renderer in "${RENDERERS[@]}"; do
   read -r p50 p95 max < <(took "show" "$LOG" | stats)
   echo "- show (toggle → first frame): median $p50 ms, p95 $p95 ms, max $max ms"
   echo "- $(grep -F 'trace: keystroke to results' "$LOG" | sed 's/.*trace: //' || echo 'keystroke to results: no samples')"
-  echo "- $(grep -F 'trace: rss while hidden' "$LOG" | tail -1 | sed 's/.*trace: //')"
-  echo "- $(grep -F 'trace: rss at exit' "$LOG" | sed 's/.*trace: //')"
+  echo "- $(grep -F 'trace: rss while hidden' "$LOG" | tail -1 | sed 's/.*trace: //' || echo 'rss while hidden: no samples')"
+  echo "- $(grep -F 'trace: rss at exit' "$LOG" | sed 's/.*trace: //' || echo 'rss at exit: no samples')"
 done

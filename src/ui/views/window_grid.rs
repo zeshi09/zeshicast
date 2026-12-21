@@ -26,10 +26,41 @@ impl WindowGridView {
         self.drawing_area.queue_draw();
         mark_current_hint(&self.hints, pos);
         if applied {
-            let text = format!("Applied: {}", pos.label());
-            self.status_label.set_text(&text);
-            crate::ui::set_header_status(crate::ui::LauncherView::WindowGrid, &text);
+            self.show_snap_status(pos, true);
         }
+    }
+
+    /// Snap the focused window to `pos` off the main thread (the compositor
+    /// call may take up to its tool timeout per compositor tried), showing
+    /// the target at once and the outcome when it is known.
+    pub(crate) fn snap_to(&self, pos: WindowSnapPosition) {
+        self.show_position(pos, false);
+        let view = self.clone();
+        crate::ui::worker::spawn_blocking_then(
+            move || snap_window(pos),
+            move |snapped| {
+                // A later key press chose another target: its result rules.
+                if *view.current_position.borrow() == pos {
+                    view.show_snap_status(pos, snapped);
+                }
+            },
+        );
+    }
+
+    fn show_snap_status(&self, pos: WindowSnapPosition, snapped: bool) {
+        let text = snap_status_text(pos, snapped);
+        self.status_label.set_text(&text);
+        crate::ui::set_header_status(crate::ui::LauncherView::WindowGrid, &text);
+    }
+}
+
+/// The header's word on a snap: "Applied: Left half", or that it failed
+/// (no supported compositor answered, or it refused).
+fn snap_status_text(pos: WindowSnapPosition, snapped: bool) -> String {
+    if snapped {
+        format!("Applied: {}", pos.label())
+    } else {
+        format!("Could not snap: {}", pos.label())
     }
 }
 
@@ -143,10 +174,7 @@ pub fn window_grid_view() -> WindowGridView {
     for (pos, button, _) in view.hints.iter() {
         let pos = *pos;
         let view_c = view.clone();
-        button.connect_clicked(move |_| {
-            snap_window(pos);
-            view_c.show_position(pos, true);
-        });
+        button.connect_clicked(move |_| view_c.snap_to(pos));
     }
     mark_current_hint(&view.hints, *view.current_position.borrow());
     view
@@ -366,6 +394,18 @@ mod tests {
     fn the_region_caption_is_the_hint_name() {
         assert_eq!(region_caption(WindowSnapPosition::LeftHalf), "Left half");
         assert_eq!(region_caption(WindowSnapPosition::FirstThird), "Left ⅓");
+    }
+
+    #[test]
+    fn the_header_says_whether_the_snap_worked() {
+        assert_eq!(
+            snap_status_text(WindowSnapPosition::LeftHalf, true),
+            "Applied: Left half"
+        );
+        assert_eq!(
+            snap_status_text(WindowSnapPosition::LeftHalf, false),
+            "Could not snap: Left half"
+        );
     }
 
     #[test]

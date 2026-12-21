@@ -65,10 +65,19 @@ pub fn primary_interface_name(snapshot: &NetworkSnapshot) -> Option<String> {
         .map(|iface| iface.name.clone())
 }
 
-type NetByteCounters = HashMap<String, (u64, u64)>;
-type NetSpeedState = Option<(NetByteCounters, Instant)>;
+/// Per interface: the counters (rx, tx) of the last sample, when it was
+/// taken, and the speeds it gave.
+type NetSpeedState = HashMap<String, NetSample>;
 
-static NET_SPEED_STATE: Mutex<NetSpeedState> = Mutex::new(None);
+#[derive(Debug, Clone, Copy)]
+struct NetSample {
+    rx: u64,
+    tx: u64,
+    at: Instant,
+    speeds: (f64, f64),
+}
+
+static NET_SPEED_STATE: Mutex<Option<NetSpeedState>> = Mutex::new(None);
 
 /// Returns (rx_mbps, tx_mbps) for the given interface, using a static to track deltas.
 pub fn net_speed_mbps(iface: &str) -> (f64, f64) {
@@ -80,31 +89,53 @@ pub fn net_speed_mbps(iface: &str) -> (f64, f64) {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let now = Instant::now();
 
     // Poisoning only means a panic while holding the lock; the state is
     // self-healing speed counters, so recover it instead of panicking here.
     let mut state = NET_SPEED_STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let speeds = if let Some((prev_map, prev_time)) = state.as_ref() {
-        let dt = now.duration_since(*prev_time).as_secs_f64();
-        if dt > 0.2 {
-            if let Some(&(prev_rx, prev_tx)) = prev_map.get(iface) {
-                let rx_s = rx.saturating_sub(prev_rx) as f64 / dt / 1_000_000.0;
-                let tx_s = tx.saturating_sub(prev_tx) as f64 / dt / 1_000_000.0;
-                (rx_s, tx_s)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        }
-    } else {
-        (0.0, 0.0)
-    };
+    next_net_sample(
+        state.get_or_insert_with(HashMap::new),
+        iface,
+        rx,
+        tx,
+        Instant::now(),
+    )
+}
 
-    let mut map = state.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-    map.insert(iface.to_string(), (rx, tx));
-    *state = Some((map, now));
+/// Record a sample of `iface` and return its speeds. Each interface keeps its
+/// own baseline, and a sample too soon after the last one (≤ 0.2 s) repeats
+/// the last speeds without moving the baseline: one shared clock, reset on
+/// every call, read 0 for every interface but the first and for every call
+/// closer than 0.2 s to the previous one.
+fn next_net_sample(
+    state: &mut NetSpeedState,
+    iface: &str,
+    rx: u64,
+    tx: u64,
+    now: Instant,
+) -> (f64, f64) {
+    let speeds = match state.get(iface) {
+        Some(prev) => {
+            let dt = now.duration_since(prev.at).as_secs_f64();
+            if dt <= 0.2 {
+                return prev.speeds;
+            }
+            (
+                rx.saturating_sub(prev.rx) as f64 / dt / 1_000_000.0,
+                tx.saturating_sub(prev.tx) as f64 / dt / 1_000_000.0,
+            )
+        }
+        None => (0.0, 0.0),
+    };
+    state.insert(
+        iface.to_string(),
+        NetSample {
+            rx,
+            tx,
+            at: now,
+            speeds,
+        },
+    );
     speeds
 }
 
@@ -245,45 +276,50 @@ fn read_saved_wifi_ssids() -> HashSet<String> {
             return ssids;
         }
     }
-    let mut ssids = HashSet::new();
-    if let Ok(output) = command_stdout("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) {
-        for line in output.lines() {
-            let mut parts = line.split(':');
-            let name = parts.next().unwrap_or_default().trim();
-            let kind = parts.next().unwrap_or_default().trim();
-            if kind == "802-11-wireless" && !name.is_empty() {
-                ssids.insert(name.to_string());
+    command_stdout("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"])
+        .map(|output| parse_nmcli_saved_wifi(&output))
+        .unwrap_or_default()
+}
+
+/// The Wi-Fi profile names in `nmcli -t -f NAME,TYPE connection show`.
+fn parse_nmcli_saved_wifi(output: &str) -> HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let fields = nmcli_fields(line);
+            let name = fields.first()?.trim();
+            let kind = fields.get(1)?.trim();
+            (kind == "802-11-wireless" && !name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// The fields of one `nmcli -t` line. nmcli escapes a literal ':' (and '\\')
+/// inside a field with a backslash, so split only on unescaped ':'.
+fn nmcli_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(&next) = chars.peek() {
+                    current.push(next);
+                    chars.next();
+                }
             }
+            ':' => fields.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
         }
     }
-    ssids
+    fields.push(current);
+    fields
 }
 
 fn parse_nmcli_wifi_list(output: &str, saved: &HashSet<String>) -> Vec<WifiNetworkSnapshot> {
-    // nmcli escapes literal ':' inside fields as "\:"; split on unescaped ':'.
-    fn split_fields(line: &str) -> Vec<String> {
-        let mut fields = Vec::new();
-        let mut current = String::new();
-        let mut chars = line.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    if let Some(&next) = chars.peek() {
-                        current.push(next);
-                        chars.next();
-                    }
-                }
-                ':' => fields.push(std::mem::take(&mut current)),
-                _ => current.push(ch),
-            }
-        }
-        fields.push(current);
-        fields
-    }
-
     let mut networks: Vec<WifiNetworkSnapshot> = Vec::new();
     for line in output.lines() {
-        let fields = split_fields(line);
+        let fields = nmcli_fields(line);
         if fields.len() < 4 {
             continue;
         }
@@ -416,8 +452,9 @@ fn parse_nmcli_active_vpn_connections(output: &str) -> Vec<VpnConnectionSnapshot
     output
         .lines()
         .filter_map(|line| {
-            let (name, kind) = line.split_once(':')?;
-            let kind = kind.trim();
+            let fields = nmcli_fields(line);
+            let name = fields.first()?;
+            let kind = fields.get(1)?.trim();
             if !matches!(kind, "vpn" | "wireguard") {
                 return None;
             }
@@ -657,16 +694,22 @@ mod nm_dbus {
         .map_err(|error| error.message().to_string())
     }
 
-    /// R3.4: SSIDs that already have a Wi-Fi profile. Only the profile list is
-    /// read; the settings (and so the secrets) are never fetched.
+    const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
+    const SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
+
+    /// R3.4: SSIDs that already have a Wi-Fi profile. The profiles come from
+    /// `Settings.ListConnections` and each one's `GetSettings`, which never
+    /// includes secrets (those need `GetSecrets`, which is not called). The
+    /// old `GetConnections` call does not exist, so this always fell back to
+    /// spawning nmcli.
     pub fn read_saved_wifi_ssids() -> Option<HashSet<String>> {
         let conn = system_bus()?;
         let reply = conn
             .call_sync(
                 Some(NM_DEST),
-                NM_PATH,
-                NM_IFACE,
-                "GetConnections",
+                SETTINGS_PATH,
+                SETTINGS_IFACE,
+                "ListConnections",
                 None,
                 None,
                 gio::DBusCallFlags::NONE,
@@ -681,27 +724,61 @@ mod nm_dbus {
             let Some(path) = path_variant.str() else {
                 continue;
             };
-            let props = match get_all_props(&conn, NM_DEST, path, SETTINGS_CONN_IFACE) {
-                Some(p) => p,
-                None => continue,
-            };
-            let Some(settings) = props.get("connection").and_then(|v| v.as_variant()) else {
+            let Ok(settings) = conn.call_sync(
+                Some(NM_DEST),
+                path,
+                SETTINGS_CONN_IFACE,
+                "GetSettings",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+            ) else {
                 continue;
             };
-            let is_wifi = dict_get(&settings, "type")
-                .and_then(|kind| kind.str().map(str::to_string))
-                .map(|kind| kind == "802-11-wireless")
-                .unwrap_or(false);
-            if !is_wifi {
-                continue;
-            }
-            // The profile id is normally the SSID (nmcli names them that way),
-            // which is what the menu matches on.
-            if let Some(ssid) = props.get("Id").and_then(|v| v.str()) {
-                ssids.insert(ssid.to_string());
-            }
+            ssids.extend(wifi_profile_names(&settings.child_value(0)));
         }
         Some(ssids)
+    }
+
+    /// One section (`connection`, `802-11-wireless`, …) of the `a{sa{sv}}`
+    /// a profile's `GetSettings` returns.
+    fn settings_section(settings: &glib::Variant, name: &str) -> Option<glib::Variant> {
+        (0..settings.n_children())
+            .map(|i| settings.child_value(i))
+            .find(|entry| entry.child_value(0).str() == Some(name))
+            .map(|entry| entry.child_value(1))
+    }
+
+    /// The names a Wi-Fi profile is matched by: its id (nmcli names profiles
+    /// after the SSID, and the nmcli fallback reads the same) and its SSID.
+    /// Empty for any other kind of profile.
+    pub(super) fn wifi_profile_names(settings: &glib::Variant) -> Vec<String> {
+        let Some(connection) = settings_section(settings, "connection") else {
+            return Vec::new();
+        };
+        let is_wifi =
+            dict_get(&connection, "type").is_some_and(|kind| kind.str() == Some("802-11-wireless"));
+        if !is_wifi {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        if let Some(id) = dict_get(&connection, "id").and_then(|id| id.str().map(str::to_string))
+            && !id.is_empty()
+        {
+            names.push(id);
+        }
+        if let Some(ssid) = settings_section(settings, "802-11-wireless")
+            .and_then(|wireless| dict_get(&wireless, "ssid"))
+            .and_then(|ssid| ssid.get::<Vec<u8>>())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            && !ssid.is_empty()
+            && !names.contains(&ssid)
+        {
+            names.push(ssid);
+        }
+        names
     }
 
     pub fn read_wifi_networks(saved: &HashSet<String>) -> Option<Vec<WifiNetworkSnapshot>> {
@@ -822,6 +899,46 @@ mod nm_dbus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nmcli_names_keep_their_escaped_colons() {
+        let saved = parse_nmcli_saved_wifi("Cafe\\: Guest:802-11-wireless\neno1:802-3-ethernet\n");
+        assert_eq!(saved, HashSet::from(["Cafe: Guest".to_string()]));
+        let vpns = parse_nmcli_active_vpn_connections("Work\\:Office:vpn\nHome:wireguard\n");
+        assert_eq!(vpns.len(), 2);
+        assert_eq!(vpns[0].name, "Work:Office");
+        assert_eq!(vpns[0].kind, "vpn");
+    }
+
+    #[test]
+    fn each_interface_keeps_its_own_speed_baseline() {
+        use std::time::Duration;
+        let mut state = HashMap::new();
+        let t0 = Instant::now();
+        assert_eq!(next_net_sample(&mut state, "eth0", 0, 0, t0), (0.0, 0.0));
+        assert_eq!(next_net_sample(&mut state, "wlan0", 0, 0, t0), (0.0, 0.0));
+        let t1 = t0 + Duration::from_secs(1);
+        // 2 MB in a second on eth0; wlan0 read right after is not zeroed.
+        assert_eq!(
+            next_net_sample(&mut state, "eth0", 2_000_000, 0, t1),
+            (2.0, 0.0)
+        );
+        assert_eq!(
+            next_net_sample(&mut state, "wlan0", 1_000_000, 0, t1),
+            (1.0, 0.0)
+        );
+        // Too soon: the last speed again, the baseline stays.
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(
+            next_net_sample(&mut state, "eth0", 2_000_000, 0, t2),
+            (2.0, 0.0)
+        );
+        let t3 = t1 + Duration::from_secs(2);
+        assert_eq!(
+            next_net_sample(&mut state, "eth0", 6_000_000, 0, t3),
+            (2.0, 0.0)
+        );
+    }
 
     #[test]
     fn ip_addr_parser_extracts_interface_and_address() {
@@ -982,6 +1099,32 @@ nameserver 2001:4860:4860::8888
         let _ = nm_dbus::read_vpn_connections();
         let _ = nm_dbus::read_saved_wifi_ssids();
         let _ = nm_dbus::read_wifi_networks(&HashSet::new());
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn a_wifi_profile_is_known_by_its_id_and_ssid() {
+        use glib::Variant;
+        use glib::prelude::ToVariant;
+        let profile = |kind: &str, id: &str, ssid: &[u8]| {
+            let mut connection: HashMap<String, Variant> = HashMap::new();
+            connection.insert("type".into(), kind.to_variant());
+            connection.insert("id".into(), id.to_variant());
+            let mut wireless: HashMap<String, Variant> = HashMap::new();
+            wireless.insert("ssid".into(), ssid.to_vec().to_variant());
+            let mut settings: HashMap<String, HashMap<String, Variant>> = HashMap::new();
+            settings.insert("connection".into(), connection);
+            settings.insert("802-11-wireless".into(), wireless);
+            settings.to_variant()
+        };
+        let mut names = nm_dbus::wifi_profile_names(&profile("802-11-wireless", "Home", b"Home"));
+        names.sort();
+        assert_eq!(names, ["Home"]);
+        let mut names =
+            nm_dbus::wifi_profile_names(&profile("802-11-wireless", "Office 2", b"Office"));
+        names.sort();
+        assert_eq!(names, ["Office", "Office 2"]);
+        assert!(nm_dbus::wifi_profile_names(&profile("802-3-ethernet", "eno1", b"")).is_empty());
     }
     #[test]
     fn primary_interface_prefers_the_one_that_is_up() {

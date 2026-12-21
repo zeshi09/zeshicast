@@ -225,13 +225,17 @@ pub(crate) fn die_with_parent(command: &mut Command) -> &mut Command {
 
     let parent = rustix::process::getpid();
     // SAFETY: the closure runs between fork and exec and only makes two
-    // async-signal-safe syscalls (prctl, getppid) without allocating.
+    // async-signal-safe syscalls (prctl, getppid) without allocating: the
+    // error is a raw OS code, never `io::Error::other` (which boxes, and an
+    // allocation after fork can deadlock on another thread's allocator lock).
     unsafe {
         command.pre_exec(move || {
             rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM))?;
             // The parent may have exited before prctl took effect.
             if rustix::process::getppid() != Some(parent) {
-                return Err(io::Error::other("parent exited before exec"));
+                return Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                ));
             }
             Ok(())
         })

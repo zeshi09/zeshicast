@@ -58,12 +58,14 @@ impl Zeshicast {
             storage::clipboard_insert_entry(&self.config_dir, &text, extra, retention)
         };
         stored.map_err(|e| io::Error::other(e.to_string()))?;
+        // A re-copy is new: the stored row gets a fresh `added_at` too, so
+        // the age shown must not stay that of the first copy.
         self.clipboard_timestamps
-            .entry(text.clone())
-            .or_insert_with(crate::config::unix_now);
+            .insert(text.clone(), crate::config::unix_now());
         self.clipboard_history.retain(|e| e != &text);
         self.clipboard_history.insert(0, text);
         self.clipboard_history.truncate(retention);
+        self.forget_evicted_timestamps();
         // Pruning is housekeeping after a successful store: it runs in the
         // background, and a failure there must not turn a stored entry into an
         // error (remaining M-13).
@@ -146,7 +148,19 @@ impl Zeshicast {
         storage::clipboard_prune(&self.config_dir, retention)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.clipboard_history.truncate(retention);
+        self.forget_evicted_timestamps();
         prune_clipboard_image_cache(&self.clipboard_history)
+    }
+
+    /// Drop the ages of entries that left the history: a daemon that runs
+    /// for weeks kept one for every text ever copied.
+    fn forget_evicted_timestamps(&mut self) {
+        // Runs on every copy on the main thread: a set lookup per entry, not
+        // a scan of the (up to 1000-entry) history for each one.
+        let history: std::collections::HashSet<&str> =
+            self.clipboard_history.iter().map(String::as_str).collect();
+        self.clipboard_timestamps
+            .retain(|entry, _| history.contains(entry.as_str()));
     }
 }
 
@@ -172,6 +186,26 @@ mod tests {
         let image = format!("{CLIPBOARD_IMAGE_PREFIX}/cache/shot.png");
         let history = vec!["text".to_string(), image.clone(), "more".to_string()];
         assert_eq!(image_entries(&history), vec![image]);
+    }
+
+    #[test]
+    fn a_recopy_is_new_and_evicted_entries_lose_their_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = HashMap::new();
+        prefs.insert("clipboard_retention".to_string(), "2".to_string());
+        let mut app = test_app(dir.path().to_path_buf(), prefs);
+        app.add_clipboard_text("one").unwrap();
+        app.clipboard_timestamps.insert("one".to_string(), 1);
+        app.add_clipboard_text("one").unwrap();
+        assert!(
+            app.clipboard_timestamps["one"] > 1,
+            "a re-copy kept its old age"
+        );
+
+        app.add_clipboard_text("two").unwrap();
+        app.add_clipboard_text("three").unwrap();
+        assert_eq!(app.clipboard_history, ["three", "two"]);
+        assert!(!app.clipboard_timestamps.contains_key("one"));
     }
 
     /// M4: while the key store is unavailable a copy is written at once,

@@ -385,7 +385,8 @@ pub(crate) fn global_shortcut(key: gdk::Key, state: gdk::ModifierType) -> Option
     {
         return None;
     }
-    let action = match key {
+    // Caps Lock makes the keyval upper-case ("K"); the chord is the same.
+    let action = match key.to_lower() {
         gdk::Key::k => ShortcutAction::OpenActions,
         gdk::Key::s => ShortcutAction::OpenSnippets,
         gdk::Key::d => ShortcutAction::OpenDashboard,
@@ -398,7 +399,7 @@ pub(crate) fn global_shortcut(key: gdk::Key, state: gdk::ModifierType) -> Option
         gdk::Key::h => ShortcutAction::OpenClipboard,
         gdk::Key::b => ShortcutAction::OpenExtensions,
         gdk::Key::e => ShortcutAction::OpenEmoji,
-        gdk::Key::f | gdk::Key::F => ShortcutAction::OpenFonts,
+        gdk::Key::f => ShortcutAction::OpenFonts,
         gdk::Key::comma => ShortcutAction::OpenPreferences,
         gdk::Key::z => ShortcutAction::Undo,
         _ => return None,
@@ -555,6 +556,33 @@ pub(crate) fn fill_view_hints(container: &gtk::Box, hints: &[Hint]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_chords_work_with_caps_lock_on() {
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let caps = ctrl | gdk::ModifierType::LOCK_MASK;
+        assert_eq!(
+            global_shortcut(gdk::Key::k, ctrl),
+            Some(ShortcutAction::OpenActions)
+        );
+        assert_eq!(
+            global_shortcut(gdk::Key::K, caps),
+            Some(ShortcutAction::OpenActions)
+        );
+        assert_eq!(
+            global_shortcut(gdk::Key::H, caps),
+            Some(ShortcutAction::OpenClipboard)
+        );
+        assert_eq!(
+            global_shortcut(gdk::Key::F, caps),
+            Some(ShortcutAction::OpenFonts)
+        );
+        // Shift is still a different chord.
+        assert_eq!(
+            global_shortcut(gdk::Key::K, ctrl | gdk::ModifierType::SHIFT_MASK),
+            None
+        );
+    }
 
     #[test]
     fn the_main_hint_is_enter_or_the_views_own_action() {

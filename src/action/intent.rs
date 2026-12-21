@@ -164,6 +164,12 @@ enum UrlRequirement {
     Unsupported,
 }
 
+/// Whether opening `url` reaches the filesystem (`file:` or a bare path), so
+/// it needs `open_path` rather than `open_url`.
+pub(crate) fn url_opens_a_path(url: &str) -> bool {
+    url_requirement(url) == UrlRequirement::Path
+}
+
 fn url_requirement(value: &str) -> UrlRequirement {
     let trimmed = value.trim();
     let scheme = trimmed.split_once(':').and_then(|(scheme, _)| {

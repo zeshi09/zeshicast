@@ -88,7 +88,9 @@ pub fn move_selection(list: &ListBox, delta: i32) {
     let mut next = (current + delta).max(0);
 
     while let Some(row) = list.row_at_index(next) {
-        if row.is_selectable() {
+        // A hidden row (a dismissed notification until the list is rebuilt)
+        // is skipped like a header.
+        if row.is_selectable() && row.is_visible() {
             list.select_row(Some(&row));
             scroll_row_into_view(list, &row);
             return;

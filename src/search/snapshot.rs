@@ -135,7 +135,9 @@ impl SearchData {
         actions.extend(self.launcher_actions(trimmed));
 
         if lower.starts_with("calc ") || crate::search::calculator::looks_like_expression(trimmed) {
-            let expr = trimmed.strip_prefix("calc ").unwrap_or(trimmed).trim();
+            let expr = strip_prefix_ignore_case(trimmed, "calc ")
+                .unwrap_or(trimmed)
+                .trim();
             match crate::search::calculator::Calculator::new(expr).parse() {
                 Ok(_) => actions.extend(crate::search::calculator::calc_action(expr)),
                 Err(error) if lower.starts_with("calc ") => actions.push(
@@ -230,7 +232,9 @@ impl SearchData {
         }
 
         if lower.starts_with("shell ") {
-            let command = trimmed.strip_prefix("shell ").unwrap_or_default().trim();
+            let command = strip_prefix_ignore_case(trimmed, "shell ")
+                .unwrap_or_default()
+                .trim();
             if !command.is_empty() {
                 actions.push(
                     Action::new(
@@ -484,9 +488,29 @@ impl SearchData {
     }
 }
 
+/// `text` without an ASCII `prefix` in any case: the keyword is matched on the
+/// lowercased query ("CALC 2+2"), so it must be cut off the same way.
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords_are_cut_off_in_any_case() {
+        assert_eq!(strip_prefix_ignore_case("CALC 2+2", "calc "), Some("2+2"));
+        assert_eq!(
+            strip_prefix_ignore_case("Shell ls -l", "shell "),
+            Some("ls -l")
+        );
+        assert_eq!(strip_prefix_ignore_case("calculator", "calc "), None);
+        assert_eq!(strip_prefix_ignore_case("ca", "calc "), None);
+        assert_eq!(strip_prefix_ignore_case("caлc 1", "calc "), None);
+    }
     use std::path::PathBuf;
     use std::sync::Arc;
 

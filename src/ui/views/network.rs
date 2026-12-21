@@ -75,6 +75,25 @@ fn set_wifi_pending(pending: Option<WifiPending>) {
     repaint_network_list();
 }
 
+/// Clear the pending marker only if it is still `done`'s: a second connect
+/// or disconnect started meanwhile owns it now, and the first one finishing
+/// must not wipe that one's spinner.
+fn finish_wifi_pending(done: &WifiPending) {
+    let cleared = PENDING.with(|slot| clear_if_same(&mut slot.borrow_mut(), done));
+    if cleared {
+        repaint_network_list();
+    }
+}
+
+fn clear_if_same(slot: &mut Option<WifiPending>, done: &WifiPending) -> bool {
+    if slot.as_ref() == Some(done) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn repaint_network_list() {
     let list = NETWORK_LIST.with(|slot| slot.borrow().as_ref().and_then(glib::WeakRef::upgrade));
     let Some(list) = list else {
@@ -101,16 +120,17 @@ fn repaint_network_list() {
 /// is moved into the worker and never logged or passed in argv.
 pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
     let ssid = ssid.to_string();
-    set_wifi_pending(Some(WifiPending {
+    let pending = WifiPending {
         ssid: ssid.clone(),
         kind: WifiPendingKind::Connecting,
-    }));
+    };
+    set_wifi_pending(Some(pending.clone()));
     let password = password.map(str::to_string);
     let worker_ssid = ssid.clone();
     std::thread::spawn(move || {
         let result = crate::services::network::connect_wifi(&worker_ssid, password.as_deref());
         glib::idle_add_once(move || {
-            set_wifi_pending(None);
+            finish_wifi_pending(&pending);
             match result {
                 Ok(()) => {
                     crate::ui::show_toast_osd(
@@ -136,15 +156,16 @@ pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
 
 pub fn start_wifi_disconnect(ssid: &str) {
     let ssid = ssid.to_string();
-    set_wifi_pending(Some(WifiPending {
+    let pending = WifiPending {
         ssid: ssid.clone(),
         kind: WifiPendingKind::Disconnecting,
-    }));
+    };
+    set_wifi_pending(Some(pending.clone()));
     let worker_ssid = ssid.clone();
     std::thread::spawn(move || {
         let result = crate::services::network::disconnect_wifi(&worker_ssid);
         glib::idle_add_once(move || {
-            set_wifi_pending(None);
+            finish_wifi_pending(&pending);
             match result {
                 Ok(()) => {
                     crate::ui::show_toast_osd(
@@ -579,6 +600,19 @@ fn wifi_bars(signal_percent: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_operation_clears_only_its_own_marker() {
+        let pending = |ssid: &str| WifiPending {
+            ssid: ssid.to_string(),
+            kind: WifiPendingKind::Connecting,
+        };
+        let mut slot = Some(pending("Office"));
+        assert!(!clear_if_same(&mut slot, &pending("Home")));
+        assert_eq!(slot, Some(pending("Office")));
+        assert!(clear_if_same(&mut slot, &pending("Office")));
+        assert_eq!(slot, None);
+    }
 
     #[test]
     fn the_wifi_glyph_follows_the_signal() {

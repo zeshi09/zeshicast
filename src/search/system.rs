@@ -12,7 +12,12 @@ pub(crate) struct SystemActionEntry {
 
 pub(crate) fn search_system_actions(query: &str) -> Vec<Action> {
     let lower = query.trim().to_lowercase();
-    let explicit = lower.starts_with("system ") || lower.starts_with("sys ");
+    // The bare keyword lists them too, like "audio" and "network" (and the
+    // default list asks for "system"); it used to match nothing.
+    let explicit = lower.starts_with("system ")
+        || lower.starts_with("sys ")
+        || lower == "system"
+        || lower == "sys";
     let needle = if explicit {
         query
             .split_once(' ')
@@ -239,4 +244,20 @@ fn network_action_entries() -> Vec<SystemActionEntry> {
             hazardous: false,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_system_actions;
+
+    #[test]
+    fn the_bare_keyword_lists_the_system_actions() {
+        for query in ["system", "sys", "System"] {
+            let actions = search_system_actions(query);
+            assert!(
+                actions.iter().any(|action| action.title == "Lock screen"),
+                "{query:?}"
+            );
+        }
+    }
 }

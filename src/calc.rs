@@ -2,8 +2,13 @@
 //! It sits below both `search` and `placeholders` so neither depends on the other.
 
 pub(crate) fn format_number(value: f64) -> String {
-    if value.fract().abs() < f64::EPSILON {
+    // 2^63: from here up `as i64` saturates (1e20 read 9223372036854775807);
+    // such a whole number prints exactly as the float it is.
+    const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if value.fract().abs() < f64::EPSILON && value.abs() < I64_LIMIT {
         format!("{}", value as i64)
+    } else if value.fract() == 0.0 {
+        format!("{value}")
     } else {
         format!("{value:.8}")
             .trim_end_matches('0')
@@ -136,5 +141,19 @@ impl<'a> Calculator<'a> {
 
     fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_number;
+
+    #[test]
+    fn whole_numbers_beyond_i64_are_not_clamped() {
+        assert_eq!(format_number(42.0), "42");
+        assert_eq!(format_number(-7.0), "-7");
+        assert_eq!(format_number(1e20), "100000000000000000000");
+        assert_eq!(format_number(-1e20), "-100000000000000000000");
+        assert_eq!(format_number(0.5), "0.5");
     }
 }

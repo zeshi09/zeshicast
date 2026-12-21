@@ -71,30 +71,37 @@ pub fn user_units() -> Listing {
     if cfg!(test) {
         return Err("not read in tests".to_string());
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some((at, units)) = cache.as_ref()
-        && at.elapsed() < CACHE_TTL
     {
-        return units.clone();
+        let cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((at, units)) = cache.as_ref()
+            && at.elapsed() < CACHE_TTL
+        {
+            return units.clone();
+        }
     }
+    // Not under the lock: a slow systemctl must not hold up every other
+    // search waiting for the cache.
     let units = read_units();
-    *cache = Some((Instant::now(), units.clone()));
+    *CACHE.lock().unwrap_or_else(|poison| poison.into_inner()) =
+        Some((Instant::now(), units.clone()));
     units
 }
 
 fn read_units() -> Listing {
-    let output = std::process::Command::new("systemctl")
-        .args([
+    // Under the usual tool deadline: a hung user manager must not hang the
+    // search that asked.
+    let output = crate::process::run_tool(
+        std::process::Command::new("systemctl").args([
             "--user",
             "list-units",
             "--type=service",
             "--all",
             "--output=json",
             "--no-pager",
-        ])
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|error| format!("systemctl is not available: {error}"))?;
+        ]),
+        crate::process::TOOL_TIMEOUT,
+    )
+    .map_err(|error| format!("systemctl --user did not answer: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("systemctl --user failed: {}", stderr.trim()));

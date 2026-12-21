@@ -312,17 +312,32 @@ fn parse_wpctl_volume(output: &str) -> Option<AudioDeviceSnapshot> {
     })
 }
 
+/// The lines of `wpctl status` inside its top-level "Audio" tree. Headers
+/// ("Audio", "Video", "Settings") sit flush-left, and Video repeats Sinks,
+/// Sources and Streams (a webcam, a screen cast) that are not audio.
+fn wpctl_audio_lines(output: &str) -> impl Iterator<Item = &str> {
+    let mut in_audio = false;
+    output.lines().filter(move |line| {
+        if !line.is_empty() && !line.starts_with(|c: char| c.is_whitespace()) {
+            in_audio = line.trim() == "Audio";
+            return false;
+        }
+        in_audio
+    })
+}
+
 fn parse_wpctl_status_default_name(output: &str, section: &str) -> Option<String> {
     let mut in_section = false;
 
-    for line in output.lines() {
+    for line in wpctl_audio_lines(output) {
         let trimmed = clean_wpctl_tree_prefix(line);
         if trimmed.ends_with(':') {
             in_section = trimmed.trim_end_matches(':') == section;
             continue;
         }
 
-        if in_section && trimmed.contains('*') {
+        // The default's marker leads the row; a `*` in a device's name is not one.
+        if in_section && trimmed.starts_with('*') {
             return parse_wpctl_node_line(trimmed).map(|(_, name, _, _)| name);
         }
     }
@@ -334,7 +349,7 @@ fn parse_wpctl_streams(output: &str) -> Vec<AudioStreamSnapshot> {
     let mut streams = Vec::new();
     let mut in_streams = false;
 
-    for line in output.lines() {
+    for line in wpctl_audio_lines(output) {
         let trimmed = clean_wpctl_tree_prefix(line);
         if trimmed.ends_with(':') {
             in_streams = trimmed.trim_end_matches(':') == "Streams";
@@ -597,6 +612,30 @@ Video
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name, "fifine Microphone Pro");
         assert!(sources[0].is_default);
+    }
+
+    #[test]
+    fn defaults_and_streams_come_from_the_audio_tree_only() {
+        let output = r#"
+Audio
+ ├─ Sinks:
+ │      48. Speakers *loud* [vol: 0.60]
+ ├─ Sources:
+ └─ Streams:
+        73. Zed [vol: 0.42]
+Video
+ ├─ Sources:
+ │  *   87. Web-camera (V4L2)
+ └─ Streams:
+        90. OBS camera
+"#;
+        // No default sink: a `*` inside a name is not the marker.
+        assert_eq!(parse_wpctl_status_default_name(output, "Sinks"), None);
+        // No default audio source: the webcam is not a microphone.
+        assert_eq!(parse_wpctl_status_default_name(output, "Sources"), None);
+        let streams = parse_wpctl_streams(output);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].name, "Zed");
     }
 
     #[test]

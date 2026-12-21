@@ -96,7 +96,6 @@ pub(crate) struct CommandMatch {
     pub(crate) argument: String,
     pub(crate) args: HashMap<String, String>,
     missing: Vec<String>,
-    direct: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -364,10 +363,10 @@ pub(crate) fn search_commands(
             };
             let env = command_env(entry, &command_context);
 
-            if entry.mode == CommandMode::Json
-                && command_match.direct
-                && command_match.missing.is_empty()
-            {
+            // A JSON command is the deferred list action however it was
+            // found: matched by name instead of its keyword it used to become
+            // a plain shell run whose result list was thrown away.
+            if entry.mode == CommandMode::Json && command_match.missing.is_empty() {
                 let command = expand_placeholders_shell(&entry.command, &command_context);
                 let shell_command = ShellCommand::with_env(command, env);
                 return Some(vec![with_entry_origin(
@@ -776,7 +775,6 @@ pub(crate) fn match_command_entry(entry: &CommandEntry, query: &str) -> Option<C
                 argument: String::new(),
                 args: binding.values,
                 missing: binding.missing,
-                direct: true,
             });
         }
 
@@ -787,7 +785,6 @@ pub(crate) fn match_command_entry(entry: &CommandEntry, query: &str) -> Option<C
                 argument,
                 args: binding.values,
                 missing: binding.missing,
-                direct: true,
             });
         }
     }
@@ -799,7 +796,6 @@ pub(crate) fn match_command_entry(entry: &CommandEntry, query: &str) -> Option<C
             argument: String::new(),
             args: binding.values,
             missing: binding.missing,
-            direct: false,
         });
     }
 
@@ -809,7 +805,6 @@ pub(crate) fn match_command_entry(entry: &CommandEntry, query: &str) -> Option<C
         argument: trimmed.to_string(),
         args: binding.values,
         missing: binding.missing,
-        direct: false,
     })
 }
 
@@ -966,6 +961,27 @@ fn command_subtitle(entry: &CommandEntry, command: &str, missing: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_command_found_by_name_is_still_a_list() {
+        let entry = parse_command_entry(
+            r#"
+name = "Docs"
+mode = "json"
+keyword = "docs"
+command = "printf '[]'"
+permissions = ["shell"]
+"#,
+        )
+        .unwrap();
+        let context = PlaceholderContext::new("doc", None);
+        let results = search_commands(std::slice::from_ref(&entry), "doc", &context);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].json_command_data().is_some(),
+            "a fuzzy match ran the JSON command as plain shell"
+        );
+    }
     use crate::action::ExecutionRequest;
     use crate::placeholders::PlaceholderContext;
 

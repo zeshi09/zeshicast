@@ -117,6 +117,7 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
         let scroll_c = flow_scroll.clone();
         let empty_c = empty.clone();
         let cat_id_s = cat_id.to_string();
+        let search_c = search.clone();
         btn.connect_clicked(move |clicked_btn| {
             // Update active category
             *active_cat_c.borrow_mut() = cat_id_s.clone();
@@ -139,8 +140,10 @@ pub fn emoji_picker_view(pick: impl Fn(Action) + 'static) -> EmojiPickerView {
                 crate::ui::a11y::active_base(base_label.as_str()),
                 true,
             );
-            // Repopulate grid
-            populate_emoji_flow(&flow_c, &cat_id_s, "", &state_c, &pick_c);
+            // Repopulate the grid with the typed search still applied: the
+            // field kept its text while the grid showed the whole category.
+            let query = search_c.text().to_string();
+            populate_emoji_flow(&flow_c, &cat_id_s, &query, &state_c, &pick_c);
             show_results(&scroll_c, &empty_c, state_c.borrow().entries.len());
         });
         cat_bar.append(&btn);

@@ -1143,21 +1143,51 @@ fn safe_icon_path_in(
     icon_dirs: &[std::path::PathBuf],
     app_icon: &str,
 ) -> Option<std::path::PathBuf> {
+    safe_icon_path_with_store(icon_dirs, std::path::Path::new("/nix/store"), app_icon)
+}
+
+/// [`safe_icon_path_in`] with the read-only store a link may point into.
+///
+/// The real target must lie in an icon dir (the dirs are canonicalized too:
+/// `/home` is a link to `/var/home` on Silverblue). A link out of the icon
+/// dirs is refused, except one into `store`: on NixOS every icon dir on
+/// `XDG_DATA_DIRS` is a tree of links into per-package store paths, so no
+/// icon sent by path was ever accepted there. The store is root-owned and
+/// immutable, and the link itself must sit in an icon dir.
+fn safe_icon_path_with_store(
+    icon_dirs: &[std::path::PathBuf],
+    store: &std::path::Path,
+    app_icon: &str,
+) -> Option<std::path::PathBuf> {
     let trimmed = app_icon.trim();
     let raw = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     if !raw.starts_with('/') {
         return None;
     }
+    let lexical = std::path::Path::new(raw);
     // `canonicalize` resolves symlinks, so the check below is about the real
     // target, not the link the sender provided.
-    let canonical = std::path::Path::new(raw).canonicalize().ok()?;
+    let canonical = lexical.canonicalize().ok()?;
     if !std::fs::metadata(&canonical).ok()?.is_file() {
         return None;
     }
-    icon_dirs
-        .iter()
-        .any(|dir| canonical.starts_with(dir))
-        .then_some(canonical)
+    let in_icon_dir = icon_dirs.iter().any(|dir| {
+        canonical.starts_with(dir)
+            || dir
+                .canonicalize()
+                .is_ok_and(|dir| canonical.starts_with(dir))
+    });
+    // `..` would let the link's own path climb out of the icon dir.
+    let plain = lexical.components().all(|part| {
+        matches!(
+            part,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )
+    });
+    let store_link = plain
+        && canonical.starts_with(store)
+        && icon_dirs.iter().any(|dir| lexical.starts_with(dir));
+    (in_icon_dir || store_link).then_some(canonical)
 }
 
 /// Whether the notification toast still shows the generation that asked for an
@@ -1194,16 +1224,28 @@ fn load_icon_async(
         let Ok((bytes, _etag)) = result else {
             return;
         };
-        let Ok(texture) = gtk::gdk::Texture::from_bytes(&bytes) else {
+        // The size was checked before the read; the file may have grown since.
+        if bytes.len() as u64 > MAX_ICON_BYTES {
             return;
-        };
-
-        let img = gtk::Image::from_paintable(Some(&texture));
-        img.set_pixel_size(32);
-        while let Some(child) = icon_box.first_child() {
-            icon_box.remove(&child);
         }
-        icon_box.append(&img);
+        // Decoded on a worker, not on the main thread (`Texture` is
+        // thread-safe). Not the thumbnail loader: icons are often SVG, which
+        // its header probe refuses. The toast may have moved on meanwhile.
+        crate::ui::worker::spawn_blocking_then(
+            move || gtk::gdk::Texture::from_bytes(&bytes).ok(),
+            move |texture| {
+                let Some(texture) = texture else { return };
+                if !is_current() {
+                    return;
+                }
+                let img = gtk::Image::from_paintable(Some(&texture));
+                img.set_pixel_size(32);
+                while let Some(child) = icon_box.first_child() {
+                    icon_box.remove(&child);
+                }
+                icon_box.append(&img);
+            },
+        );
     });
 }
 
@@ -1618,6 +1660,56 @@ mod tests {
         );
         assert!(safe_icon_path_in(&dirs, &a_directory.to_string_lossy()).is_none());
         assert!(safe_icon_path_in(&dirs, "/etc/hostname").is_none());
+    }
+
+    #[test]
+    fn an_icon_linked_into_the_store_is_accepted() {
+        // NixOS: the icon dir is a tree of links into per-package store paths.
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let store = root.join("store");
+        let icons = root.join("profile/share/icons");
+        std::fs::create_dir_all(store.join("pkg/share/icons")).unwrap();
+        std::fs::create_dir_all(&icons).unwrap();
+        let target = store.join("pkg/share/icons/app.png");
+        std::fs::write(&target, b"png").unwrap();
+        let link = icons.join("app.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let elsewhere = root.join("secret.png");
+        std::fs::write(&elsewhere, b"secret").unwrap();
+        let other_link = icons.join("secret.png");
+        std::os::unix::fs::symlink(&elsewhere, &other_link).unwrap();
+        let dirs = vec![icons.clone()];
+
+        assert_eq!(
+            safe_icon_path_with_store(&dirs, &store, &link.to_string_lossy()),
+            Some(target.clone())
+        );
+        // A link elsewhere is still refused, and so is a store file named
+        // through `..` or from outside the icon dirs.
+        assert!(safe_icon_path_with_store(&dirs, &store, &other_link.to_string_lossy()).is_none());
+        let climbing = format!("{}/../../../store/pkg/share/icons/app.png", icons.display());
+        assert!(safe_icon_path_with_store(&dirs, &store, &climbing).is_none());
+        assert!(safe_icon_path_with_store(&dirs, &store, &target.to_string_lossy()).is_none());
+    }
+
+    #[test]
+    fn an_icon_dir_reached_through_a_link_is_canonicalized() {
+        // Silverblue: /home links to /var/home, so the dir named on the search
+        // path is not a prefix of the icon's real path.
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let real = root.join("var/home/icons");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(root.join("var/home"), root.join("home")).unwrap();
+        let icon = real.join("app.png");
+        std::fs::write(&icon, b"png").unwrap();
+        let dirs = vec![root.join("home/icons")];
+
+        assert_eq!(
+            safe_icon_path_in(&dirs, &root.join("home/icons/app.png").to_string_lossy()),
+            Some(icon)
+        );
     }
     #[test]
     fn the_exit_timer_is_pushed_back_by_every_key_press() {

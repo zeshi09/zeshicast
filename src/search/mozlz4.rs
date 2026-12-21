@@ -55,8 +55,11 @@ fn decompress_block(input: &[u8], size: usize) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        if input.len() < pos + literals {
+        if input.len().saturating_sub(pos) < literals {
             return Err("truncated literals".to_string());
+        }
+        if out.len() + literals > size {
+            return Err("block expands past the declared size".to_string());
         }
         out.extend_from_slice(&input[pos..pos + literals]);
         pos += literals;
@@ -187,10 +190,17 @@ mod tests {
 
     #[test]
     fn a_block_larger_than_declared_is_rejected() {
-        let mut block = vec![20 << 4];
+        // 20 literals: 15 in the token, 5 in the length byte (`20 << 4` in a
+        // u8 was 64, four literals, and the test failed on a bad offset).
+        let mut block = vec![15 << 4, 5];
         block.extend_from_slice(b"0123456789abcdefghij");
-        assert!(
-            decompress(&container(&block, 5)).is_err(),
+        assert_eq!(
+            decompress(&container(&block, 20)).as_deref(),
+            Ok("0123456789abcdefghij")
+        );
+        assert_eq!(
+            decompress(&container(&block, 5)),
+            Err("block expands past the declared size".to_string()),
             "the declared size bounds the output"
         );
     }

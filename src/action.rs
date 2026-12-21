@@ -178,6 +178,12 @@ impl ExecutionRequest {
             // stays behind the manifest's `shell` capability (no relaxation).
             Self::ExtensionExec { .. } => CapabilitySet::new(vec![Capability::Shell]),
             Self::OpenPath(_) => CapabilitySet::new(vec![Capability::OpenPath]),
+            // A `file://` URL or a bare path opens the filesystem: it needs
+            // what the gate let it through with (`open_path`), not `open_url`,
+            // which refused every such action an extension was allowed.
+            Self::OpenUrl(url) if intent::url_opens_a_path(url) => {
+                CapabilitySet::new(vec![Capability::OpenPath])
+            }
             Self::OpenUrl(_) => CapabilitySet::new(vec![Capability::OpenUrl]),
             Self::Copy(_) => CapabilitySet::new(vec![Capability::ClipboardWrite]),
             Self::Http(_) => CapabilitySet::new(vec![Capability::Network]),
@@ -444,6 +450,19 @@ impl From<Vec<Capability>> for CapabilitySet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_url_needs_open_path_not_open_url() {
+        let file = ExecutionRequest::OpenUrl("file:///home/u/notes.txt".to_string());
+        let required = file.required_capabilities();
+        assert!(CapabilitySet::new(vec![Capability::Filesystem]).covers(&required));
+        assert!(!CapabilitySet::new(vec![Capability::Network]).covers(&required));
+
+        let web = ExecutionRequest::OpenUrl("https://example.org".to_string());
+        let required = web.required_capabilities();
+        assert!(CapabilitySet::new(vec![Capability::Network]).covers(&required));
+        assert!(!CapabilitySet::new(vec![Capability::Filesystem]).covers(&required));
+    }
 
     /// A no-op request outside the GUI: media control does nothing without the
     /// `gui` feature, so the counters below stay deterministic.
@@ -1863,15 +1882,26 @@ fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
         return false;
     };
 
-    if stdin.write_all(text.as_bytes()).is_err() {
-        return false;
-    }
-    drop(stdin);
+    // The text is written from a thread: a writer that stops reading would
+    // block `write_all` on a full pipe (64 KiB) with no deadline, on the main
+    // thread for `ExecutionRequest::Copy`. Only the wait below can block,
+    // and it gives up after COPY_TIMEOUT (N-7); the guard then kills the
+    // child, which ends the write with a broken pipe.
+    let bytes = text.as_bytes().to_vec();
+    let (written_tx, written_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = written_tx.send(stdin.write_all(&bytes).is_ok());
+    });
 
-    // A hung `wl-copy`/`xclip` must not block the caller (the main thread for
-    // `ExecutionRequest::Copy`) forever (N-7).
-    child
+    let exited_ok = child
         .wait_timeout(COPY_TIMEOUT)
         .map(|status| status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    // The writer has finished by the time the child exited (it read all of
+    // stdin first); the short wait only guards against a forked helper that
+    // kept the pipe open without reading.
+    exited_ok
+        && written_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .unwrap_or(false)
 }

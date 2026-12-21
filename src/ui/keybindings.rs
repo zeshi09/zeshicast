@@ -185,7 +185,10 @@ fn run_global_shortcut(
             let Some(undo) = crate::ui::undo::take_if_fresh(std::time::Instant::now()) else {
                 return glib::Propagation::Stop;
             };
-            match crate::ui::undo::apply(undo, &mut launcher.borrow_mut()) {
+            // Bound first: the refresh in the Ok arm reads the launcher, and a
+            // match on the borrow would still hold it there (a panic).
+            let outcome = crate::ui::undo::apply(undo, &mut launcher.borrow_mut());
+            match outcome {
                 Ok(message) => {
                     match navigation.current() {
                         crate::ui::LauncherView::Clipboard => {
@@ -237,6 +240,13 @@ fn backspace_goes_back(entry: &Entry, window: &ApplicationWindow) -> bool {
         focus_kind(window)
     };
     backspace_goes_back_for(kind)
+}
+
+/// Whether the root query lets Backspace go back. A sub-view hides the search
+/// entry but keeps the query that opened it ("clip" → Clipboard): that hidden
+/// text must not keep Backspace from going back.
+fn query_lets_backspace_go_back(entry_visible: bool, query_empty: bool) -> bool {
+    !entry_visible || query_empty
 }
 
 /// What holds the keyboard focus, reduced to what the key decisions need.
@@ -432,7 +442,12 @@ fn handle_view_key(
             }
         }
         // R2.14: Backspace on an empty query goes back, like Esc.
-        gdk::Key::BackSpace if entry.text().is_empty() && backspace_goes_back(entry, window) => {
+        gdk::Key::BackSpace
+            if query_lets_backspace_go_back(
+                WidgetExt::is_visible(entry),
+                entry.text().is_empty(),
+            ) && backspace_goes_back(entry, window) =>
+        {
             if navigation.pop().is_some() {
                 glib::Propagation::Stop
             } else {
@@ -440,9 +455,11 @@ fn handle_view_key(
             }
         }
         // R2.7: Ctrl+K opens the action panel from the root view; the same
-        // chord inside the panel closes it again.
-        gdk::Key::k
+        // chord inside the panel closes it again. Caps Lock makes it `K`
+        // without Shift; Ctrl+Shift+K stays a different chord.
+        gdk::Key::k | gdk::Key::K
             if state.contains(gdk::ModifierType::CONTROL_MASK)
+                && !state.contains(gdk::ModifierType::SHIFT_MASK)
                 && navigation.current() == crate::ui::LauncherView::Actions =>
         {
             show_root_view(navigation, entry, action_bar);
@@ -825,8 +842,7 @@ fn apply_window_snap(
     window_grid_view: &crate::ui::WindowGridView,
     target_pos: crate::services::compositor::WindowSnapPosition,
 ) {
-    crate::services::compositor::snap_window(target_pos);
-    window_grid_view.show_position(target_pos, true);
+    window_grid_view.snap_to(target_pos);
 }
 
 /// Delete in the clipboard view: Ctrl+Delete clears the history, Delete
@@ -1201,6 +1217,13 @@ mod tests {
         for (focus, expected) in cases {
             assert_eq!(return_target(focus), expected, "{focus:?}");
         }
+    }
+
+    #[test]
+    fn a_hidden_query_does_not_keep_backspace_from_going_back() {
+        assert!(query_lets_backspace_go_back(false, false));
+        assert!(query_lets_backspace_go_back(true, true));
+        assert!(!query_lets_backspace_go_back(true, false));
     }
 
     #[test]

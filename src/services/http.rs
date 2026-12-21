@@ -26,6 +26,12 @@ pub enum HttpRequest {
 /// Cap for a JSON body returned by a user-configured endpoint (N-7).
 const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// `endpoint` joined with `path` by one slash: a configured endpoint often
+/// ends in `/`, and `…//translate` is a 404 on many servers.
+fn endpoint_url(endpoint: &str, path: &str) -> String {
+    format!("{}/{path}", endpoint.trim_end_matches('/'))
+}
+
 pub(crate) fn execute_http_request(request: &HttpRequest) -> Option<String> {
     match request {
         HttpRequest::Translate {
@@ -45,7 +51,7 @@ pub(crate) fn execute_http_request(request: &HttpRequest) -> Option<String> {
                 "format": "text"
             });
             let resp = agent
-                .post(&format!("{endpoint}/translate"))
+                .post(&endpoint_url(endpoint, "translate"))
                 .set("Content-Type", "application/json")
                 .send_json(body)
                 .ok()?;
@@ -70,7 +76,7 @@ pub(crate) fn execute_http_request(request: &HttpRequest) -> Option<String> {
                 "max_tokens": 500
             });
             let resp = agent
-                .post(&format!("{endpoint}/chat/completions"))
+                .post(&endpoint_url(endpoint, "chat/completions"))
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {api_key}"))
                 .send_json(body)
@@ -96,5 +102,26 @@ pub(crate) fn execute_http_request(request: &HttpRequest) -> Option<String> {
             query,
         )
         .ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint_url;
+
+    #[test]
+    fn an_endpoint_and_its_path_meet_at_one_slash() {
+        assert_eq!(
+            endpoint_url("https://x/v1", "chat/completions"),
+            "https://x/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://x/v1/", "chat/completions"),
+            "https://x/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("http://t:5000/", "translate"),
+            "http://t:5000/translate"
+        );
     }
 }

@@ -164,14 +164,25 @@ pub fn show_extension_detail_panel(parent: &gtk::ApplicationWindow, detail: &Ext
         ));
     }
     list.append(&extension_section_header("Permission log", "", 0));
-    let rows = crate::audit::recent(Some(&detail.id), 20);
-    if rows.is_empty() {
-        list.append(&extension_section_header("No requests yet", "", 0));
-    }
-    for row in &rows {
-        let (title, subtitle) =
-            crate::audit::describe(row, &crate::config::format_time_ago(row.at));
-        list.append(&extension_section_header(&title, &subtitle, 0));
+    // The log is a SQLite read: off the main thread, appended when it comes
+    // (the list belongs to this panel alone, so it cannot be stale).
+    {
+        let list = list.downgrade();
+        let id = detail.id.clone();
+        crate::ui::worker::spawn_blocking_then(
+            move || crate::audit::recent(Some(&id), 20),
+            move |rows| {
+                let Some(list) = list.upgrade() else { return };
+                if rows.is_empty() {
+                    list.append(&extension_section_header("No requests yet", "", 0));
+                }
+                for row in &rows {
+                    let (title, subtitle) =
+                        crate::audit::describe(row, &crate::config::format_time_ago(row.at));
+                    list.append(&extension_section_header(&title, &subtitle, 0));
+                }
+            },
+        );
     }
     root.append(&super::scrollable_list(&list));
     panel.set_child(Some(&root));
@@ -195,11 +206,34 @@ pub fn show_extension_detail_panel(parent: &gtk::ApplicationWindow, detail: &Ext
 /// Rows shown in the permission log; older ones stay in the database.
 const AUDIT_ROWS_SHOWN: usize = 50;
 
+/// Reload the permission log. The read is a SQLite query, so it runs on a
+/// worker; a result older than the latest reload is dropped.
 fn fill_audit_list(list: &ListBox) {
+    thread_local! {
+        static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let generation = GENERATION.with(|g| {
+        g.set(g.get().wrapping_add(1));
+        g.get()
+    });
+    let list = list.downgrade();
+    crate::ui::worker::spawn_blocking_then(
+        || crate::audit::recent(None, AUDIT_ROWS_SHOWN),
+        move |rows| {
+            if GENERATION.with(|g| g.get()) != generation {
+                return;
+            }
+            if let Some(list) = list.upgrade() {
+                show_audit_rows(&list, &rows);
+            }
+        },
+    );
+}
+
+fn show_audit_rows(list: &ListBox, rows: &[crate::services::storage::AuditRow]) {
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
-    let rows = crate::audit::recent(None, AUDIT_ROWS_SHOWN);
     if rows.is_empty() {
         list.append(&extension_section_header(
             "No requests yet",
@@ -208,7 +242,7 @@ fn fill_audit_list(list: &ListBox) {
         ));
         return;
     }
-    for row in &rows {
+    for row in rows {
         let (title, subtitle) =
             crate::audit::describe(row, &crate::config::format_time_ago(row.at));
         list.append(&extension_section_header(
@@ -296,9 +330,15 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     toggle.set_active(command.enabled);
     toggle.set_valign(gtk::Align::Center);
     {
-        let row_ref = row.clone();
-        let icon_box_ref = icon_box.clone();
+        // Weak: the switch lives inside the row, and strong references
+        // back to it kept every rebuilt row alive.
+        let row_ref = row.downgrade();
+        let icon_box_ref = icon_box.downgrade();
         toggle.connect_active_notify(move |sw| {
+            let (Some(row_ref), Some(icon_box_ref)) = (row_ref.upgrade(), icon_box_ref.upgrade())
+            else {
+                return;
+            };
             if sw.is_active() {
                 row_ref.remove_css_class("extension-disabled");
                 icon_box_ref.add_css_class("active");

@@ -193,10 +193,12 @@ pub fn show_alias_panel(
         let error = error.clone();
         let panel = panel.clone();
         Rc::new(move || {
-            match launcher
+            // Bound first: a match on the borrow would hold it through the
+            // arms, and whatever they trigger that reads the launcher panics.
+            let saved = launcher
                 .borrow_mut()
-                .set_alias_for_action(entry.text().as_str(), &action)
-            {
+                .set_alias_for_action(entry.text().as_str(), &action);
+            match saved {
                 Ok(_) => panel.close(),
                 Err(error_message) => {
                     show_panel_error(&error, &format!("Could not save alias: {error_message}"))
@@ -222,7 +224,8 @@ pub fn show_alias_panel(
         let action = action.clone();
         let error = error.clone();
         remove.connect_clicked(move |_| {
-            match launcher.borrow_mut().remove_alias_for_action(&action) {
+            let removed = launcher.borrow_mut().remove_alias_for_action(&action);
+            match removed {
                 Ok(()) => panel.close(),
                 Err(error_message) => {
                     show_panel_error(&error, &format!("Could not remove alias: {error_message}"))
@@ -356,13 +359,16 @@ pub fn show_snippet_editor_panel<F>(
                 show_panel_error(&error, "Name and content are both required");
                 return;
             }
-            match launcher.borrow_mut().save_snippet(
+            // Bound first: `on_saved` refreshes the list and reads the
+            // launcher, which panicked while the match still held the borrow.
+            let saved = launcher.borrow_mut().save_snippet(
                 snippet_id,
                 title.as_str(),
                 prefix.as_str(),
                 content.as_str(),
                 &[],
-            ) {
+            );
+            match saved {
                 Ok(()) => {
                     on_saved();
                     panel.close();

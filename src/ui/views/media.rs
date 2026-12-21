@@ -415,21 +415,32 @@ pub(crate) fn update_art(
                 })
         },
         move |bytes| {
+            // Ignore if the track already moved on while we were fetching.
+            if art_url.borrow().as_deref() != Some(expected.as_str()) {
+                return;
+            }
+            // A failed fetch or decode shows the placeholder: the previous
+            // track's cover must not stay up as this one's.
+            let show = move |picture: &Image, icon: &Image, texture: Option<gtk::gdk::Texture>| {
+                match texture {
+                    Some(texture) => picture.set_property("paintable", &texture),
+                    None => picture.clear(),
+                }
+                picture.set_visible(picture.paintable().is_some());
+                icon.set_visible(picture.paintable().is_none());
+            };
             let Some(bytes) = bytes else {
+                show(&picture, &icon, None);
                 return;
             };
-            // Ignore if the track already moved on while we were fetching.
-            if art_url.borrow().as_deref() == Some(expected.as_str()) {
-                let picture = picture.clone();
-                let icon = icon.clone();
-                crate::ui::thumbnails::load_bytes_async(bytes, move |loaded| {
-                    if let Some(loaded) = loaded {
-                        picture.set_property("paintable", &loaded.texture);
-                        picture.set_visible(true);
-                        icon.set_visible(false);
-                    }
-                });
-            }
+            let picture = picture.clone();
+            let icon = icon.clone();
+            crate::ui::thumbnails::load_bytes_async(bytes, move |loaded| {
+                // The decode is asynchronous too: check the track again.
+                if art_url.borrow().as_deref() == Some(expected.as_str()) {
+                    show(&picture, &icon, loaded.map(|loaded| loaded.texture));
+                }
+            });
         },
     );
 }

@@ -500,12 +500,20 @@ fn notify_closed(id: u32, reason: CloseReason) {
 /// internal caller); the D-Bus server needs this to decide whether to echo a
 /// `NotificationClosed` signal and to dismiss the toast.
 pub fn notification_owned_by(id: u32, sender: Option<&str>) -> bool {
-    let state = lock_state();
-    state
+    let in_history = lock_state()
         .entries
         .iter()
         .find(|entry| entry.id == id)
-        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender);
+    // A transient one has no history row, and its sender may close it too.
+    in_history || transient_owned_by(id, sender)
+}
+
+/// Whether the transient notification `id` exists and belongs to `sender`.
+fn transient_owned_by(id: u32, sender: Option<&str>) -> bool {
+    transient_ids()
+        .get(&id)
+        .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender)
 }
 
 pub fn close_notification(id: u32) {
@@ -527,15 +535,20 @@ pub fn close_notification_reason(id: u32, sender: Option<&str>, reason: CloseRea
         .find(|entry| entry.id == id)
         .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
     {
-        let owns_transient = transient_ids()
-            .get(&id)
-            .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender);
-        if owns_transient {
-            transient_ids().remove(&id);
+        // The close hook runs without the state lock: it emits a D-Bus
+        // signal and may read the history itself.
+        drop(state);
+        let removed = {
+            let mut transients = transient_ids();
+            let owned = transients
+                .get(&id)
+                .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender);
+            owned && transients.remove(&id).is_some()
+        };
+        if removed {
             notify_closed(id, reason);
-            return true;
         }
-        return false;
+        return removed;
     }
     state.entries.retain(|entry| entry.id != id);
     drop(state);
@@ -939,6 +952,10 @@ mod tests {
 
         assert!(is_transient(id));
         assert_eq!(notification_snapshot().history.len(), 0);
+        // The D-Bus CloseNotification handler asks this first: the sender
+        // owns its transient one, another client does not.
+        assert!(notification_owned_by(id, Some(":1.7")));
+        assert!(!notification_owned_by(id, Some(":1.8")));
         // It still owns its id: only its sender may close it.
         assert!(!close_notification_reason(
             id,
@@ -951,6 +968,7 @@ mod tests {
             CloseReason::ClosedByCall
         ));
         assert!(!is_transient(id));
+        assert!(!notification_owned_by(id, Some(":1.7")));
     }
 
     #[test]

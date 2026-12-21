@@ -419,9 +419,16 @@ impl FileIndex {
             .map(|(path, _)| path.clone())
             .collect();
         dirs.sort_by_key(|path| (path.components().count(), path.clone()));
+        // Index keys are unique, so a folder can only repeat a root: check
+        // those, not the whole list (quadratic in the indexed folders), and
+        // stop at the cap instead of collecting every folder first.
+        let roots: HashSet<&PathBuf> = self.roots.iter().collect();
         let mut list = self.roots.clone();
         for dir in dirs {
-            if !list.contains(&dir) {
+            if list.len() >= MAX_WATCHES {
+                break;
+            }
+            if !roots.contains(&dir) {
                 list.push(dir);
             }
         }

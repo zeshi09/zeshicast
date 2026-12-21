@@ -77,6 +77,21 @@ pub(crate) fn level_changes(before: &AudioLevels, after: &AudioLevels) -> Vec<Le
 /// Watch PipeWire until `on_levels` returns `false`. Each burst of graph
 /// changes is read once, 40 ms after it starts. Returns at once without
 /// `pw-dump` (the poller still reads the levels while the palette shows).
+/// The longest a burst of level changes may delay the read.
+const BURST_MAX: Duration = Duration::from_millis(150);
+
+/// Wait out a burst: until `quiet` passes without a message, but never
+/// longer than `max` in all.
+fn drain_burst(receive: &std::sync::mpsc::Receiver<()>, quiet: Duration, max: Duration) {
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || receive.recv_timeout(quiet.min(left)).is_err() {
+            return;
+        }
+    }
+}
+
 pub fn watch(mut on_levels: impl FnMut(AudioLevels) -> bool) {
     loop {
         let child = crate::process::die_with_parent(&mut std::process::Command::new("pw-dump"))
@@ -91,27 +106,29 @@ pub fn watch(mut on_levels: impl FnMut(AudioLevels) -> bool) {
         let Some(stdout) = child.stdout.take() else {
             return;
         };
-        let (batches, receive) = std::sync::mpsc::channel::<bool>();
+        let (batches, receive) = std::sync::mpsc::channel::<()>();
         // Read on its own thread, so the burst window below can time out.
+        // Only batches that touch a level are sent: unrelated PipeWire chatter
+        // must not keep extending the burst window.
         std::thread::spawn(move || {
             let mut splitter = BatchSplitter::default();
             for line in std::io::BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Some(batch) = splitter.push(&line)
-                    && batches.send(touches_levels(&batch)).is_err()
+                    && touches_levels(&batch)
+                    && batches.send(()).is_err()
                 {
                     break;
                 }
             }
         });
         loop {
-            match receive.recv() {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => break,
+            if receive.recv().is_err() {
+                break;
             }
-            // Let the rest of the burst arrive, then read once.
-            while receive.recv_timeout(Duration::from_millis(40)).is_ok() {}
+            // Let the rest of the burst arrive, then read once; a slider
+            // dragged without a pause is still read every BURST_MAX.
+            drain_burst(&receive, Duration::from_millis(40), BURST_MAX);
             let levels = AudioLevels {
                 output: super::audio::read_default_volume("@DEFAULT_AUDIO_SINK@"),
                 input: super::audio::read_default_volume("@DEFAULT_AUDIO_SOURCE@"),
@@ -132,6 +149,30 @@ pub fn watch(mut on_levels: impl FnMut(AudioLevels) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_steady_burst_is_cut_off() {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || {
+            // Faster than the quiet window, for longer than the cap.
+            for _ in 0..100 {
+                if send.send(()).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = std::time::Instant::now();
+        drain_burst(
+            &receive,
+            Duration::from_millis(40),
+            Duration::from_millis(100),
+        );
+        let waited = start.elapsed();
+        drop(receive);
+        let _ = sender.join();
+        assert!(waited < Duration::from_millis(400), "waited {waited:?}");
+    }
 
     fn device(percent: u8, muted: bool) -> Option<AudioDeviceSnapshot> {
         Some(AudioDeviceSnapshot {

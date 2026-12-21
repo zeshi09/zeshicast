@@ -63,6 +63,17 @@ else
   THEMES=(dark light)
 fi
 
+# An interrupted or failed run still removes its temp dirs and stops its
+# D-Bus daemon; the nested session's children are stopped by the subshell's
+# trap.
+CLEANUP_DIRS=()
+CLEANUP_PIDS=()
+cleanup() {
+  [ "${#CLEANUP_PIDS[@]}" -eq 0 ] || kill "${CLEANUP_PIDS[@]}" 2>/dev/null || true
+  [ "${#CLEANUP_DIRS[@]}" -eq 0 ] || rm -rf "${CLEANUP_DIRS[@]}"
+}
+trap cleanup EXIT
+
 run_theme() {
   local THEME="$1"
   local OUT_T="$OUT/$THEME"
@@ -70,6 +81,7 @@ run_theme() {
   RUN_DIR="$(mktemp -d /tmp/zv-XXXXXX)"
   local TH
   TH="$(mktemp -d /tmp/zh-$THEME-XXXXXX)"
+  CLEANUP_DIRS+=("$RUN_DIR" "$TH")
   local RUNTIME="$RUN_DIR/runtime"
   mkdir -p -m 0700 "$RUNTIME" "$TH/.config/zeshicast" "$TH/.local/share/fonts/zeshicast" \
     "$TH/.local/share/applications" "$TH/.cache" "$TH/.local/state" "$OUT_T"
@@ -102,6 +114,7 @@ EOD
   dbus-daemon --session --address="unix:path=$RUNTIME/bus" --nofork --nopidfile \
     >"$OUT_T/dbus.log" 2>&1 &
   local DBUSPID=$!
+  CLEANUP_PIDS+=("$DBUSPID")
 
   cat > "$RUNTIME/sway.conf" <<'EOC'
 output HEADLESS-1 resolution 1600x1000 bg #6a7a8a solid_color
@@ -109,6 +122,8 @@ default_border none
 EOC
 
   (
+    # Stop sway and the daemon however this subshell ends.
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
     unset WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE DISPLAY
     export XDG_RUNTIME_DIR="$RUNTIME"
     export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman

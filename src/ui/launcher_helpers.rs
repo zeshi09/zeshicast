@@ -100,8 +100,11 @@ pub(super) fn ask_ai_from_view(
                             .borrow_mut()
                             .push(ChatMessage::assistant(text));
                     }
-                    ui_view.status.set_text("Cancelled");
                     finish_ai_view(&ui_view);
+                    // After finishing, which hides the status line: shown
+                    // before it, "Cancelled" never reached the screen.
+                    ui_view.status.set_text("Cancelled");
+                    ui_view.status.set_visible(true);
                     ui_finished.set(true);
                 }
                 StreamChunk::Error(e) => {

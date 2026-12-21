@@ -27,14 +27,24 @@ pub(crate) const ART_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// files outside it (N-7).
 pub(crate) fn confine_art_path(uri: &str) -> Option<std::path::PathBuf> {
     let raw = uri.strip_prefix("file://")?;
-    let canonical = std::path::Path::new(raw).canonicalize().ok()?;
+    // A URI escapes spaces and non-ASCII ("My%20Album"); the file has the
+    // decoded name.
+    let decoded = crate::services::clipboard_formats::percent_decode(raw);
+    let canonical = std::path::Path::new(&decoded).canonicalize().ok()?;
     if !std::fs::metadata(&canonical).ok()?.is_file() {
         return None;
     }
+    // The roots are canonical too: where /home is a link (/var/home on
+    // Silverblue), every cover would otherwise fall outside them.
     let roots = [crate::config::home_dir(), std::env::temp_dir()];
     roots
         .iter()
-        .any(|root| canonical.starts_with(root))
+        .any(|root| {
+            canonical.starts_with(root)
+                || root
+                    .canonicalize()
+                    .is_ok_and(|root| canonical.starts_with(root))
+        })
         .then_some(canonical)
 }
 
@@ -170,6 +180,13 @@ mod mpris {
         BOOK.get_or_init(|| Mutex::new(HealthBook::default()))
     }
 
+    /// Run `f` on the health book, locked only for that call. Never hold the
+    /// lock across a D-Bus call: the UI thread takes it in `control_async`,
+    /// and a hung player would freeze the UI while the poller waits on it.
+    fn with_book<R>(f: impl FnOnce(&mut HealthBook) -> R) -> Option<R> {
+        health_book().lock().ok().map(|mut book| f(&mut book))
+    }
+
     fn is_timeout(error: &glib::Error) -> bool {
         error.matches(gio::IOErrorEnum::TimedOut)
     }
@@ -250,25 +267,22 @@ mod mpris {
 
     /// Pick the most relevant player: a Playing one first, otherwise the first
     /// that exists.
-    fn pick_active(
-        conn: &gio::DBusConnection,
-        players: &[String],
-        book: &mut HealthBook,
-        now: Instant,
-    ) -> Option<String> {
+    fn pick_active(conn: &gio::DBusConnection, players: &[String], now: Instant) -> Option<String> {
         let mut fallback = None;
         for dest in players {
-            if !book.should_query(dest, now) {
+            if !with_book(|book| book.should_query(dest, now)).unwrap_or(true) {
                 continue;
             }
             match playback_status(conn, dest) {
                 Ok(status) => {
-                    book.record(dest, false, now);
+                    with_book(|book| book.record(dest, false, now));
                     if consider(&mut fallback, dest, status.as_deref()) {
                         return Some(dest.clone());
                     }
                 }
-                Err(error) => book.record(dest, is_timeout(&error), now),
+                Err(error) => {
+                    with_book(|book| book.record(dest, is_timeout(&error), now));
+                }
             }
         }
         fallback
@@ -304,12 +318,10 @@ mod mpris {
     pub fn snapshot() -> Option<MediaSnapshot> {
         let conn = session_bus()?;
         let players = list_players(&conn);
-        let book = health_book();
-        let mut book = book.lock().ok()?;
-        book.retain(&players);
+        with_book(|book| book.retain(&players));
         let now = Instant::now();
 
-        let dest = pick_active(&conn, &players, &mut book, now)?;
+        let dest = pick_active(&conn, &players, now)?;
 
         let mut snapshot = MediaSnapshot {
             player: Some(display_name(&conn, &dest)),
@@ -333,7 +345,7 @@ mod mpris {
             }
             Err(error) => timed_out |= is_timeout(&error),
         }
-        book.record(&dest, timed_out, Instant::now());
+        with_book(|book| book.record(&dest, timed_out, Instant::now()));
 
         Some(snapshot)
     }
@@ -396,15 +408,9 @@ mod mpris {
     fn control_blocking(control: MediaControl) {
         let Some(conn) = session_bus() else { return };
         let players = list_players(&conn);
-        let dest = {
-            let book = health_book();
-            let Ok(mut book) = book.lock() else { return };
-            let now = Instant::now();
-            book.retain(&players);
-            let Some(dest) = pick_active(&conn, &players, &mut book, now) else {
-                return;
-            };
-            dest
+        with_book(|book| book.retain(&players));
+        let Some(dest) = pick_active(&conn, &players, Instant::now()) else {
+            return;
         };
 
         let (method, params) = control_call(control);
@@ -641,6 +647,12 @@ mod art_tests {
         std::fs::write(&file, b"png").unwrap();
         let uri = format!("file://{}", file.display());
         assert_eq!(confine_art_path(&uri), Some(file.canonicalize().unwrap()));
+
+        // Players escape spaces in the URI.
+        let spaced = dir.join("My Album cover.png");
+        std::fs::write(&spaced, b"png").unwrap();
+        let uri = format!("file://{}/My%20Album%20cover.png", dir.display());
+        assert_eq!(confine_art_path(&uri), Some(spaced.canonicalize().unwrap()));
 
         // A symlink pointing outside the allowed roots is rejected.
         #[cfg(unix)]
