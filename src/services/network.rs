@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkSnapshot {
@@ -73,8 +73,16 @@ type NetSpeedState = HashMap<String, NetSample>;
 struct NetSample {
     rx: u64,
     tx: u64,
-    at: Instant,
+    /// When it was taken, as time since [`net_clock_start`] (a plain
+    /// duration, so tests can name instants without the real clock).
+    at: Duration,
     speeds: (f64, f64),
+}
+
+/// The fixed instant the samples' times are measured from.
+fn net_clock_start() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
 }
 
 static NET_SPEED_STATE: Mutex<Option<NetSpeedState>> = Mutex::new(None);
@@ -98,7 +106,7 @@ pub fn net_speed_mbps(iface: &str) -> (f64, f64) {
         iface,
         rx,
         tx,
-        Instant::now(),
+        net_clock_start().elapsed(),
     )
 }
 
@@ -112,11 +120,11 @@ fn next_net_sample(
     iface: &str,
     rx: u64,
     tx: u64,
-    now: Instant,
+    now: Duration,
 ) -> (f64, f64) {
     let speeds = match state.get(iface) {
         Some(prev) => {
-            let dt = now.duration_since(prev.at).as_secs_f64();
+            let dt = now.saturating_sub(prev.at).as_secs_f64();
             if dt <= 0.2 {
                 return prev.speeds;
             }
@@ -912,9 +920,8 @@ mod tests {
 
     #[test]
     fn each_interface_keeps_its_own_speed_baseline() {
-        use std::time::Duration;
         let mut state = HashMap::new();
-        let t0 = Instant::now();
+        let t0 = Duration::from_secs(10);
         assert_eq!(next_net_sample(&mut state, "eth0", 0, 0, t0), (0.0, 0.0));
         assert_eq!(next_net_sample(&mut state, "wlan0", 0, 0, t0), (0.0, 0.0));
         let t1 = t0 + Duration::from_secs(1);

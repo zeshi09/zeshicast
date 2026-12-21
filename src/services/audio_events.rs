@@ -83,10 +83,27 @@ const BURST_MAX: Duration = Duration::from_millis(150);
 /// Wait out a burst: until `quiet` passes without a message, but never
 /// longer than `max` in all.
 fn drain_burst(receive: &std::sync::mpsc::Receiver<()>, quiet: Duration, max: Duration) {
-    let deadline = std::time::Instant::now() + max;
+    let start = std::time::Instant::now();
+    drain_until(
+        |wait| receive.recv_timeout(wait).is_ok(),
+        || start.elapsed(),
+        quiet,
+        max,
+    );
+}
+
+/// [`drain_burst`] with its clock and its wait passed in: `message_within`
+/// waits up to the given time and says whether a message came; `elapsed`
+/// is the time since the burst began.
+fn drain_until(
+    mut message_within: impl FnMut(Duration) -> bool,
+    elapsed: impl Fn() -> Duration,
+    quiet: Duration,
+    max: Duration,
+) {
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() || receive.recv_timeout(quiet.min(left)).is_err() {
+        let left = max.saturating_sub(elapsed());
+        if left.is_zero() || !message_within(quiet.min(left)) {
             return;
         }
     }
@@ -152,26 +169,38 @@ mod tests {
 
     #[test]
     fn a_steady_burst_is_cut_off() {
-        let (send, receive) = std::sync::mpsc::channel::<()>();
-        let sender = std::thread::spawn(move || {
-            // Faster than the quiet window, for longer than the cap.
-            for _ in 0..100 {
-                if send.send(()).is_err() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let start = std::time::Instant::now();
-        drain_burst(
-            &receive,
+        // A message every 5 ms, faster than the 40 ms quiet window: only the
+        // 100 ms cap ends the wait, after 20 of them.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut waits = 0;
+        drain_until(
+            |_| {
+                waits += 1;
+                clock.set(clock.get() + Duration::from_millis(5));
+                true
+            },
+            || clock.get(),
             Duration::from_millis(40),
             Duration::from_millis(100),
         );
-        let waited = start.elapsed();
-        drop(receive);
-        let _ = sender.join();
-        assert!(waited < Duration::from_millis(400), "waited {waited:?}");
+        assert_eq!(waits, 20);
+        assert_eq!(clock.get(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_quiet_window_ends_the_burst() {
+        let mut waits = 0;
+        drain_until(
+            |wait| {
+                waits += 1;
+                assert_eq!(wait, Duration::from_millis(40));
+                false
+            },
+            || Duration::ZERO,
+            Duration::from_millis(40),
+            Duration::from_millis(150),
+        );
+        assert_eq!(waits, 1);
     }
 
     fn device(percent: u8, muted: bool) -> Option<AudioDeviceSnapshot> {
