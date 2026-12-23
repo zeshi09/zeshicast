@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,54 @@ pub(crate) fn save_aliases(config_dir: &Path, aliases: &HashMap<String, String>)
         ));
     }
     write_file_atomic(&path, content.as_bytes(), 0o600)
+}
+
+/// A command, script or extension binary the user can switch off. The name as
+/// written, not the `--cmd` slug, and the extension it came from: two
+/// extensions may each bring a "Status".
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntryKey {
+    /// The extension's id; empty for the user's own entries.
+    extension: String,
+    /// `Command`, `Script` or `Binary`.
+    kind: String,
+    name: String,
+}
+
+impl EntryKey {
+    pub(crate) fn new(extension: Option<&str>, kind: &str, name: &str) -> Self {
+        Self {
+            extension: extension.unwrap_or_default().to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+        }
+    }
+}
+
+/// `disabled.txt`: one `["extension","kind","name"]` array per line, so no
+/// character in a name can be mistaken for a separator.
+pub(crate) fn load_disabled(path: &Path) -> HashSet<EntryKey> {
+    load_lines(path)
+        .into_iter()
+        .filter_map(|line| {
+            let [extension, kind, name] = serde_json::from_str::<[String; 3]>(&line).ok()?;
+            Some(EntryKey {
+                extension,
+                kind,
+                name,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn save_disabled(path: &Path, disabled: &HashSet<EntryKey>) -> io::Result<()> {
+    let mut keys: Vec<&EntryKey> = disabled.iter().collect();
+    keys.sort();
+    let lines: Vec<String> = keys
+        .into_iter()
+        .map(|key| serde_json::json!([key.extension, key.kind, key.name]).to_string())
+        .collect();
+    write_lines(path, &lines)
 }
 
 pub(crate) fn normalize_alias(alias: &str) -> String {

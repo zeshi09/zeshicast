@@ -132,7 +132,7 @@ pub use views::{
     set_snippet_items, set_system_monitor_snapshot, set_system_monitor_thermal_snapshot,
     show_extension_detail_panel, show_wifi_password_panel, snippet_manager_view,
     start_wifi_connect, start_wifi_disconnect, system_monitor_view, toggle_audio_device_list_focus,
-    toggle_default_mute, wifi_intent, wifi_pending, window_grid_view,
+    toggle_default_mute, update_active_summary, wifi_intent, wifi_pending, window_grid_view,
 };
 pub use widgets::{
     EDGE, GUTTER, ICON_SLOT, action_panel, icon_slot, keycaps, letter_icon, letter_icon_with,

@@ -11,6 +11,9 @@ use crate::search::system::SystemActionEntry;
 /// regularly needs more than 200 ms, which used to look like a hang (M-5).
 const WINDOW_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 const WINDOW_CACHE_TTL: Duration = Duration::from_secs(2);
+/// How old a list may be and still stand in for a compositor that stopped
+/// answering: long enough to ride out one slow reply, no longer.
+const WINDOW_STALE_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowBackend {
@@ -23,12 +26,78 @@ enum WindowBackend {
 struct WindowSnapshot {
     backend: WindowBackend,
     windows: Vec<serde_json::Value>,
-    captured_at: Instant,
 }
 
-fn window_snapshot_cache() -> &'static Mutex<Option<WindowSnapshot>> {
-    static CACHE: OnceLock<Mutex<Option<WindowSnapshot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+/// What the compositor last said, and when. Times count from [`uptime`].
+#[derive(Debug, Default)]
+struct WindowCache {
+    /// The last successful answer; an empty list is one.
+    answered: Option<(WindowSnapshot, Duration)>,
+    /// Set while no backend answers, so none is spawned on every keystroke.
+    failed_at: Option<Duration>,
+}
+
+impl WindowCache {
+    /// The list to show without asking again: `None` when it is time to ask.
+    fn cached(&self, now: Duration) -> Option<Option<WindowSnapshot>> {
+        let within = |at: Duration, limit: Duration| now.saturating_sub(at) <= limit;
+        if self
+            .failed_at
+            .is_some_and(|at| within(at, WINDOW_CACHE_TTL))
+        {
+            return Some(self.stale(now));
+        }
+        self.answered
+            .as_ref()
+            .filter(|(_, at)| within(*at, WINDOW_CACHE_TTL))
+            .map(|(snapshot, _)| Some(snapshot.clone()))
+    }
+
+    fn stale(&self, now: Duration) -> Option<WindowSnapshot> {
+        self.answered
+            .as_ref()
+            .filter(|(_, at)| now.saturating_sub(*at) <= WINDOW_STALE_LIMIT)
+            .map(|(snapshot, _)| snapshot.clone())
+    }
+
+    fn store(&mut self, answer: Option<WindowSnapshot>, now: Duration) -> Option<WindowSnapshot> {
+        match answer {
+            Some(snapshot) => {
+                self.answered = Some((snapshot.clone(), now));
+                self.failed_at = None;
+                Some(snapshot)
+            }
+            None => {
+                self.failed_at = Some(now);
+                self.stale(now)
+            }
+        }
+    }
+}
+
+/// The cached list, or a new one from `load`. The lock is not held while
+/// loading, so a slow compositor never queues searches behind each other.
+fn window_snapshot(
+    cache: &Mutex<WindowCache>,
+    clock: impl Fn() -> Duration,
+    load: impl FnOnce() -> Option<WindowSnapshot>,
+) -> Option<WindowSnapshot> {
+    if let Some(cached) = cache.lock().ok()?.cached(clock()) {
+        return cached;
+    }
+    let answer = load();
+    // Read again: the query itself may have taken most of the TTL.
+    cache.lock().ok()?.store(answer, clock())
+}
+
+fn uptime() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
+fn window_snapshot_cache() -> &'static Mutex<WindowCache> {
+    static CACHE: OnceLock<Mutex<WindowCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
 }
 
 pub(crate) fn search_niri_actions(query: &str) -> Vec<Action> {
@@ -390,29 +459,9 @@ pub(crate) fn search_windows(query: &str) -> Vec<Action> {
         return Vec::new();
     };
 
-    if let Some(snapshot) = fresh_window_snapshot() {
-        return window_snapshot_actions(&snapshot, &search_mode);
-    }
-
-    let Some(snapshot) = load_window_snapshot() else {
-        return stale_window_snapshot()
-            .map(|snapshot| window_snapshot_actions(&snapshot, &search_mode))
-            .unwrap_or_default();
-    };
-
-    if let Ok(mut cached) = window_snapshot_cache().lock() {
-        *cached = Some(snapshot.clone());
-    }
-    window_snapshot_actions(&snapshot, &search_mode)
-}
-
-fn fresh_window_snapshot() -> Option<WindowSnapshot> {
-    let cached = window_snapshot_cache().lock().ok()?.clone()?;
-    (cached.captured_at.elapsed() <= WINDOW_CACHE_TTL).then_some(cached)
-}
-
-fn stale_window_snapshot() -> Option<WindowSnapshot> {
-    window_snapshot_cache().lock().ok()?.clone()
+    window_snapshot(window_snapshot_cache(), uptime, load_window_snapshot)
+        .map(|snapshot| window_snapshot_actions(&snapshot, &search_mode))
+        .unwrap_or_default()
 }
 
 fn load_window_snapshot() -> Option<WindowSnapshot> {
@@ -493,11 +542,9 @@ fn load_backend_snapshot(backend: WindowBackend) -> Option<WindowSnapshot> {
         }
     };
 
-    (!windows.is_empty()).then_some(WindowSnapshot {
-        backend,
-        windows,
-        captured_at: Instant::now(),
-    })
+    // No windows is an answer too: caching nothing for it left the last
+    // closed window listed for good.
+    Some(WindowSnapshot { backend, windows })
 }
 
 fn command_json_value(program: &str, args: &[&str]) -> Option<serde_json::Value> {
@@ -718,6 +765,62 @@ fn sway_window_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(titles: &[&str]) -> WindowSnapshot {
+        WindowSnapshot {
+            backend: WindowBackend::Niri,
+            windows: titles
+                .iter()
+                .map(|title| serde_json::json!({"id": 1, "title": title}))
+                .collect(),
+        }
+    }
+
+    /// One lookup at `second`; the flag says whether the backend was asked.
+    fn ask(
+        cache: &Mutex<WindowCache>,
+        second: u64,
+        answer: Option<WindowSnapshot>,
+    ) -> (Option<usize>, bool) {
+        let mut asked = false;
+        let found = window_snapshot(
+            cache,
+            || Duration::from_secs(second),
+            || {
+                asked = true;
+                answer
+            },
+        );
+        (found.map(|snapshot| snapshot.windows.len()), asked)
+    }
+
+    #[test]
+    fn closing_the_last_window_empties_the_list() {
+        let cache = Mutex::default();
+        assert_eq!(ask(&cache, 0, Some(snapshot(&["a"]))), (Some(1), true));
+        assert_eq!(ask(&cache, 1, None), (Some(1), false));
+        assert_eq!(ask(&cache, 3, Some(snapshot(&[]))), (Some(0), true));
+        // The empty answer is cached like any other.
+        assert_eq!(ask(&cache, 4, None), (Some(0), false));
+    }
+
+    #[test]
+    fn a_silent_compositor_is_not_asked_on_every_keystroke() {
+        let cache = Mutex::default();
+        assert_eq!(ask(&cache, 0, None), (None, true));
+        assert_eq!(ask(&cache, 1, None), (None, false));
+        assert_eq!(ask(&cache, 3, Some(snapshot(&["a"]))), (Some(1), true));
+    }
+
+    #[test]
+    fn a_stale_list_stands_in_only_for_a_while_after_an_error() {
+        let cache = Mutex::default();
+        ask(&cache, 0, Some(snapshot(&["a"])));
+        assert_eq!(ask(&cache, 3, None), (Some(1), true));
+        assert_eq!(ask(&cache, 4, None), (Some(1), false));
+        assert_eq!(ask(&cache, 11, None), (None, true));
+        assert_eq!(ask(&cache, 12, None), (None, false));
+    }
 
     #[test]
     fn parse_window_query_modes() {

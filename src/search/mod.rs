@@ -368,24 +368,30 @@ fn is_word_separator(c: char) -> bool {
 /// Best substring occurrence: one at a word start beats one inside a word, and
 /// earlier beats later.
 fn substring_score(text_lower: &str, query: &str) -> Option<i32> {
-    let mut best: Option<i32> = None;
+    // Positions stop mattering here, so nothing past it is counted.
+    const FAR: i32 = 100;
+    let mut inner = None;
+    // Counted from the previous occurrence, not from the start: a long
+    // clipboard text full of matches was quadratic.
+    let (mut position, mut counted) = (0, 0);
     for (byte, _) in text_lower.match_indices(query) {
-        let position = char_count(&text_lower[..byte]);
+        if position < FAR {
+            position = position
+                .saturating_add(char_count(&text_lower[counted..byte]))
+                .min(FAR);
+            counted = byte;
+        }
         let at_word_start = text_lower[..byte]
             .chars()
             .next_back()
             .is_none_or(is_word_separator);
-        let score = if at_word_start {
-            360 - position.min(20)
-        } else {
-            300 - position.min(100)
-        };
-        best = best.max(Some(score));
         if at_word_start {
-            break;
+            // Any word start beats any occurrence inside a word.
+            return Some(360 - position.min(20));
         }
+        inner.get_or_insert(300 - position);
     }
-    best
+    inner
 }
 
 /// `true` when every query character is the first letter of consecutive-or-
@@ -575,6 +581,59 @@ mod tests {
         query
             .chars()
             .all(|wanted| text.by_ref().any(|actual| actual == wanted))
+    }
+
+    /// The definition `substring_score` had while it was quadratic.
+    fn substring_score_slow(text_lower: &str, query: &str) -> Option<i32> {
+        let mut best: Option<i32> = None;
+        for (byte, _) in text_lower.match_indices(query) {
+            let position = char_count(&text_lower[..byte]);
+            let at_word_start = text_lower[..byte]
+                .chars()
+                .next_back()
+                .is_none_or(is_word_separator);
+            let score = if at_word_start {
+                360 - position.min(20)
+            } else {
+                300 - position.min(100)
+            };
+            best = best.max(Some(score));
+            if at_word_start {
+                break;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_linear_substring_score_agrees_with_the_quadratic_one() {
+        const ALPHABET: [char; 8] = ['a', 'b', 'é', 'ж', '漢', ' ', '-', '.'];
+        // A fixed-seed generator: the same strings on every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        for round in 0..20_000 {
+            // Some texts have no separators at all and some are long, so both
+            // position caps and late word starts are reached.
+            let letters = if round % 3 == 0 { 5 } else { ALPHABET.len() };
+            let length = next(if round % 10 == 0 { 400 } else { 40 });
+            let mut text: String = (0..length).map(|_| ALPHABET[next(letters)]).collect();
+            if round % 6 == 0 {
+                text.push_str(" ab");
+            }
+            let query: String = (0..1 + next(3))
+                .map(|_| ALPHABET[next(ALPHABET.len())])
+                .collect();
+            assert_eq!(
+                substring_score(&text, &query),
+                substring_score_slow(&text, &query),
+                "{text:?} / {query:?}"
+            );
+        }
     }
 
     #[test]

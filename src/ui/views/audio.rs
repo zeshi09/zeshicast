@@ -15,6 +15,7 @@ const VOLUME_DEBOUNCE: Duration = Duration::from_millis(120);
 type ArmFn = Rc<dyn Fn(Duration, Box<dyn FnOnce()>) -> Box<dyn Fn()>>;
 /// Hands a target and a volume percentage to `wpctl`.
 type ApplyFn = Rc<dyn Fn(&str, u32)>;
+type ShownDevices = Rc<RefCell<Option<Vec<AudioDeviceOption>>>>;
 type CancelFn = Box<dyn Fn()>;
 type CancelSlot = Rc<RefCell<Option<CancelFn>>>;
 
@@ -141,6 +142,10 @@ pub struct AudioView {
     /// Shown in place of the controls when the section has no device.
     output_empty: GtkBox,
     input_empty: GtkBox,
+    /// The devices each list was built from, so a poll that changed only a
+    /// volume leaves the rows (and the selection) alone.
+    output_shown: ShownDevices,
+    input_shown: ShownDevices,
     /// Set while we push real volumes into the scales so their value-changed
     /// handlers don't fire `wpctl set-volume` back at the device.
     suppress_volume_cb: Rc<Cell<bool>>,
@@ -323,6 +328,8 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
         input_controls,
         output_empty,
         input_empty,
+        output_shown: ShownDevices::default(),
+        input_shown: ShownDevices::default(),
         suppress_volume_cb,
     };
     {
@@ -367,13 +374,13 @@ pub fn set_audio_snapshot(view: &AudioView, snapshot: &AudioSnapshot) {
 
     // Real device lists (click a row to make it the default device).
     populate_audio_device_list(
-        view,
+        &view.output_shown,
         &view.output_devices,
         &snapshot.output_devices,
         MuteKind::Output,
     );
     populate_audio_device_list(
-        view,
+        &view.input_shown,
         &view.input_devices,
         &snapshot.input_devices,
         MuteKind::Input,
@@ -524,27 +531,65 @@ pub fn activate_selected_audio_device(window: &gtk::ApplicationWindow, view: &Au
     } else {
         &view.input_devices
     };
-    for list in [primary, secondary] {
-        if let Some(row) = list.selected_row()
-            && let Some(id_str) = row.widget_name().strip_prefix("audio_dev:")
-            && let Ok(id) = id_str.parse::<u32>()
-        {
-            activate_audio_device_by_id(view, id);
-            return;
-        }
+    let selected = |list: &ListBox| list.selected_row().and_then(|row| row_device_id(&row));
+    let has_rows = primary.row_at_index(0).is_some() || secondary.row_at_index(0).is_some();
+    match enter_target(selected(primary), selected(secondary), has_rows) {
+        EnterTarget::Device(id) => activate_audio_device_by_id(view, id),
+        EnterTarget::Mute if view.mute_output.is_sensitive() => view.mute_output.emit_clicked(),
+        EnterTarget::Mute | EnterTarget::Nothing => {}
     }
-    view.mute_output.emit_clicked();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnterTarget {
+    Device(u32),
+    Mute,
+    Nothing,
+}
+
+/// What Enter does: the focused list's device, else the other list's. It mutes
+/// only when there is no device row at all, never because the selected one is
+/// gone.
+fn enter_target(focused: Option<u32>, other: Option<u32>, has_rows: bool) -> EnterTarget {
+    match focused.or(other) {
+        Some(id) => EnterTarget::Device(id),
+        None if has_rows => EnterTarget::Nothing,
+        None => EnterTarget::Mute,
+    }
+}
+
+fn row_device_id(row: &gtk::ListBoxRow) -> Option<u32> {
+    row.widget_name().strip_prefix("audio_dev:")?.parse().ok()
+}
+
+/// The row to select in a rebuilt list: the same device, else the default one,
+/// else the first. `None` when nothing was selected before.
+fn reselect(previous: Option<u32>, devices: &[AudioDeviceOption]) -> Option<usize> {
+    let previous = previous?;
+    devices
+        .iter()
+        .position(|device| device.id == Some(previous))
+        .or_else(|| devices.iter().position(|device| device.is_default))
+        .or_else(|| (!devices.is_empty()).then_some(0))
 }
 
 /// Fill a device ListBox from real devices; clicking a row sets it as the
 /// system default (`wpctl set-default <id>`) and repopulates from a fresh
-/// snapshot gathered off the main thread.
+/// snapshot gathered off the main thread. Unchanged devices keep their rows;
+/// a rebuild keeps the selection and the focus.
 fn populate_audio_device_list(
-    _view: &AudioView,
+    shown: &ShownDevices,
     list: &ListBox,
     devices: &[AudioDeviceOption],
     kind: MuteKind,
 ) {
+    if shown.borrow().as_deref() == Some(devices) {
+        return;
+    }
+    *shown.borrow_mut() = Some(devices.to_vec());
+    let previous = list.selected_row().and_then(|row| row_device_id(&row));
+    let had_focus = list.has_focus() || list.focus_child().is_some();
+
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
@@ -572,6 +617,17 @@ fn populate_audio_device_list(
             row.add_controller(gesture);
         }
         list.append(&row);
+    }
+
+    let selected = reselect(previous, devices).and_then(|index| list.row_at_index(index as i32));
+    if let Some(row) = &selected {
+        list.select_row(Some(row));
+    }
+    if had_focus {
+        match selected {
+            Some(row) => row.grab_focus(),
+            None => list.grab_focus(),
+        };
     }
 }
 
@@ -833,6 +889,32 @@ mod tests {
         assert!(!section_has_controls(0, false));
         assert!(section_has_controls(2, false));
         assert!(section_has_controls(0, true));
+    }
+
+    fn device(id: u32, is_default: bool) -> AudioDeviceOption {
+        AudioDeviceOption {
+            id: Some(id),
+            name: format!("device {id}"),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_list_keeps_the_selected_device() {
+        let devices = [device(5, false), device(9, true), device(7, false)];
+        assert_eq!(reselect(Some(7), &devices), Some(2));
+        assert_eq!(reselect(Some(4), &devices), Some(1), "gone: the default");
+        assert_eq!(reselect(Some(4), &[device(5, false)]), Some(0));
+        assert_eq!(reselect(Some(4), &[]), None);
+        assert_eq!(reselect(None, &devices), None);
+    }
+
+    #[test]
+    fn enter_mutes_only_when_there_are_no_device_rows() {
+        assert_eq!(enter_target(Some(3), Some(4), true), EnterTarget::Device(3));
+        assert_eq!(enter_target(None, Some(4), true), EnterTarget::Device(4));
+        assert_eq!(enter_target(None, None, true), EnterTarget::Nothing);
+        assert_eq!(enter_target(None, None, false), EnterTarget::Mute);
     }
 
     #[test]

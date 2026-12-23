@@ -1,8 +1,10 @@
-//! The extension browser: Enter on a row explains its permissions (Q5.5).
+//! The extension browser: Enter on a row explains its permissions (Q5.5),
+//! the row's switch turns its command off and on.
 
 use super::*;
 
 pub(crate) fn wire(ctx: &LauncherContext) {
+    wire_switches(ctx);
     let extension_view = &ctx.views.extension_view;
     let entry = ctx.entry.clone();
     let action_bar = ctx.action_bar.clone();
@@ -20,4 +22,44 @@ pub(crate) fn wire(ctx: &LauncherContext) {
             None => show_root_view(&navigation, &entry, &action_bar),
         }
     });
+}
+
+fn wire_switches(ctx: &LauncherContext) {
+    for (key, switch) in ctx.views.extension_view.toggles.iter() {
+        let key = key.clone();
+        let launcher = Rc::clone(&ctx.launcher);
+        let results = Rc::clone(&ctx.results);
+        let list = ctx.list.clone();
+        let entry = ctx.entry.clone();
+        let summary = ctx.views.extension_view.summary.clone();
+        // Weak: the list holds this switch, a strong one would never be freed.
+        let toggles = Rc::downgrade(&ctx.views.extension_view.toggles);
+        switch.connect_active_notify(move |switch| {
+            let wanted = switch.is_active();
+            // Also how putting the switch back below ends up doing nothing.
+            if wanted == launcher.borrow().is_entry_enabled(&key) {
+                return;
+            }
+            // Bound first: a borrow in the `match` head would live through the
+            // arms, where the handlers borrow again.
+            let saved = launcher.borrow_mut().set_entry_enabled(&key, wanted);
+            match saved {
+                Ok(()) => {
+                    // The palette underneath still lists the old rows.
+                    refresh_results(&launcher, &results, &list, entry.text().as_str(), None);
+                }
+                Err(error) => {
+                    switch.set_active(!wanted);
+                    crate::ui::show_toast_osd(
+                        None,
+                        crate::ui::ToastKind::Error,
+                        &format!("Could not save disabled.txt: {error}"),
+                    );
+                }
+            }
+            if let Some(toggles) = toggles.upgrade() {
+                crate::ui::update_active_summary(&summary, &toggles);
+            }
+        });
+    }
 }

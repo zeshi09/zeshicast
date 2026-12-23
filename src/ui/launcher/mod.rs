@@ -770,6 +770,7 @@ mod tests {
             preferences_writable: true,
             aliases: std::collections::HashMap::new(),
             pins: std::collections::HashSet::new(),
+            disabled: std::collections::HashSet::new(),
             recent: Vec::new(),
             frequencies: Default::default(),
             extensions: Default::default(),

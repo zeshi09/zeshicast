@@ -2,6 +2,15 @@
 //! keeps between runs besides the clipboard and the snippets (P5.3).
 
 use super::*;
+use crate::config::save_disabled;
+use crate::extensions::ExtensionOrigin;
+
+/// Commands, scripts and extension manifests, as search gets them.
+pub(super) type SwitchedOn = (
+    Arc<Vec<CommandEntry>>,
+    Arc<Vec<ScriptEntry>>,
+    Arc<Vec<ExtensionManifest>>,
+);
 
 /// Tips shown under the empty search, one per palette opening (Q3.1).
 pub(crate) const LAUNCHER_HINTS: &[&str] = &[
@@ -235,6 +244,56 @@ impl Zeshicast {
         self.write_pins()
     }
 
+    /// Whether the entry is switched on in the Extensions view.
+    pub(crate) fn is_entry_enabled(&self, key: &EntryKey) -> bool {
+        !self.disabled.contains(key)
+    }
+
+    /// Switches a command, script or binary on or off and remembers it. A
+    /// failed write changes nothing, so the switch can be put back.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(crate) fn set_entry_enabled(&mut self, key: &EntryKey, enabled: bool) -> io::Result<()> {
+        let mut disabled = self.disabled.clone();
+        if enabled {
+            disabled.remove(key);
+        } else {
+            disabled.insert(key.clone());
+        }
+        save_disabled(&self.config_dir.join("disabled.txt"), &disabled)?;
+        self.disabled = disabled;
+        Ok(())
+    }
+
+    /// The commands, scripts and binaries search may offer: the ones not
+    /// switched off, shared as they are while nothing is. Pins and aliases of
+    /// a switched-off entry are kept and work again when it is switched on.
+    pub(super) fn switched_on(&self) -> SwitchedOn {
+        let mut on = (
+            self.commands.clone(),
+            self.scripts.clone(),
+            self.extensions.clone(),
+        );
+        if self.disabled.is_empty() {
+            return on;
+        }
+        let enabled = |origin: Option<&ExtensionOrigin>, kind: &str, name: &str| {
+            let origin = origin.map(|origin| origin.id.as_str());
+            self.is_entry_enabled(&EntryKey::new(origin, kind, name))
+        };
+        Arc::make_mut(&mut on.0)
+            .retain(|entry| enabled(entry.origin.as_ref(), "Command", &entry.name));
+        Arc::make_mut(&mut on.1)
+            .retain(|script| enabled(script.origin.as_ref(), "Script", &script.title));
+        for manifest in Arc::make_mut(&mut on.2) {
+            let origin = &manifest.origin;
+            manifest.binaries.retain(|binary| {
+                let name = binary.file_name().unwrap_or_default().to_string_lossy();
+                enabled(Some(origin), "Binary", &name)
+            });
+        }
+        on
+    }
+
     fn preference_enabled(&self, key: &str, default_value: bool) -> bool {
         preference_enabled_value(&self.preferences, key, default_value)
     }
@@ -375,6 +434,96 @@ mod tests {
             crate::services::clipboard_formats::published_ignored_apps(),
             vec!["h2-test-app".to_string()]
         );
+    }
+
+    fn extension_command(name: &str, extension: &str) -> CommandEntry {
+        crate::search::commands::parse_command_entry(&format!(
+            "name = \"{name}\"\ncommand = \"true\"\npermissions = [\"shell\"]\n"
+        ))
+        .expect("valid command")
+        .with_extension_origin(ExtensionOrigin {
+            id: extension.to_string(),
+            name: extension.to_string(),
+            version: "1".to_string(),
+            capabilities: vec!["shell".to_string()],
+        })
+    }
+
+    #[test]
+    fn a_switched_off_command_leaves_every_search_path_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let command = crate::search::commands::parse_command_entry(
+            "name = \"Zeta Deploy\"\nkeyword = \"zd\"\ncommand = \"true\"\n\
+             permissions = [\"shell\"]\n",
+        )
+        .expect("valid command");
+        app.commands = vec![command].into();
+        app.aliases
+            .insert("qq".to_string(), "Zeta Deploy".to_string());
+        app.pins.insert("command:zeta deploy".to_string());
+        let shown = |app: &Zeshicast| {
+            // Default actions, name, keyword, alias and the wrong layout.
+            ["", "zeta", "zd", "qq", "яуеф"].map(|query| {
+                app.search(query)
+                    .iter()
+                    .any(|row| row.title == "Zeta Deploy")
+            })
+        };
+        assert_eq!(shown(&app), [true; 5]);
+
+        let key = EntryKey::new(None, "Command", "Zeta Deploy");
+        app.set_entry_enabled(&key, false).unwrap();
+        assert_eq!(shown(&app), [false; 5]);
+        assert!(!app.list_commands()[0].enabled, "the row stays in the list");
+        assert!(app.command_refs().is_empty());
+        let refusal = app
+            .resolve_command("command/zeta-deploy")
+            .expect_err("switched off");
+        assert!(refusal.contains("switched off"), "{refusal}");
+
+        // It survives a restart, in a file only the owner can read.
+        let path = dir.path().join("disabled.txt");
+        assert!(crate::config::load_disabled(&path).contains(&key));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        app.set_entry_enabled(&key, true).unwrap();
+        assert_eq!(shown(&app), [true; 5]);
+        assert!(crate::config::load_disabled(&path).is_empty());
+    }
+
+    #[test]
+    fn switching_one_extension_off_leaves_its_namesake_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        app.commands = vec![
+            extension_command("Status", "one.ext"),
+            extension_command("Status", "two.ext"),
+        ]
+        .into();
+        app.set_entry_enabled(&EntryKey::new(Some("one.ext"), "Command", "Status"), false)
+            .unwrap();
+        let origins: Vec<_> = app
+            .search("status")
+            .into_iter()
+            .filter(|row| row.title == "Status")
+            .filter_map(|row| row.origin)
+            .collect();
+        assert_eq!(origins, vec!["two.ext"]);
+        // With one of the two off, the id names a single entry again.
+        assert!(app.resolve_command("command/status").is_ok());
+    }
+
+    #[test]
+    fn a_failed_switch_write_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("disabled.txt")).unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let key = EntryKey::new(None, "Command", "Status");
+        assert!(app.set_entry_enabled(&key, false).is_err());
+        assert!(app.is_entry_enabled(&key));
     }
 
     #[test]

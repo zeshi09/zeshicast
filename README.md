@@ -333,9 +333,10 @@ git branch --format='%(refname:short)' | zeshicast-gtk --dmenu -p Branch
 ```
 
 Prints the chosen line and exits 0; Esc exits 1. With no matching line, Enter
-prints what you typed. `--password` hides the input and prints it (no list
-needed). Runs as its own short-lived process, so it works with or without the
-daemon.
+prints what you typed. `--password` hides the input and prints it; it has no
+list and does not read stdin, so it can be bound to a hotkey. Without
+`--password` the lines must be piped in. Runs as its own short-lived process,
+so it works with or without the daemon.
 
 ## CLI usage
 

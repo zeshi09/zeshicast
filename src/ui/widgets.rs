@@ -102,16 +102,38 @@ pub fn move_selection(list: &ListBox, delta: i32) {
     }
 }
 
-/// R2.13: how many rows fit in the list right now, so PageUp/PageDown move by
+/// R2.13: how many rows fit on screen right now, so PageUp/PageDown move by
 /// a screenful and never by a hard-coded number.
 pub fn page_rows(list: &ListBox) -> usize {
-    let row_height = list
-        .row_at_index(0)
-        .map(|row| row.height())
-        .filter(|height| *height > 0)
-        .unwrap_or(1);
-    let visible = list.height().max(row_height) / row_height;
-    (visible.max(2) as usize - 1).max(1)
+    // The list is as tall as its content inside a ScrolledWindow: the page is
+    // what the viewport shows.
+    let viewport = list
+        .ancestor(ScrolledWindow::static_type())
+        .and_downcast::<ScrolledWindow>()
+        .map(|scroller| scroller.vadjustment().page_size())
+        .filter(|size| *size > 0.0)
+        .unwrap_or_else(|| f64::from(list.height()));
+    let mut heights = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        if row.is_selectable() && row.is_visible() {
+            heights.push(row.height());
+        }
+        index += 1;
+    }
+    rows_per_page(viewport, &mut heights)
+}
+
+/// One row less than fits, so a row of context stays. The row measured is the
+/// median selectable one: headers are thin and one row may be unusually tall.
+fn rows_per_page(viewport: f64, heights: &mut Vec<i32>) -> usize {
+    heights.retain(|height| *height > 0);
+    heights.sort_unstable();
+    let Some(&row) = heights.get(heights.len() / 2) else {
+        return 1;
+    };
+    let fits = (viewport / f64::from(row)).max(0.0) as usize;
+    fits.saturating_sub(1).max(1)
 }
 
 /// R2.13: pure page jump used by PageUp/PageDown in every list. No wrapping:
@@ -829,7 +851,19 @@ mod selection_tests {
 
 #[cfg(test)]
 mod page_tests {
-    use super::page_target;
+    use super::{page_target, rows_per_page};
+
+    #[test]
+    fn a_page_is_one_viewport_of_typical_rows() {
+        // A thin header row first does not count as the row height.
+        let mut rows = vec![20, 52, 52, 52, 52];
+        assert_eq!(rows_per_page(520.0, &mut rows), 9);
+        // Unallocated rows are ignored, and a page is never less than one row.
+        assert_eq!(rows_per_page(520.0, &mut vec![0, 52, 52]), 9);
+        assert_eq!(rows_per_page(30.0, &mut vec![52]), 1);
+        assert_eq!(rows_per_page(520.0, &mut Vec::new()), 1);
+        assert_eq!(rows_per_page(0.0, &mut vec![52]), 1);
+    }
 
     #[test]
     fn page_jumps_stop_at_the_edges() {

@@ -9,8 +9,9 @@ thread_local! {
     /// The provider currently installed on the display, so a re-install
     /// replaces it instead of stacking a second stylesheet on top.
     static INSTALLED_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
-    /// The last colour scheme the portal announced; wins over a fresh read.
-    static PORTAL_SCHEME: Cell<Option<u32>> = const { Cell::new(None) };
+    /// What is known of the portal's colour scheme: `None` before it was
+    /// asked, `Some(None)` when it had no answer.
+    static PORTAL_SCHEME: Cell<Option<Option<u32>>> = const { Cell::new(None) };
     /// Keeps the portal subscription alive (and makes it a one-time setup).
     static PORTAL_WATCH: RefCell<Option<gio::SignalSubscription>> = const { RefCell::new(None) };
 }
@@ -96,7 +97,7 @@ fn watch_portal_color_scheme() {
                 gio::DBusSignalFlags::NONE,
                 |signal| {
                     if let Some(scheme) = color_scheme_from_signal(signal.parameters) {
-                        PORTAL_SCHEME.with(|cell| cell.set(Some(scheme)));
+                        PORTAL_SCHEME.with(|cell| cell.set(Some(Some(scheme))));
                         install_css();
                     }
                 },
@@ -249,12 +250,25 @@ fn resolve_is_dark(theme: &str) -> bool {
             let fallback = gtk::Settings::default()
                 .map(|s| s.is_gtk_application_prefer_dark_theme())
                 .unwrap_or(true);
-            dark_from_portal(
-                PORTAL_SCHEME.with(Cell::get).or_else(portal_color_scheme),
-                fallback,
-            )
+            let scheme = PORTAL_SCHEME.with(|known| remembered_scheme(known, portal_color_scheme));
+            dark_from_portal(scheme, fallback)
         }
     }
+}
+
+/// Ask the portal once: the read blocks the main thread for up to 500 ms, and
+/// every saved appearance preference re-installs the stylesheet. Later changes
+/// arrive through `SettingChanged`.
+fn remembered_scheme(
+    known: &Cell<Option<Option<u32>>>,
+    read: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    if let Some(scheme) = known.get() {
+        return scheme;
+    }
+    let scheme = read();
+    known.set(Some(scheme));
+    scheme
 }
 
 /// `org.freedesktop.appearance color-scheme`: 0 no preference, 1 dark, 2 light.
@@ -299,23 +313,30 @@ fn apply_gtk_theme(theme: &str) {
     let Some(settings) = gtk::Settings::default() else {
         return;
     };
-    let (nick, dark) = match theme {
-        "dark" => ("dark", true),
-        "light" => ("light", false),
-        _ => ("default", false),
+    let forced = match theme {
+        "dark" => Some(("dark", true)),
+        "light" => Some(("light", false)),
+        _ => None,
     };
-    // GTK 4.20 replaced prefer-dark-theme with gtk-interface-color-scheme
-    // ("default" follows the system). The enum is set by nick so the build
-    // does not need the v4_20 feature; older GTK has no such property.
+    // GTK 4.20 replaced prefer-dark-theme with gtk-interface-color-scheme.
+    // The enum is set by nick so the build does not need the v4_20 feature;
+    // older GTK has no such property. `system` resets the override, so
+    // switching back to it while running returns to the desktop's value.
     if let Some(pspec) = settings.find_property("gtk-interface-color-scheme") {
+        let Some((nick, _)) = forced else {
+            settings.reset_property("gtk-interface-color-scheme");
+            return;
+        };
         if let Some(value) = glib::EnumClass::with_type(pspec.value_type())
             .and_then(|class| class.to_value_by_nick(nick))
         {
             settings.set_property_from_value("gtk-interface-color-scheme", &value);
         }
-    } else if theme == "dark" || theme == "light" {
+    } else if let Some((_, dark)) = forced {
         #[allow(deprecated)] // only reached on GTK < 4.20, where this is the one key
         settings.set_gtk_application_prefer_dark_theme(dark);
+    } else {
+        settings.reset_property("gtk-application-prefer-dark-theme");
     }
 }
 
@@ -373,6 +394,15 @@ mod renderer_tests {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn the_portal_is_asked_for_the_scheme_only_once() {
+        for answer in [Some(1), None] {
+            let known = Cell::new(None);
+            assert_eq!(remembered_scheme(&known, || answer), answer);
+            assert_eq!(remembered_scheme(&known, || panic!("asked again")), answer);
+        }
+    }
 
     #[test]
     fn portal_color_scheme_decides_system_theme_with_a_fallback() {

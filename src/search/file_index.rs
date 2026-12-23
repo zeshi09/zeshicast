@@ -521,8 +521,15 @@ impl FileIndex {
             if !self.insert(&child, is_dir, &mut changes) {
                 break;
             }
-            if is_dir && !self.roots.contains(&child) {
-                new_dirs.push_back((child, depth + 1));
+            if is_dir {
+                // A root that did not exist before (`~/Desktop`) is only
+                // seen here: walk what is already in it, at its own depth.
+                let depth = if self.roots.contains(&child) {
+                    0
+                } else {
+                    depth + 1
+                };
+                new_dirs.push_back((child, depth));
             }
         }
         self.walk_new(new_dirs, &mut changes);
@@ -731,6 +738,35 @@ pub(crate) struct Watcher {
     by_dir: HashMap<PathBuf, i32>,
 }
 
+/// What became of a request to watch a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Watched {
+    Yes,
+    /// Only this folder cannot be watched (gone, unreadable, not a folder):
+    /// the next one still can.
+    Skipped,
+    /// No more watches to be had: asking again is pointless.
+    Full,
+}
+
+/// `inotify_add_watch` says ENOSPC past `max_user_watches` and ENOMEM when
+/// the kernel is out of memory; everything else is about the one path.
+fn refusal(error: rustix::io::Errno) -> Watched {
+    match error {
+        rustix::io::Errno::NOSPC | rustix::io::Errno::NOMEM => Watched::Full,
+        _ => Watched::Skipped,
+    }
+}
+
+/// Watch `dirs` in order, until the watches run out.
+fn watch_all(watcher: &mut Watcher, dirs: &[PathBuf]) {
+    for dir in dirs {
+        if watcher.watch(dir) == Watched::Full {
+            break;
+        }
+    }
+}
+
 /// What a batch of inotify events means for the index.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WatchEvent {
@@ -754,15 +790,15 @@ impl Watcher {
         self.by_dir.len()
     }
 
-    /// Watch `dir`; `false` past [`MAX_WATCHES`] or when the kernel refuses
-    /// (its own `max_user_watches`).
-    pub(crate) fn watch(&mut self, dir: &Path) -> bool {
+    /// Watch `dir`; [`Watched::Full`] past [`MAX_WATCHES`] or past the
+    /// kernel's own `max_user_watches`.
+    pub(crate) fn watch(&mut self, dir: &Path) -> Watched {
         use rustix::fs::inotify::{WatchFlags, add_watch};
         if self.by_dir.contains_key(dir) {
-            return true;
+            return Watched::Yes;
         }
         if self.by_dir.len() >= MAX_WATCHES {
-            return false;
+            return Watched::Full;
         }
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
@@ -780,9 +816,9 @@ impl Watcher {
                     self.by_dir.remove(&old);
                 }
                 self.by_dir.insert(dir.to_path_buf(), wd);
-                true
+                Watched::Yes
             }
-            Err(_) => false,
+            Err(error) => refusal(error),
         }
     }
 
@@ -906,11 +942,7 @@ fn watch_until_ready(
             return;
         }
     };
-    for dir in index.watch_list() {
-        if !watcher.watch(&dir) {
-            break;
-        }
-    }
+    watch_all(&mut watcher, &index.watch_list());
     log::info!(
         "file index: {} entries ({:.0}% of the limit), {} folders watched",
         index.len(),
@@ -970,9 +1002,7 @@ fn watch_until_ready(
         for dir in &changes.dirs_removed {
             watcher.unwatch(dir);
         }
-        for dir in &changes.dirs_added {
-            watcher.watch(dir);
-        }
+        watch_all(&mut watcher, &changes.dirs_added);
         save(config_dir, &index, &changes, false);
         if !publish(Arc::new(index.snapshot())) {
             return;
@@ -1344,7 +1374,7 @@ mod tests {
         let dir = home.path().join("Downloads");
         fs::create_dir_all(&dir).unwrap();
         let mut watcher = Watcher::new().unwrap();
-        assert!(watcher.watch(&dir));
+        assert_eq!(watcher.watch(&dir), Watched::Yes);
         assert!(watcher.wait(Some(Duration::ZERO)).unwrap().is_empty());
 
         touch(&dir.join("new.pdf"));
@@ -1357,6 +1387,81 @@ mod tests {
             events.contains(&WatchEvent::Dirty(home.path().to_path_buf())),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_watched_does_not_stop_the_others() {
+        let home = temp("watch-missing");
+        let file = home.path().join("plain.txt");
+        touch(&file);
+        let downloads = home.path().join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let mut watcher = Watcher::new().unwrap();
+        // ENOENT for the first root; a plain file is watchable by inotify.
+        watch_all(
+            &mut watcher,
+            &[home.path().join("Desktop"), downloads.clone()],
+        );
+        assert_eq!(watcher.len(), 1);
+        assert_eq!(watcher.watch(&file.join("below")), Watched::Skipped);
+        assert_eq!(refusal(rustix::io::Errno::ACCESS), Watched::Skipped);
+        assert_eq!(refusal(rustix::io::Errno::NOSPC), Watched::Full);
+        assert_eq!(refusal(rustix::io::Errno::NOMEM), Watched::Full);
+    }
+
+    #[test]
+    fn a_running_index_without_the_first_root_still_sees_new_files() {
+        let home = temp("live-no-desktop");
+        let config = temp("live-no-desktop-config");
+        let downloads = home.path().join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let roots = vec![
+            home.path().join("Desktop"),
+            downloads.clone(),
+            home.path().to_path_buf(),
+        ];
+        let index = load_or_build(config.path(), roots, Excludes::default());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let config_dir = config.path().to_path_buf();
+        std::thread::spawn(move || {
+            watch_until_ready(
+                &config_dir,
+                index,
+                move |files| sender.send(files).is_ok(),
+                move || {
+                    let _ = ready_sender.send(());
+                },
+            )
+        });
+        ready_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watcher is set up");
+        touch(&downloads.join("invoice.pdf"));
+
+        let files = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a new snapshot after the debounce");
+        assert!(files.iter().any(|file| file.name == "invoice.pdf"));
+    }
+
+    #[test]
+    fn a_root_created_later_is_walked_and_watched() {
+        let home = temp("late-root");
+        let home = home.path();
+        let desktop = home.join("Desktop");
+        let mut index = FileIndex::build(
+            vec![desktop.clone(), home.to_path_buf()],
+            Excludes::default(),
+        );
+        // Filled before anyone looked, as a moved or unpacked folder is.
+        touch(&desktop.join("notes/todo.txt"));
+        let changes = index.rescan_dir(home);
+        assert!(names(&index).contains(&"todo.txt".to_string()));
+        assert!(changes.dirs_added.contains(&desktop));
+        assert!(changes.dirs_added.contains(&desktop.join("notes")));
+        assert_children_consistent(&index);
     }
 
     /// `children` must always be exactly the parent view of `entries`.

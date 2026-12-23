@@ -241,7 +241,11 @@ fn build_views(
 ) -> LauncherViews {
     let extension_view = {
         let launcher = launcher.borrow();
-        crate::ui::extension_browser_view(&launcher.list_commands(), &launcher.extension_details())
+        crate::ui::extension_browser_view(
+            &launcher.list_commands(),
+            &launcher.extension_details(),
+            |key| launcher.is_entry_enabled(key),
+        )
     };
     let emoji_view = crate::ui::emoji_picker_view({
         let window = window.clone();

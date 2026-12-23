@@ -21,15 +21,18 @@ use crate::placeholders::PlaceholderContext;
 use crate::search::apps::{AppEntry, TerminalPick, app_action};
 use crate::search::calculator::CalcHistoryEntry;
 use crate::search::clipboard::ClipboardSnapshot;
-use crate::search::commands::CommandEntry;
+use crate::search::commands::{CommandEntry, search_commands};
+#[cfg(feature = "gui")]
+use crate::search::emoji::{emoji_action, emoji_data};
 use crate::search::files;
 use crate::search::files::FileEntry;
 use crate::search::layout;
 use crate::search::media::search_media_actions;
 use crate::search::named_values::{ActionTarget, NamedValue};
 use crate::search::notifications::search_notification_actions;
-use crate::search::scripts::ScriptEntry;
+use crate::search::scripts::{ScriptEntry, search_scripts};
 use crate::search::system::{search_audio_actions, search_network_actions, search_system_actions};
+use crate::search::windows::{search_hyprland_actions, search_niri_actions, search_sway_actions};
 use crate::search::{
     AppsProvider, AudioProvider, BluetoothProvider, BrowserTabsProvider, ClipboardProvider,
     CommandsProvider, EmojiProvider, ExtensionsProvider, FilesProvider, HyprlandProvider,
@@ -231,6 +234,8 @@ impl SearchData {
             actions.extend(provider.search(&search_context));
         }
 
+        self.add_alias_targets(&mut actions, trimmed);
+
         if lower.starts_with("shell ") {
             let command = strip_prefix_ignore_case(trimmed, "shell ")
                 .unwrap_or_default()
@@ -251,6 +256,159 @@ impl SearchData {
         }
 
         self.rank(actions, trimmed)
+    }
+
+    /// The row of one command or script as if picked with an empty query, so
+    /// its name is never its own argument. No search by that name: `file …`
+    /// asks for files, and a one-letter script name matches nothing.
+    pub(crate) fn entry_action(&self, kind: &str, category: &str, name: &str) -> Option<Action> {
+        if kind == "Script" {
+            let script = self.scripts.iter().find(|script| script.title == name)?;
+            return script_row(script);
+        }
+        let entry = self
+            .commands
+            .iter()
+            .find(|entry| entry.name == name && entry.category == category)?;
+        let context = PlaceholderContext::new("", self.clipboard_history.first())
+            .with_preferences(&self.preferences);
+        search_commands(std::slice::from_ref(entry), "", &context).pop()
+    }
+
+    /// The providers above match their own names, so what an alias points at
+    /// is usually not among their rows yet (`mail` → Thunderbird).
+    fn add_alias_targets(&self, actions: &mut Vec<Action>, query: &str) {
+        for (target, exact) in self.alias_targets(query) {
+            let found = actions
+                .iter_mut()
+                .find(|row| row.identity() == target.identity() && row.origin == target.origin);
+            match found {
+                // The word typed is the alias, not an argument: a row that
+                // also matched by name must not carry it into the command.
+                Some(row) if exact => {
+                    let score = row.score;
+                    *row = target;
+                    row.score = score;
+                }
+                Some(_) => {}
+                None => actions.push(target),
+            }
+        }
+    }
+
+    /// The rows behind the aliases `query` matches, by the rule of
+    /// [`Self::config_score`], and whether the match is exact. Each comes from
+    /// its provider as for an empty query. Only what has a fixed name can be
+    /// found: processes, windows, tabs and the like are left out.
+    fn alias_targets(&self, query: &str) -> Vec<(Action, bool)> {
+        let normalized = normalize_alias(query);
+        let wanted: Vec<(String, bool)> = self
+            .aliases
+            .iter()
+            .filter_map(|(alias, target)| {
+                let exact = alias == &normalized;
+                (exact || fuzzy_score(alias, query).is_some())
+                    .then(|| (target.to_lowercase(), exact))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        // A target is stored as a title or as `category:title`; this narrows
+        // the catalogs before any row is built from them.
+        let named = |name: &str| {
+            let name = name.to_lowercase();
+            wanted.iter().any(|(target, _)| {
+                target
+                    .strip_suffix(&name)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with(':'))
+            })
+        };
+
+        let context = PlaceholderContext::new("", self.clipboard_history.first())
+            .with_preferences(&self.preferences);
+        let search_context = SearchContext {
+            query: "",
+            placeholders: &context,
+        };
+
+        let terminal =
+            TerminalPick::new(self.preferences.get("default_terminal").map(String::as_str));
+        let mut rows: Vec<Action> = self
+            .apps
+            .iter()
+            .filter(|app| named(&app.name))
+            .map(|app| app_action(app, 20, &terminal))
+            .collect();
+        rows.extend(self.launcher_actions(""));
+        rows.extend(search_system_actions("system"));
+        rows.extend(search_audio_actions("audio"));
+        if self.preference_enabled("network_enabled", true) {
+            rows.extend(search_network_actions("network"));
+        }
+        if self.preference_enabled("media_enabled", true) {
+            rows.extend(search_media_actions("media"));
+        }
+        if self.notifications_history_enabled() {
+            rows.extend(search_notification_actions("notify"));
+        }
+        rows.extend(search_niri_actions("niri"));
+        rows.extend(search_hyprland_actions("hypr"));
+        rows.extend(search_sway_actions("sway"));
+        rows.extend(
+            NamedValuesProvider {
+                category: "Quicklink",
+                entries: &self.quicklinks,
+                target: ActionTarget::OpenUrl,
+            }
+            .search(&search_context),
+        );
+        rows.extend(
+            NamedValuesProvider {
+                category: "Snippet",
+                entries: &self.snippets,
+                target: ActionTarget::CopyText,
+            }
+            .search(&search_context),
+        );
+        for command in self.commands.iter().filter(|entry| named(&entry.name)) {
+            rows.extend(search_commands(std::slice::from_ref(command), "", &context));
+        }
+        for script in self.scripts.iter().filter(|entry| named(&entry.title)) {
+            rows.extend(script_row(script));
+        }
+        // The emoji table is only built in with the palette.
+        #[cfg(feature = "gui")]
+        rows.extend(
+            emoji_data()
+                .iter()
+                .filter(|(emoji, _, _)| named(emoji))
+                .map(|(emoji, name, category)| emoji_action(emoji, name, category, 0)),
+        );
+        for file in self.files.iter().filter(|file| named(&file.name_lower)) {
+            rows.extend(
+                files::search_files(std::slice::from_ref(file), &file.name, true)
+                    .into_iter()
+                    .map(|mut row| {
+                        row.score = 15;
+                        row
+                    }),
+            );
+        }
+
+        rows.into_iter()
+            .filter_map(|row| {
+                let title = row.title.to_lowercase();
+                let identity = row.identity().to_lowercase();
+                let mut hits = wanted
+                    .iter()
+                    .filter(|(target, _)| *target == title || *target == identity)
+                    .peekable();
+                hits.peek()?;
+                let exact = hits.any(|(_, exact)| *exact);
+                Some((row, exact))
+            })
+            .collect()
     }
 
     /// Apply aliases/pins/usage scoring, sort best-first and keep the top
@@ -488,6 +646,15 @@ impl SearchData {
     }
 }
 
+/// The row of `script`. Scripts answer no empty query, so it is asked for by
+/// its own title; nothing in the row but the score depends on the query.
+fn script_row(script: &ScriptEntry) -> Option<Action> {
+    let all = format!("script {}", script.title);
+    let mut row = search_scripts(std::slice::from_ref(script), &all).pop()?;
+    row.score = 20;
+    Some(row)
+}
+
 /// `text` without an ASCII `prefix` in any case: the keyword is matched on the
 /// lowercased query ("CALC 2+2"), so it must be cut off the same way.
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -704,5 +871,115 @@ mod layout_tests {
         let results = data(&["Firefox"], &["привет мир"]).search("привет");
         assert!(results.iter().any(|a| a.category == "Clipboard"));
         assert!(results.iter().all(|a| a.title != "Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn data(aliases: &[(&str, &str)]) -> SearchData {
+        let apps = ["Ghostty", "Thunderbird"]
+            .iter()
+            .map(|name| {
+                crate::search::apps::parse_desktop_content(&format!(
+                    "[Desktop Entry]\nType=Application\nName={name}\nExec={}\n",
+                    name.to_lowercase()
+                ))
+                .expect("valid desktop entry")
+            })
+            .collect::<Vec<_>>();
+        let commands = [
+            "name = \"Docker PS\"\ncommand = \"echo [{{query}}]\"\npermissions = [\"shell\"]\n",
+            "name = \"Greet\"\ncommand = \"echo {{arg:who}}\"\npermissions = [\"shell\"]\n\
+             [[arguments]]\nname = \"who\"\nrequired = true\n",
+        ]
+        .iter()
+        .map(|toml| crate::search::commands::parse_command_entry(toml).expect("valid command"))
+        .collect::<Vec<_>>();
+        SearchData {
+            apps: Arc::new(apps),
+            quicklinks: Vec::new(),
+            snippets: Arc::default(),
+            commands: Arc::new(commands),
+            scripts: Arc::default(),
+            clipboard_history: Arc::new(ClipboardSnapshot::new(Vec::new())),
+            preferences: Arc::default(),
+            aliases: aliases
+                .iter()
+                .map(|(alias, target)| ((*alias).to_string(), (*target).to_string()))
+                .collect(),
+            pins: HashSet::new(),
+            recent: Vec::new(),
+            frequencies: Arc::default(),
+            usage_cipher: None,
+            extensions: Arc::default(),
+            files: Default::default(),
+            calc_history: Vec::new(),
+        }
+    }
+
+    fn found<'a>(results: &'a [Action], title: &str) -> Vec<&'a Action> {
+        results.iter().filter(|row| row.title == title).collect()
+    }
+
+    #[test]
+    fn an_alias_finds_an_app_its_name_does_not_match() {
+        for target in ["Ghostty", "App:Ghostty"] {
+            let data = data(&[("term", target)]);
+            let results = data.search("term");
+            assert_eq!(results[0].title, "Ghostty", "{target}");
+            assert_eq!(found(&results, "Ghostty").len(), 1);
+            // The fuzzy rule of the score bonus brings it in too.
+            assert_eq!(found(&data.search("ter"), "Ghostty").len(), 1);
+            assert!(found(&data.search("zzz"), "Ghostty").is_empty());
+        }
+    }
+
+    #[test]
+    fn an_alias_runs_a_command_as_if_picked_with_an_empty_query() {
+        let data = data(&[("dk", "Docker PS"), ("hi", "Command:Greet")]);
+        let results = data.search("dk");
+        let row = &results[0];
+        assert_eq!(row.title, "Docker PS");
+        assert!(matches!(row.risk, crate::action::ActionRisk::Shell));
+        let ActionKind::Shell(shell) = &row.kind else {
+            panic!("a shell command: {:?}", row.kind);
+        };
+        assert_eq!(shell.command, "echo ['']");
+
+        let greet = data.search("hi");
+        let ActionKind::Form(form) = &greet[0].kind else {
+            panic!("the argument is asked for: {:?}", greet[0].kind);
+        };
+        assert_eq!(form.partial_query, "");
+        assert_eq!(form.fields.len(), 1);
+    }
+
+    #[test]
+    fn an_alias_that_is_part_of_the_name_gives_one_row_without_the_argument() {
+        let results = data(&[("docker", "Docker PS")]).search("docker");
+        let rows = found(&results, "Docker PS");
+        assert_eq!(rows.len(), 1);
+        let ActionKind::Shell(shell) = &rows[0].kind else {
+            panic!("a shell command: {:?}", rows[0].kind);
+        };
+        assert_eq!(shell.command, "echo ['']");
+    }
+
+    #[test]
+    fn an_alias_to_nothing_adds_nothing() {
+        let with = data(&[("qq", "Removed App")]).search("qq");
+        let without = data(&[]).search("qq");
+        let titles = |rows: &[Action]| rows.iter().map(Action::identity).collect::<Vec<_>>();
+        assert_eq!(titles(&with), titles(&without));
+    }
+
+    #[test]
+    fn an_alias_typed_in_the_russian_layout_is_found() {
+        // "еукь" is "term" on the Russian layout.
+        let results = data(&[("term", "Ghostty")]).search("еукь");
+        assert_eq!(found(&results, "Ghostty").len(), 1);
     }
 }

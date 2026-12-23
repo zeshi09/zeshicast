@@ -10,14 +10,16 @@ use crate::action::{
     SecondaryActionKind, ShellCommand, execute,
 };
 use crate::config::{
-    home_dir, load_aliases, load_frequencies, load_lines, load_preferences_with_backup,
-    normalize_alias, save_aliases, write_lines, write_preferences,
+    EntryKey, home_dir, load_aliases, load_disabled, load_frequencies, load_lines,
+    load_preferences_with_backup, normalize_alias, save_aliases, write_lines, write_preferences,
 };
 use crate::extensions::{ExtensionManifest, load_extension_manifests};
 use crate::placeholders::{PlaceholderContext, expand_placeholders, expand_placeholders_shell};
 use crate::search::apps::{AppEntry, load_apps};
 use crate::search::clipboard::load_clipboard_history;
-use crate::search::commands::{CommandEntry, load_command_entries, load_extension_command_entries};
+use crate::search::commands::{
+    CommandEntry, capability_denial, load_command_entries, load_extension_command_entries,
+};
 use crate::search::file_index;
 use crate::search::files::{Excludes, FileEntry, default_roots};
 use crate::search::named_values::{NamedValue, load_named_values};
@@ -65,6 +67,8 @@ pub struct Zeshicast {
     pub(crate) preferences_writable: bool,
     pub(crate) aliases: HashMap<String, String>,
     pub(crate) pins: HashSet<String>,
+    /// Commands, scripts and binaries switched off in the Extensions view.
+    pub(crate) disabled: HashSet<EntryKey>,
     pub(crate) recent: Vec<String>,
     pub(crate) frequencies: Arc<HashMap<String, u32>>,
     pub(crate) extensions: Arc<Vec<ExtensionManifest>>,
@@ -309,10 +313,19 @@ pub struct CommandSummary {
     pub permissions: Vec<String>,
     pub capabilities: Vec<String>,
     pub extension: Option<ExtensionSummary>,
+    /// Switched on by the user (`disabled.txt`).
     pub enabled: bool,
+    /// Cannot run at all: a capability is missing.
+    pub blocked: bool,
 }
 
 impl CommandSummary {
+    #[cfg(feature = "gui")]
+    pub(crate) fn key(&self) -> EntryKey {
+        let extension = self.extension.as_ref().map(|e| e.id.as_str());
+        EntryKey::new(extension, &self.kind, &self.name)
+    }
+
     pub fn extension_group(&self) -> String {
         self.extension
             .as_ref()
@@ -462,6 +475,7 @@ impl Zeshicast {
                 .into_iter()
                 .map(|line| line.to_lowercase())
                 .collect(),
+            disabled: load_disabled(&config_dir.join("disabled.txt")),
             recent: storage_data.recent,
             frequencies: Arc::new(storage_data.frequencies),
             extensions: Arc::new(extensions),
@@ -568,12 +582,13 @@ impl Zeshicast {
     /// The palette moves this to a worker thread: `Zeshicast` itself is an
     /// `Rc<RefCell<..>>` shared with the widgets and therefore not `Send`.
     pub(crate) fn search_data(&self) -> SearchData {
+        let (commands, scripts, extensions) = self.switched_on();
         SearchData {
             apps: self.apps.clone(),
             quicklinks: self.quicklinks.clone(),
             snippets: self.snippets.clone(),
-            commands: self.commands.clone(),
-            scripts: self.scripts.clone(),
+            commands,
+            scripts,
             clipboard_history: crate::search::clipboard::ClipboardSnapshot::shared(
                 &self.clipboard_history,
             ),
@@ -585,7 +600,7 @@ impl Zeshicast {
             // R4.2: built per keystroke on the main thread: the worker's key,
             // never a key file read or a keyring call.
             usage_cipher: storage::usage_cipher(&self.config_dir),
-            extensions: self.extensions.clone(),
+            extensions,
             files: self.files.clone(),
             calc_history: self.calc_history.clone(),
         }
@@ -596,10 +611,11 @@ impl Zeshicast {
     }
 
     /// Commands and scripts addressable by id (Q1.5), in `list_commands`
-    /// order.
+    /// order. Switched-off ones are not addressable.
     pub fn command_refs(&self) -> Vec<CommandRef> {
         self.list_commands()
             .into_iter()
+            .filter(|summary| summary.enabled)
             .map(|summary| CommandRef {
                 id: crate::deeplink::command_id(&summary.kind, &summary.name),
                 kind: summary.kind,
@@ -622,28 +638,37 @@ impl Zeshicast {
 
     /// Resolve `id` to its entry and to the action Enter would run for it.
     ///
-    /// The action comes from the ordinary search, so the capability ceiling,
-    /// argument forms and risk classes apply exactly as when the row is picked
-    /// by hand. Unknown and ambiguous ids are errors, never a best guess.
+    /// The action comes from the entry's own provider, so the capability
+    /// ceiling, argument forms and risk classes apply exactly as when the row
+    /// is picked by hand. Unknown and ambiguous ids are errors, never a best guess.
     pub fn resolve_command(&self, id: &str) -> Result<(CommandRef, Action), String> {
         let mut matches = self
             .command_refs()
             .into_iter()
             .filter(|entry| entry.id == id);
-        let entry = matches
-            .next()
-            .ok_or_else(|| format!("unknown command id `{id}` (see --cmd list)"))?;
+        let entry = matches.next().ok_or_else(|| self.missing_command(id))?;
         if matches.next().is_some() {
             return Err(format!(
                 "command id `{id}` is ambiguous: rename one of the entries"
             ));
         }
         let action = self
-            .search(&entry.name)
-            .into_iter()
-            .find(|action| action.title == entry.name && action.category == entry.category)
+            .search_data()
+            .entry_action(&entry.kind, &entry.category, &entry.name)
             .ok_or_else(|| format!("command `{}` is not available right now", entry.name))?;
         Ok((entry, action))
+    }
+
+    /// Why no enabled entry answers to `id`.
+    fn missing_command(&self, id: &str) -> String {
+        let switched_off = self.list_commands().iter().any(|summary| {
+            !summary.enabled && crate::deeplink::command_id(&summary.kind, &summary.name) == id
+        });
+        if switched_off {
+            format!("command `{id}` is switched off; turn it on in the Extensions view")
+        } else {
+            format!("unknown command id `{id}` (see --cmd list)")
+        }
     }
 
     pub fn list_commands(&self) -> Vec<CommandSummary> {
@@ -665,7 +690,12 @@ impl Zeshicast {
                     .map(|capability| capability.label().to_string())
                     .collect(),
                 extension: e.origin.as_ref().map(ExtensionSummary::from_origin),
-                enabled: true,
+                enabled: self.is_entry_enabled(&EntryKey::new(
+                    e.origin.as_ref().map(|origin| origin.id.as_str()),
+                    "Command",
+                    &e.name,
+                )),
+                blocked: capability_denial(e).is_some(),
             })
             .collect::<Vec<_>>();
 
@@ -689,7 +719,12 @@ impl Zeshicast {
                     .map(|origin| origin.capabilities.clone())
                     .unwrap_or_default(),
                 extension: script.origin.as_ref().map(ExtensionSummary::from_origin),
-                enabled: true,
+                enabled: self.is_entry_enabled(&EntryKey::new(
+                    script.origin.as_ref().map(|origin| origin.id.as_str()),
+                    "Script",
+                    &script.title,
+                )),
+                blocked: script.origin.is_some() && !script.has_shell_capability(),
             }
         }));
 
@@ -733,6 +768,7 @@ pub(crate) mod tests {
             preferences_writable: true,
             aliases: HashMap::new(),
             pins: HashSet::new(),
+            disabled: HashSet::new(),
             recent: Vec::new(),
             frequencies: Arc::default(),
             extensions: Arc::default(),
@@ -753,6 +789,43 @@ pub(crate) mod tests {
 
     fn command(name: &str) -> crate::search::commands::CommandEntry {
         command_with(name, "\"shell\"")
+    }
+
+    /// A search for these names found no command: `file …` asks for files,
+    /// and one letter is too short for a script.
+    #[test]
+    fn a_command_is_resolved_whatever_its_name_and_gets_no_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_path_buf(), HashMap::new());
+        app.commands = ["file backup", "find logs", "Echo"]
+            .map(|name| {
+                crate::search::commands::parse_command_entry(&format!(
+                    "name = \"{name}\"\ncommand = \"echo {{{{query}}}}\"\n\
+                     permissions = [\"shell\"]\n"
+                ))
+                .expect("valid command")
+            })
+            .to_vec()
+            .into();
+        let script = dir.path().join("x.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title x\n",
+        )
+        .unwrap();
+        app.scripts = vec![crate::search::scripts::parse_script_entry(&script).unwrap()].into();
+
+        for id in ["command/file-backup", "command/find-logs", "command/echo"] {
+            let (_, action) = app.resolve_command(id).expect(id);
+            let ActionKind::Shell(shell) = &action.kind else {
+                panic!("{id}: {:?}", action.kind);
+            };
+            assert_eq!(shell.command, "echo ''", "{id}");
+            assert_eq!(action.risk, ActionRisk::Shell, "{id}");
+        }
+        let (_, action) = app.resolve_command("script/x").expect("one letter");
+        assert!(matches!(action.kind, ActionKind::Command(_)));
+        assert_eq!(action.risk, ActionRisk::Shell);
     }
 
     #[test]

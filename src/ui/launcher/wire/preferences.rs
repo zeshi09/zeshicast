@@ -6,6 +6,35 @@ use super::*;
 /// How long a preference field waits after the last edit before saving.
 const PREFERENCE_COMMIT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
 
+/// What a saved preference needs for the running app to follow it. Any other
+/// key is read where it is used, or says in its label that it needs a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveApply {
+    Stylesheet,
+    NvidiaSmi,
+}
+
+fn live_apply(key: &str) -> Option<LiveApply> {
+    match key {
+        "ui_theme" | "ui_font_size" | "ui_density" | "ui_font_family" => {
+            Some(LiveApply::Stylesheet)
+        }
+        "gpu_nvidia_smi" => Some(LiveApply::NvidiaSmi),
+        _ => None,
+    }
+}
+
+/// Call only once `value` is saved: the stylesheet is built from the file.
+fn apply_live(key: &str, value: &str) {
+    match live_apply(key) {
+        Some(LiveApply::Stylesheet) => crate::ui::install_css(),
+        Some(LiveApply::NvidiaSmi) => {
+            crate::services::poll_cache::set_nvidia_smi(value == "true");
+        }
+        None => {}
+    }
+}
+
 /// Commits one preference field's edits: marks it dirty on `changed`, writes
 /// the value on Enter, on focus-out or after `PREFERENCE_COMMIT_DEBOUNCE`.
 struct PreferenceFieldCommit {
@@ -130,6 +159,7 @@ impl PreferenceFieldCommit {
                 if typed != value {
                     self.revert_to(&value);
                 }
+                apply_live(&key, &value);
             }
             Err(error) => {
                 self.revert_to(&current);
@@ -232,4 +262,21 @@ pub(crate) fn wire(ctx: &LauncherContext) {
         flush_pending(&pending.borrow());
         glib::Propagation::Proceed
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_keys_and_the_gpu_switch_apply_without_a_restart() {
+        for key in ["ui_theme", "ui_font_size", "ui_density", "ui_font_family"] {
+            assert_eq!(live_apply(key), Some(LiveApply::Stylesheet), "{key}");
+        }
+        assert_eq!(live_apply("gpu_nvidia_smi"), Some(LiveApply::NvidiaSmi));
+        // The renderer is chosen before GTK starts; its label says so.
+        for key in ["ui_renderer", "ui_hints", "clipboard_retention"] {
+            assert_eq!(live_apply(key), None, "{key}");
+        }
+    }
 }

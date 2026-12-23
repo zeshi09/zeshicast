@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::io::IsTerminal;
 use std::rc::Rc;
 
 use gtk::Application;
@@ -154,10 +155,12 @@ fn main() -> glib::ExitCode {
     }
 
     if let Some(options) = zeshicast::dmenu::parse_dmenu_args(&args) {
-        let items = match zeshicast::dmenu::read_items(std::io::stdin().lock()) {
+        let stdin = std::io::stdin().lock();
+        let terminal = stdin.is_terminal();
+        let items = match zeshicast::dmenu::load_items(&options, terminal, stdin) {
             Ok(items) => items,
             Err(error) => {
-                eprintln!("zeshicast-gtk --dmenu: cannot read stdin: {error}");
+                eprintln!("zeshicast-gtk --dmenu: {error}");
                 return glib::ExitCode::FAILURE;
             }
         };

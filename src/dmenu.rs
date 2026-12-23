@@ -19,7 +19,7 @@ pub struct DmenuOptions {
     /// Placeholder shown in the empty input.
     pub prompt: Option<String>,
     /// Hide what is typed and print it instead of a list choice (askpass-
-    /// style prompts). Input lines are optional in this mode.
+    /// style prompts). There is no list, so stdin is not read.
     pub password: bool,
 }
 
@@ -63,6 +63,27 @@ pub fn read_items(mut input: impl Read) -> io::Result<Vec<String>> {
         }
     }
     Ok(items)
+}
+
+/// The items for this run, or why there is no way to get them.
+///
+/// A password prompt has no list, so stdin is left alone: waiting for its end
+/// hung a prompt started from a terminal, a hotkey, or a pipe nobody closes.
+/// A list typed at a terminal would wait just as silently, so it is refused.
+pub fn load_items(
+    options: &DmenuOptions,
+    stdin_is_terminal: bool,
+    input: impl Read,
+) -> Result<Vec<String>, String> {
+    if options.password {
+        return Ok(Vec::new());
+    }
+    if stdin_is_terminal {
+        return Err("nothing to pick from: pipe the lines in, \
+                    e.g. `git branch | zeshicast-gtk --dmenu`"
+            .to_string());
+    }
+    read_items(input).map_err(|error| format!("cannot read stdin: {error}"))
 }
 
 /// Indices of `items` matching `query`, best first. An empty query keeps the
@@ -144,6 +165,30 @@ mod tests {
         let read = read_items(&b"alpha\r\n\nbeta\ngamma"[..]).expect("in-memory read");
         assert_eq!(read, items(&["alpha", "beta", "gamma"]));
         assert!(read_items(&b""[..]).expect("in-memory read").is_empty());
+    }
+
+    #[test]
+    fn only_a_piped_list_is_read_from_stdin() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("stdin must not be read");
+            }
+        }
+        let list = DmenuOptions::default();
+        let password = DmenuOptions {
+            password: true,
+            ..DmenuOptions::default()
+        };
+        for terminal in [false, true] {
+            assert_eq!(load_items(&password, terminal, Unreadable), Ok(Vec::new()));
+        }
+        let error = load_items(&list, true, Unreadable).expect_err("a terminal");
+        assert!(error.contains("pipe the lines in"), "{error}");
+        assert_eq!(
+            load_items(&list, false, &b"a\nb\n"[..]),
+            Ok(items(&["a", "b"]))
+        );
     }
 
     #[test]

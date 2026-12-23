@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use crate::app::{CommandSummary, ExtensionDetail, ExtensionSummary};
+use crate::config::EntryKey;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Label, ListBox, Orientation};
 
@@ -11,11 +12,25 @@ pub struct ExtensionBrowserView {
     /// Extension id behind each list row (`None`: a header or a built-in
     /// command), so Enter can open that extension's screen (Q5.5).
     pub row_extensions: Rc<Vec<Option<String>>>,
+    /// Each row's switch and the entry it turns on and off.
+    pub toggles: Rc<Vec<(EntryKey, gtk::Switch)>>,
+    /// "N of M active".
+    pub summary: Label,
+}
+
+/// Recount the summary from the switches.
+pub fn update_active_summary(summary: &Label, toggles: &[(EntryKey, gtk::Switch)]) {
+    let active = toggles
+        .iter()
+        .filter(|(_, switch)| switch.is_active())
+        .count();
+    summary.set_text(&active_summary(active, toggles.len()));
 }
 
 pub fn extension_browser_view(
     commands: &[CommandSummary],
     details: &[ExtensionDetail],
+    is_enabled: impl Fn(&EntryKey) -> bool,
 ) -> ExtensionBrowserView {
     let root = super::panel_root(8, 12);
     root.set_vexpand(true);
@@ -23,11 +38,14 @@ pub fn extension_browser_view(
     // Binaries have no command of their own; list them so a binary-only
     // extension is visible too.
     let mut commands = commands.to_vec();
-    commands.extend(details.iter().flat_map(binary_summaries));
+    commands.extend(details.iter().flat_map(binary_summaries).map(|mut binary| {
+        binary.enabled = is_enabled(&binary.key());
+        binary
+    }));
     crate::app::sort_command_summaries(&mut commands);
     let commands = commands.as_slice();
 
-    let active_count = commands.iter().filter(|c| c.enabled).count();
+    let active_count = commands.iter().filter(|c| c.enabled && !c.blocked).count();
     // The back chip already names the view; only the count is new, and it
     // sits at the right edge instead of in a dot-joined title.
     let summary = Label::new(Some(&active_summary(active_count, commands.len())));
@@ -38,6 +56,7 @@ pub fn extension_browser_view(
 
     let list = super::results_list();
     let mut row_extensions = Vec::new();
+    let mut toggles = Vec::new();
     let mut current_group = String::new();
     for command in commands {
         let group = command.extension_group();
@@ -50,8 +69,9 @@ pub fn extension_browser_view(
             ));
             row_extensions.push(None);
         }
-        let row = extension_row(command);
+        let (row, toggle) = extension_row(command);
         list.append(&row);
+        toggles.push((command.key(), toggle));
         row_extensions.push(command.extension.as_ref().map(|e| e.id.clone()));
     }
 
@@ -86,6 +106,8 @@ pub fn extension_browser_view(
         root,
         list,
         row_extensions: Rc::new(row_extensions),
+        toggles: Rc::new(toggles),
+        summary,
     }
 }
 
@@ -123,7 +145,8 @@ fn binary_summaries(detail: &ExtensionDetail) -> Vec<CommandSummary> {
                 version: detail.version.clone(),
                 capabilities: detail.manifest.clone(),
             }),
-            enabled: item.blocked.is_none(),
+            enabled: true,
+            blocked: item.blocked.is_some(),
         })
         .collect()
 }
@@ -253,10 +276,11 @@ fn show_audit_rows(list: &ListBox, rows: &[crate::services::storage::AuditRow]) 
     }
 }
 
-fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
+fn extension_row(command: &CommandSummary) -> (gtk::ListBoxRow, gtk::Switch) {
+    let on = command.enabled && !command.blocked;
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
-    if !command.enabled {
+    if !on {
         row.add_css_class("extension-disabled");
     }
 
@@ -270,7 +294,7 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     icon_box.set_width_request(32);
     icon_box.set_height_request(32);
     icon_box.add_css_class("control-card-icon");
-    if command.enabled {
+    if on {
         icon_box.add_css_class("active");
     }
     icon_box.set_valign(gtk::Align::Center);
@@ -325,9 +349,10 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     text.append(&subtitle);
     layout.append(&text);
 
-    // Toggle switch — toggling changes row opacity visually
+    // The row follows the switch; saving it is wired by the launcher.
     let toggle = gtk::Switch::new();
-    toggle.set_active(command.enabled);
+    toggle.set_active(on);
+    toggle.set_sensitive(!command.blocked);
     toggle.set_valign(gtk::Align::Center);
     {
         // Weak: the switch lives inside the row, and strong references
@@ -351,7 +376,7 @@ fn extension_row(command: &CommandSummary) -> gtk::ListBoxRow {
     layout.append(&toggle);
 
     row.set_child(Some(&layout));
-    row
+    (row, toggle)
 }
 
 /// `inset` is the row's own side margin: the gutter in a full-width list, 0
