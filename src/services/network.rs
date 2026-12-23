@@ -514,6 +514,7 @@ mod nm_dbus {
     use glib::variant::ToVariant;
 
     use super::{VpnConnectionSnapshot, WifiNetworkSnapshot, parse_security_flags};
+    use crate::services::variant::{children, property_from_reply, unboxed};
 
     const NM_DEST: &str = "org.freedesktop.NetworkManager";
     const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -531,13 +532,13 @@ mod nm_dbus {
 
     /// Reads one entry out of an a{sv} dictionary variant.
     fn dict_get(dict: &glib::Variant, key: &str) -> Option<glib::Variant> {
-        for i in 0..dict.n_children() {
-            let entry = dict.child_value(i);
-            if entry.child_value(0).str() == Some(key) {
-                return entry.child_value(1).as_variant();
-            }
-        }
-        None
+        children(dict)
+            .find(|entry| {
+                entry
+                    .try_child_value(0)
+                    .is_some_and(|name| name.str() == Some(key))
+            })
+            .and_then(|entry| unboxed(&entry.try_child_value(1)?))
     }
 
     fn get_prop(
@@ -561,7 +562,7 @@ mod nm_dbus {
                 gio::Cancellable::NONE,
             )
             .ok()?;
-        reply.child_value(0).as_variant()
+        property_from_reply(&reply)
     }
 
     fn get_all_props(
@@ -584,12 +585,12 @@ mod nm_dbus {
                 gio::Cancellable::NONE,
             )
             .ok()?;
-        let dict = reply.child_value(0);
+        let dict = reply.try_child_value(0)?;
         let mut map = HashMap::new();
-        for i in 0..dict.n_children() {
-            let entry = dict.child_value(i);
-            if let Some(key) = entry.child_value(0).str()
-                && let Some(val) = entry.child_value(1).as_variant()
+        for entry in children(&dict) {
+            if let Some(name) = entry.try_child_value(0)
+                && let Some(key) = name.str()
+                && let Some(val) = entry.try_child_value(1).as_ref().and_then(unboxed)
             {
                 map.insert(key.to_string(), val);
             }
@@ -603,8 +604,7 @@ mod nm_dbus {
             get_prop(&conn, NM_DEST, NM_PATH, NM_IFACE, "ActiveConnections")?;
         let mut vpns = Vec::new();
 
-        for i in 0..active_conns_variant.n_children() {
-            let path_var = active_conns_variant.child_value(i);
+        for path_var in children(&active_conns_variant) {
             let Some(path) = path_var.str() else {
                 continue;
             };
@@ -640,8 +640,7 @@ mod nm_dbus {
 
     fn wifi_device_path(conn: &gio::DBusConnection) -> Option<String> {
         let devices = get_prop(conn, NM_DEST, NM_PATH, NM_IFACE, "Devices")?;
-        for i in 0..devices.n_children() {
-            let device = devices.child_value(i);
+        for device in children(&devices) {
             let Some(path) = device.str() else {
                 continue;
             };
@@ -725,10 +724,9 @@ mod nm_dbus {
                 gio::Cancellable::NONE,
             )
             .ok()?;
-        let paths = reply.child_value(0);
+        let paths = reply.try_child_value(0)?;
         let mut ssids = HashSet::new();
-        for i in 0..paths.n_children() {
-            let path_variant = paths.child_value(i);
+        for path_variant in children(&paths) {
             let Some(path) = path_variant.str() else {
                 continue;
             };
@@ -745,7 +743,9 @@ mod nm_dbus {
             ) else {
                 continue;
             };
-            ssids.extend(wifi_profile_names(&settings.child_value(0)));
+            if let Some(profile) = settings.try_child_value(0) {
+                ssids.extend(wifi_profile_names(&profile));
+            }
         }
         Some(ssids)
     }
@@ -753,10 +753,13 @@ mod nm_dbus {
     /// One section (`connection`, `802-11-wireless`, …) of the `a{sa{sv}}`
     /// a profile's `GetSettings` returns.
     fn settings_section(settings: &glib::Variant, name: &str) -> Option<glib::Variant> {
-        (0..settings.n_children())
-            .map(|i| settings.child_value(i))
-            .find(|entry| entry.child_value(0).str() == Some(name))
-            .map(|entry| entry.child_value(1))
+        children(settings)
+            .find(|entry| {
+                entry
+                    .try_child_value(0)
+                    .is_some_and(|section| section.str() == Some(name))
+            })
+            .and_then(|entry| entry.try_child_value(1))
     }
 
     /// The names a Wi-Fi profile is matched by: its id (nmcli names profiles
@@ -794,8 +797,7 @@ mod nm_dbus {
         let devices_variant = get_prop(&conn, NM_DEST, NM_PATH, NM_IFACE, "Devices")?;
         let mut networks = Vec::new();
 
-        for i in 0..devices_variant.n_children() {
-            let dev_var = devices_variant.child_value(i);
+        for dev_var in children(&devices_variant) {
             let Some(dev_path) = dev_var.str() else {
                 continue;
             };
@@ -827,11 +829,10 @@ mod nm_dbus {
                     gio::Cancellable::NONE,
                 )
                 .ok()
-                .map(|reply| reply.child_value(0))
+                .and_then(|reply| reply.try_child_value(0))
                 .or_else(|| get_prop(&conn, NM_DEST, dev_path, WIRELESS_IFACE, "AccessPoints"))?;
 
-            for j in 0..ap_list_var.n_children() {
-                let ap_var = ap_list_var.child_value(j);
+            for ap_var in children(&ap_list_var) {
                 let Some(ap_path) = ap_var.str() else {
                     continue;
                 };
@@ -843,9 +844,8 @@ mod nm_dbus {
                 let ssid = props
                     .get("Ssid")
                     .map(|val| {
-                        let bytes: Vec<u8> = (0..val.n_children())
-                            .filter_map(|k| val.child_value(k).get::<u8>())
-                            .collect();
+                        let bytes: Vec<u8> =
+                            children(val).filter_map(|byte| byte.get::<u8>()).collect();
                         String::from_utf8_lossy(&bytes).trim().to_string()
                     })
                     .unwrap_or_default();
@@ -1133,6 +1133,23 @@ nameserver 2001:4860:4860::8888
         assert_eq!(names, ["Office", "Office 2"]);
         assert!(nm_dbus::wifi_profile_names(&profile("802-3-ethernet", "eno1", b"")).is_empty());
     }
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn a_malformed_wifi_profile_has_no_names() {
+        for text in [
+            "()",
+            "uint32 5",
+            "'connection'",
+            "[1]",
+            "[('connection',)]",
+            "{'connection': 'text'}",
+            "{'connection': {'type': 'unboxed'}}",
+        ] {
+            let settings = glib::Variant::parse(None, text).expect("valid GVariant text");
+            assert!(nm_dbus::wifi_profile_names(&settings).is_empty(), "{text}");
+        }
+    }
+
     #[test]
     fn primary_interface_prefers_the_one_that_is_up() {
         let iface = |name: &str, state: &str| NetworkInterfaceSnapshot {

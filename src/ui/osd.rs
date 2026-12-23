@@ -18,6 +18,38 @@ const FADE_MS: u32 = 200;
 /// icon directories, but a large file there would still freeze decode (N-7).
 const MAX_ICON_BYTES: u64 = 512 * 1024;
 
+// No GTK call that can emit a signal runs while an OSD cell is borrowed
+// (showing, hiding and revealing do, and a handler may borrow the same cell):
+// take clones of the widgets, release the borrow, then call GTK.
+
+/// Build the cached OSD if there is none, apply `update` to its state and
+/// return a clone to work on. `build` runs with the cell free too.
+fn update_cached<T: Clone>(
+    cell: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    build: impl FnOnce() -> T,
+    update: impl FnOnce(&mut T),
+) -> Option<T> {
+    let built = cell.with(|cell| cell.borrow().is_none()).then(build);
+    cell.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(built) = built {
+            *slot = Some(built);
+        }
+        let osd = slot.as_mut()?;
+        update(osd);
+        Some(osd.clone())
+    })
+}
+
+/// A clone of the cached OSD, if `wanted` holds for it.
+fn cached_if<T: Clone>(
+    cell: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    wanted: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    cell.with(|cell| cell.borrow().as_ref().filter(|osd| wanted(osd)).cloned())
+}
+
+#[derive(Clone)]
 struct Osd {
     window: Window,
     label: Label,
@@ -39,39 +71,29 @@ pub fn show_layout_osd(app: &Application, code: &str) {
         return;
     }
 
-    let generation = LAYOUT_OSD.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let osd = slot.get_or_insert_with(|| build_osd(app));
-        osd.generation = osd.generation.wrapping_add(1);
-        osd.label.set_text(&code.to_uppercase());
-        osd.window.set_visible(true);
-        osd.revealer.set_reveal_child(true);
-        osd.generation
-    });
+    let Some(osd) = update_cached(
+        &LAYOUT_OSD,
+        || build_osd(app),
+        |osd| osd.generation = osd.generation.wrapping_add(1),
+    ) else {
+        return;
+    };
+    let generation = osd.generation;
+    osd.label.set_text(&code.to_uppercase());
+    osd.window.set_visible(true);
+    osd.revealer.set_reveal_child(true);
 
     // Fade out after the dwell time, then hide once the crossfade finished —
     // but only if no newer show has happened in the meantime.
     glib::timeout_add_local_once(Duration::from_millis(VISIBLE_MS), move || {
-        let still_current = LAYOUT_OSD.with(|cell| {
-            if let Some(osd) = cell.borrow().as_ref()
-                && osd.generation == generation
-            {
-                osd.revealer.set_reveal_child(false);
-                return true;
-            }
-            false
-        });
-        if !still_current {
+        let Some(osd) = cached_if(&LAYOUT_OSD, |osd| osd.generation == generation) else {
             return;
-        }
+        };
+        osd.revealer.set_reveal_child(false);
         glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
-            LAYOUT_OSD.with(|cell| {
-                if let Some(osd) = cell.borrow().as_ref()
-                    && osd.generation == generation
-                {
-                    osd.window.set_visible(false);
-                }
-            });
+            if let Some(osd) = cached_if(&LAYOUT_OSD, |osd| osd.generation == generation) {
+                osd.window.set_visible(false);
+            }
         });
     });
 }
@@ -129,9 +151,9 @@ fn keep_cached(window: &Window, reset: impl Fn() + 'static) {
 /// is borrowed (a show in progress) leaves the stale entry for the next
 /// `destroy_cached_windows`/show to replace instead of panicking.
 fn drop_cached<T>(cell: &RefCell<Option<T>>) {
-    if let Ok(mut slot) = cell.try_borrow_mut() {
-        slot.take();
-    }
+    let taken = cell.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+    // Dropped here, after the borrow ended.
+    drop(taken);
 }
 
 /// Non-daemon mode: when the launcher is gone nothing else should keep the
@@ -147,7 +169,7 @@ pub fn destroy_cached_windows() {
     LAYOUT_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
     LEVEL_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
     TOAST_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
-    NOTIFICATION_OSD.with(|cell| destroy(cell, |osd| osd.window.clone()));
+    NOTIFICATION_OSD.with(|cell| destroy(cell, |osd| osd.view.window.clone()));
 }
 
 /// How long a `--volume`/`--brightness` process that is the whole app lingers
@@ -231,6 +253,7 @@ const LEVEL_VISIBLE_MS: u64 = 1200;
 /// How long the bar takes to glide to a new value.
 const LEVEL_GLIDE_MS: f64 = 140.0;
 
+#[derive(Clone)]
 struct LevelOsd {
     window: Window,
     pill: GtkBox,
@@ -258,53 +281,43 @@ pub fn show_level_osd(app: Option<&Application>, level: Level) {
     else {
         return;
     };
-    let generation = LEVEL_OSD.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let osd = slot.get_or_insert_with(|| build_level_osd(&app));
-        osd.generation = osd.generation.wrapping_add(1);
-        osd.icon.set_icon_name(Some(level.icon_name()));
-        osd.value.set_text(&level.text());
-        let (shown, _) = osd.bar.get();
-        let first_show = !osd.window.is_visible();
-        // A fresh OSD starts at its value; a visible one glides there.
-        osd.bar.set((
-            if first_show { level.fraction() } else { shown },
-            level.fraction(),
-        ));
-        osd.area.queue_draw();
-        if level.muted {
-            osd.pill.add_css_class("muted");
-        } else {
-            osd.pill.remove_css_class("muted");
-        }
-        osd.window.set_visible(true);
-        // Next frame, so the CSS transition runs from the hidden state.
-        let pill = osd.pill.clone();
-        glib::idle_add_local_once(move || pill.add_css_class("shown"));
-        osd.generation
-    });
+    let Some(osd) = update_cached(
+        &LEVEL_OSD,
+        || build_level_osd(&app),
+        |osd| osd.generation = osd.generation.wrapping_add(1),
+    ) else {
+        return;
+    };
+    let generation = osd.generation;
+    osd.icon.set_icon_name(Some(level.icon_name()));
+    osd.value.set_text(&level.text());
+    let (shown, _) = osd.bar.get();
+    let first_show = !osd.window.is_visible();
+    // A fresh OSD starts at its value; a visible one glides there.
+    osd.bar.set((
+        if first_show { level.fraction() } else { shown },
+        level.fraction(),
+    ));
+    osd.area.queue_draw();
+    if level.muted {
+        osd.pill.add_css_class("muted");
+    } else {
+        osd.pill.remove_css_class("muted");
+    }
+    osd.window.set_visible(true);
+    // Next frame, so the CSS transition runs from the hidden state.
+    let pill = osd.pill.clone();
+    glib::idle_add_local_once(move || pill.add_css_class("shown"));
 
     glib::timeout_add_local_once(Duration::from_millis(LEVEL_VISIBLE_MS), move || {
-        let still_current = LEVEL_OSD.with(|cell| {
-            if let Some(osd) = cell.borrow().as_ref()
-                && osd.generation == generation
-            {
-                osd.pill.remove_css_class("shown");
-                return true;
-            }
-            false
-        });
-        if !still_current {
+        let Some(osd) = cached_if(&LEVEL_OSD, |osd| osd.generation == generation) else {
             return;
-        }
+        };
+        osd.pill.remove_css_class("shown");
         glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 60), move || {
-            LEVEL_OSD.with(|cell| {
-                if let Some(osd) = cell.borrow().as_ref()
-                    && osd.generation == generation
-                {
-                    osd.window.set_visible(false);
-                }
-            });
+            if let Some(osd) = cached_if(&LEVEL_OSD, |osd| osd.generation == generation) {
+                osd.window.set_visible(false);
+            }
         });
     });
 }
@@ -695,6 +708,7 @@ fn build_level_osd(app: &Application) -> LevelOsd {
 
 // ── Toast OSD (transient operational feedback) ──────────────────────────────
 
+#[derive(Clone)]
 struct ToastOsd {
     window: Window,
     label: Label,
@@ -747,44 +761,34 @@ pub fn show_toast_for(
     };
 
     let visible_ms = duration_ms.unwrap_or_else(|| toast_duration_ms(message));
-    let generation = TOAST_OSD.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let osd = slot.get_or_insert_with(|| build_toast_osd(&app));
-        osd.generation = osd.generation.wrapping_add(1);
-        osd.label.set_text(message);
-        osd.label.remove_css_class("success");
-        osd.label.remove_css_class("error");
-        match kind {
-            ToastKind::Neutral => {}
-            ToastKind::Success => osd.label.add_css_class("success"),
-            ToastKind::Error => osd.label.add_css_class("error"),
-        }
-        osd.window.set_visible(true);
-        osd.revealer.set_reveal_child(true);
-        osd.generation
-    });
+    let Some(osd) = update_cached(
+        &TOAST_OSD,
+        || build_toast_osd(&app),
+        |osd| osd.generation = osd.generation.wrapping_add(1),
+    ) else {
+        return;
+    };
+    let generation = osd.generation;
+    osd.label.set_text(message);
+    osd.label.remove_css_class("success");
+    osd.label.remove_css_class("error");
+    match kind {
+        ToastKind::Neutral => {}
+        ToastKind::Success => osd.label.add_css_class("success"),
+        ToastKind::Error => osd.label.add_css_class("error"),
+    }
+    osd.window.set_visible(true);
+    osd.revealer.set_reveal_child(true);
 
     glib::timeout_add_local_once(Duration::from_millis(visible_ms), move || {
-        let still_current = TOAST_OSD.with(|cell| {
-            if let Some(osd) = cell.borrow().as_ref()
-                && osd.generation == generation
-            {
-                osd.revealer.set_reveal_child(false);
-                return true;
-            }
-            false
-        });
-        if !still_current {
+        let Some(osd) = cached_if(&TOAST_OSD, |osd| osd.generation == generation) else {
             return;
-        }
+        };
+        osd.revealer.set_reveal_child(false);
         glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
-            TOAST_OSD.with(|cell| {
-                if let Some(osd) = cell.borrow().as_ref()
-                    && osd.generation == generation
-                {
-                    osd.window.set_visible(false);
-                }
-            });
+            if let Some(osd) = cached_if(&TOAST_OSD, |osd| osd.generation == generation) {
+                osd.window.set_visible(false);
+            }
         });
     });
 }
@@ -830,6 +834,13 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
 // ── Notification OSD (toast in top-right corner) ─────────────────────────────
 
 struct NotificationOsd {
+    view: CardView,
+    state: CardState,
+}
+
+/// The toast's widgets: cheap to clone out of the cell before calling GTK.
+#[derive(Clone)]
+struct CardView {
     window: Window,
     revealer: Revealer,
     card: GtkBox,
@@ -838,8 +849,13 @@ struct NotificationOsd {
     summary_label: Label,
     body_label: Label,
     overflow_label: Label,
-    generation: u64,
     is_hovered: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+/// What the toast is showing and what waits behind it. No widgets in here.
+#[derive(Default)]
+struct CardState {
+    generation: u64,
     /// R3.7: the notification currently on screen (0 = none).
     current_id: u32,
     /// R3.7: a `timeout 0` notification never auto-dismisses; hover/leave must
@@ -849,6 +865,88 @@ struct NotificationOsd {
     stack: Vec<NotificationToast>,
     /// R3.7: how many more arrived after the stack was full (the `+N` badge).
     overflow: u32,
+}
+
+/// Everything needed to draw the next card.
+struct Frame {
+    entry: NotificationToast,
+    badge: Option<String>,
+    generation: u64,
+}
+
+/// What became of a new notification.
+enum Offer {
+    Show(Frame),
+    /// Waits behind the visible card.
+    Waiting(Option<String>),
+    /// The stack is full: it is only counted, and its toast never comes.
+    Overflow(u32, Option<String>),
+}
+
+impl CardState {
+    fn badge(&self) -> Option<String> {
+        notification_badge(self.stack.len(), self.overflow)
+    }
+
+    fn begin(&mut self, entry: NotificationToast) -> Frame {
+        self.generation = self.generation.wrapping_add(1);
+        self.current_id = entry.id;
+        self.sticky = entry.expire_timeout_ms == 0;
+        Frame {
+            badge: self.badge(),
+            generation: self.generation,
+            entry,
+        }
+    }
+
+    fn offer(&mut self, entry: NotificationToast, on_screen: bool) -> Offer {
+        let id = entry.id;
+        if !on_screen {
+            // A replacement of one still waiting must not show twice.
+            self.stack.retain(|waiting| id == 0 || waiting.id != id);
+            return Offer::Show(self.begin(entry));
+        }
+        if id != 0 && self.current_id == id {
+            return Offer::Show(self.begin(entry));
+        }
+        if id != 0
+            && let Some(position) = self.stack.iter().position(|waiting| waiting.id == id)
+        {
+            self.stack[position] = entry;
+            return Offer::Waiting(self.badge());
+        }
+        if self.stack.len() < MAX_NOTIFICATION_STACK - 1 {
+            self.stack.push(entry);
+            Offer::Waiting(self.badge())
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+            Offer::Overflow(id, self.badge())
+        }
+    }
+
+    /// The card is leaving the screen; the new generation stops old timers.
+    fn hide(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.sticky = false;
+        self.current_id = 0;
+        self.generation
+    }
+
+    fn advance(&mut self) -> Option<Frame> {
+        if self.stack.is_empty() {
+            self.overflow = 0;
+            return None;
+        }
+        let next = self.stack.remove(0);
+        Some(self.begin(next))
+    }
+
+    /// Drop a waiting notification; `false` if `id` was not waiting.
+    fn remove_waiting(&mut self, id: u32) -> bool {
+        let before = self.stack.len();
+        self.stack.retain(|waiting| waiting.id != id);
+        self.stack.len() != before
+    }
 }
 
 /// R3.7: one notification on its way to the toast. The same shape is used for
@@ -903,37 +1001,26 @@ pub fn show_notification_osd(
 pub fn show_notification_toast(app: Option<&Application>, entry: NotificationToast) {
     let default_app = gio::Application::default().and_then(|a| a.downcast::<Application>().ok());
     let app = app.or(default_app.as_ref());
-    let id = entry.id;
-    let expire_timeout_ms = entry.expire_timeout_ms;
-
-    let decision = NOTIFICATION_OSD.with(|cell| -> Option<(u64, Option<u64>)> {
+    let built = NOTIFICATION_OSD
+        .with(|cell| cell.borrow().is_none())
+        .then(|| build_notification_osd(app));
+    let offered = NOTIFICATION_OSD.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let osd = slot.get_or_insert_with(|| build_notification_osd(app));
-        if osd.revealer.reveals_child() {
-            if id != 0 && osd.current_id == id {
-                let generation = present_notification_entry(osd, &entry);
-                return Some((generation, notification_dwell_ms(expire_timeout_ms)));
-            }
-            if id != 0
-                && let Some(position) = osd.stack.iter().position(|waiting| waiting.id == id)
-            {
-                osd.stack[position] = entry;
-                update_badge(osd);
-                return None;
-            }
-            if osd.stack.len() < MAX_NOTIFICATION_STACK - 1 {
-                osd.stack.push(entry);
-            } else {
-                osd.overflow = osd.overflow.saturating_add(1);
-            }
-            update_badge(osd);
-            return None;
+        if let Some(built) = built {
+            *slot = Some(built);
         }
-        let generation = present_notification_entry(osd, &entry);
-        Some((generation, notification_dwell_ms(expire_timeout_ms)))
+        let osd = slot.as_mut()?;
+        let on_screen = osd.view.revealer.reveals_child();
+        Some((osd.view.clone(), osd.state.offer(entry, on_screen)))
     });
-    if let Some((generation, dwell_ms)) = decision {
-        schedule_dismiss(generation, dwell_ms);
+    match offered {
+        Some((view, Offer::Show(frame))) => show_frame(&view, frame),
+        Some((view, Offer::Waiting(badge))) => show_badge(&view, badge),
+        Some((view, Offer::Overflow(id, badge))) => {
+            show_badge(&view, badge);
+            crate::services::notifications::expire_transient(id);
+        }
+        None => {}
     }
 }
 
@@ -955,73 +1042,55 @@ fn notification_dwell_ms(expire_timeout_ms: i32) -> Option<u64> {
     }
 }
 
-fn update_badge(osd: &mut NotificationOsd) {
-    match notification_badge(osd.stack.len(), osd.overflow) {
+fn show_badge(view: &CardView, badge: Option<String>) {
+    match badge {
         Some(text) => {
-            osd.overflow_label.set_text(&text);
-            osd.overflow_label.set_visible(true);
+            view.overflow_label.set_text(&text);
+            view.overflow_label.set_visible(true);
         }
-        None => osd.overflow_label.set_visible(false),
+        None => view.overflow_label.set_visible(false),
     }
 }
 
-fn present_notification_entry(osd: &mut NotificationOsd, entry: &NotificationToast) -> u64 {
-    osd.generation = osd.generation.wrapping_add(1);
-    osd.current_id = entry.id;
-    osd.sticky = entry.expire_timeout_ms == 0;
-
+/// Draw `frame` on the card and start its dwell.
+fn show_frame(view: &CardView, frame: Frame) {
+    let Frame {
+        entry,
+        badge,
+        generation,
+    } = frame;
     let app_display = if entry.app_name.trim().is_empty() {
         "Notification"
     } else {
         entry.app_name.trim()
     };
-    osd.app_label.set_text(app_display);
+    view.app_label.set_text(app_display);
 
     let summary_trimmed = entry.summary.trim();
-    osd.summary_label.set_text(summary_trimmed);
-    osd.summary_label.set_visible(!summary_trimmed.is_empty());
+    view.summary_label.set_text(summary_trimmed);
+    view.summary_label.set_visible(!summary_trimmed.is_empty());
 
     let body_trimmed = entry.body.trim();
-    osd.body_label.set_text(body_trimmed);
-    osd.body_label.set_visible(!body_trimmed.is_empty());
+    view.body_label.set_text(body_trimmed);
+    view.body_label.set_visible(!body_trimmed.is_empty());
 
     if entry.critical {
-        osd.card.add_css_class("critical");
+        view.card.add_css_class("critical");
     } else {
-        osd.card.remove_css_class("critical");
+        view.card.remove_css_class("critical");
     }
-    update_badge(osd);
+    show_badge(view, badge);
 
-    // The toast's own counter, after this show() bumped it.
-    let toast_generation = osd.generation;
-    update_icon(&osd.icon_box, &entry.app_name, &entry.app_icon, move || {
-        is_current_notification_generation(toast_generation)
-    });
+    update_icon(
+        &view.icon_box,
+        &entry.app_name,
+        &entry.app_icon,
+        move || is_current_notification_generation(generation),
+    );
 
-    osd.window.set_visible(true);
-    osd.revealer.set_reveal_child(true);
-    osd.generation
-}
-
-fn fade_out(osd: &mut NotificationOsd) -> u64 {
-    osd.generation = osd.generation.wrapping_add(1);
-    osd.revealer.set_reveal_child(false);
-    osd.is_hovered.set(false);
-    osd.sticky = false;
-    osd.current_id = 0;
-    osd.generation
-}
-
-fn advance_notification(osd: &mut NotificationOsd) -> Option<(u64, Option<u64>)> {
-    if osd.stack.is_empty() {
-        osd.overflow = 0;
-        update_badge(osd);
-        osd.window.set_visible(false);
-        return None;
-    }
-    let next = osd.stack.remove(0);
-    let generation = present_notification_entry(osd, &next);
-    Some((generation, notification_dwell_ms(next.expire_timeout_ms)))
+    view.window.set_visible(true);
+    view.revealer.set_reveal_child(true);
+    schedule_dismiss(generation, notification_dwell_ms(entry.expire_timeout_ms));
 }
 
 /// R3.7: tell the server a visible notification was closed (expired, dismissed
@@ -1030,31 +1099,34 @@ fn close_visible_notification(reason: Option<crate::services::notifications::Clo
     let visible = NOTIFICATION_OSD.with(|cell| {
         let mut slot = cell.borrow_mut();
         let osd = slot.as_mut()?;
-        if !osd.revealer.reveals_child() {
+        if !osd.view.revealer.reveals_child() {
             return None;
         }
-        let id = osd.current_id;
-        let generation = fade_out(osd);
-        Some((id, generation))
+        let id = osd.state.current_id;
+        let generation = osd.state.hide();
+        Some((osd.view.clone(), id, generation))
     });
-    let Some((id, generation)) = visible else {
+    let Some((view, id, generation)) = visible else {
         return;
     };
+    view.is_hovered.set(false);
+    view.revealer.set_reveal_child(false);
     if let Some(reason) = reason {
-        crate::services::notifications::notify_notification_closed(id, reason);
-        crate::services::notifications::drop_transient(id);
+        crate::services::notifications::toast_closed(id, reason);
     }
     glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
         let next = NOTIFICATION_OSD.with(|cell| {
             let mut slot = cell.borrow_mut();
             let osd = slot.as_mut()?;
-            if osd.generation != generation {
-                return None;
-            }
-            advance_notification(osd)
+            (osd.state.generation == generation).then(|| (osd.view.clone(), osd.state.advance()))
         });
-        if let Some((next_generation, dwell_ms)) = next {
-            schedule_dismiss(next_generation, dwell_ms);
+        match next {
+            Some((view, Some(frame))) => show_frame(&view, frame),
+            Some((view, None)) => {
+                show_badge(&view, None);
+                view.window.set_visible(false);
+            }
+            None => {}
         }
     });
 }
@@ -1072,21 +1144,22 @@ pub fn hide_notification_toast(id: u32) {
     let on_screen = NOTIFICATION_OSD.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|osd| osd.revealer.reveals_child() && osd.current_id == id)
+            .is_some_and(|osd| osd.view.revealer.reveals_child() && osd.state.current_id == id)
     });
     if on_screen {
         close_visible_notification(None);
         return;
     }
-    NOTIFICATION_OSD.with(|cell| {
+    let waiting = NOTIFICATION_OSD.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if let Some(osd) = slot.as_mut()
-            && let Some(position) = osd.stack.iter().position(|waiting| waiting.id == id)
-        {
-            osd.stack.remove(position);
-            update_badge(osd);
-        }
+        let osd = slot.as_mut()?;
+        osd.state
+            .remove_waiting(id)
+            .then(|| (osd.view.clone(), osd.state.badge()))
     });
+    if let Some((view, badge)) = waiting {
+        show_badge(&view, badge);
+    }
 }
 
 fn schedule_dismiss(generation: u64, delay_ms: Option<u64>) {
@@ -1096,9 +1169,9 @@ fn schedule_dismiss(generation: u64, delay_ms: Option<u64>) {
     glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
         let (still_current, hovered) = NOTIFICATION_OSD.with(|cell| {
             if let Some(osd) = cell.borrow().as_ref()
-                && osd.generation == generation
+                && osd.state.generation == generation
             {
-                (true, osd.is_hovered.get())
+                (true, osd.view.is_hovered.get())
             } else {
                 (false, false)
             }
@@ -1197,56 +1270,49 @@ fn is_current_notification_generation(generation: u64) -> bool {
     NOTIFICATION_OSD.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|osd| osd.generation == generation)
+            .is_some_and(|osd| osd.state.generation == generation)
     })
 }
 
-/// Read and decode an icon without blocking the main loop (P2.5b).
-///
-/// `gtk::Image::from_file` reads and decodes synchronously, and this runs on the
-/// path a notification's `app_icon` takes -- an attacker-chosen file inside an
-/// icon directory (what `safe_icon_path` allows) could therefore freeze the whole
-/// UI for as long as reading and decoding it takes. The generation check keeps a
-/// slow read from overwriting the icon of a notification that has replaced it.
-fn load_icon_async(
-    icon_box: &GtkBox,
-    path: std::path::PathBuf,
-    is_current: impl Fn() -> bool + 'static,
-) {
-    if std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > MAX_ICON_BYTES {
-        return;
+/// Check, read and decode an icon file. Blocking: every step of it touches the
+/// disk or burns CPU on a file the sender chose.
+fn load_icon(app_icon: &str) -> Option<super::thumbnails::Thumb> {
+    use std::io::Read as _;
+    let path = safe_icon_path(app_icon)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ICON_BYTES {
+        return None;
     }
+    super::thumbnails::decode_icon(&bytes)
+        .inspect_err(|error| log::debug!("notification icon {}: {error}", path.display()))
+        .ok()
+}
+
+/// Load an icon without blocking the main loop (P2.5b): path checks, read and
+/// decode all run on a worker. The generation check keeps a slow one from
+/// overwriting the icon of a notification that has replaced it.
+fn load_icon_async(icon_box: &GtkBox, app_icon: String, is_current: impl Fn() -> bool + 'static) {
     let icon_box = icon_box.clone();
-    gio::File::for_path(path).load_bytes_async(gio::Cancellable::NONE, move |result| {
-        if !is_current() {
-            return;
-        }
-        let Ok((bytes, _etag)) = result else {
-            return;
-        };
-        // The size was checked before the read; the file may have grown since.
-        if bytes.len() as u64 > MAX_ICON_BYTES {
-            return;
-        }
-        // Decoded on a worker, not on the main thread (`Texture` is
-        // thread-safe). Not the thumbnail loader: icons are often SVG, which
-        // its header probe refuses. The toast may have moved on meanwhile.
-        crate::ui::worker::spawn_blocking_then(
-            move || gtk::gdk::Texture::from_bytes(&bytes).ok(),
-            move |texture| {
-                let Some(texture) = texture else { return };
-                if !is_current() {
-                    return;
-                }
-                let img = gtk::Image::from_paintable(Some(&texture));
-                img.set_pixel_size(32);
-                while let Some(child) = icon_box.first_child() {
-                    icon_box.remove(&child);
-                }
-                icon_box.append(&img);
-            },
-        );
-    });
+    crate::ui::worker::spawn_blocking_then(
+        move || load_icon(&app_icon),
+        move |thumb| {
+            let Some(thumb) = thumb else { return };
+            if !is_current() {
+                return;
+            }
+            let img = gtk::Image::from_paintable(Some(&thumb.into_loaded().texture));
+            img.set_pixel_size(32);
+            while let Some(child) = icon_box.first_child() {
+                icon_box.remove(&child);
+            }
+            icon_box.append(&img);
+        },
+    );
 }
 
 fn update_icon(
@@ -1261,9 +1327,10 @@ fn update_icon(
 
     let icon_trimmed = app_icon.trim();
     if !icon_trimmed.is_empty() {
-        if let Some(path) = safe_icon_path(icon_trimmed) {
-            // The fallback below is drawn now and replaced when the bytes arrive.
-            load_icon_async(icon_box, path, is_current);
+        if icon_trimmed.starts_with('/') || icon_trimmed.starts_with("file://") {
+            // The fallback below is drawn now and replaced when the icon is
+            // decoded.
+            load_icon_async(icon_box, icon_trimmed.to_string(), is_current);
         }
         let display = gtk::gdk::Display::default();
         let has_theme_icon = display
@@ -1424,11 +1491,15 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
             is_hovered.set(false);
             // R3.7: a `timeout 0` notification never auto-dismisses, so leaving
             // it must not start a timer — only a normal one resumes its dwell.
+            // `try_borrow`: GTK can emit this from inside another call.
             let current = NOTIFICATION_OSD.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .filter(|o| !o.sticky)
-                    .map(|o| o.generation)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|slot| {
+                        slot.as_ref()
+                            .filter(|osd| !osd.state.sticky)
+                            .map(|osd| osd.state.generation)
+                    })
                     .unwrap_or(0)
             });
             if current > 0 {
@@ -1451,20 +1522,18 @@ fn build_notification_osd(app: Option<&Application>) -> NotificationOsd {
     keep_input_on_card(&window, &card);
 
     NotificationOsd {
-        window,
-        revealer,
-        card,
-        icon_box,
-        app_label,
-        summary_label,
-        body_label,
-        overflow_label,
-        generation: 0,
-        is_hovered,
-        current_id: 0,
-        sticky: false,
-        stack: Vec::new(),
-        overflow: 0,
+        view: CardView {
+            window,
+            revealer,
+            card,
+            icon_box,
+            app_label,
+            summary_label,
+            body_label,
+            overflow_label,
+            is_hovered,
+        },
+        state: CardState::default(),
     }
 }
 
@@ -1744,5 +1813,40 @@ mod tests {
         // generation no longer matches must not touch the surface.
         assert!(!is_current_notification_generation(0));
         assert!(!is_current_notification_generation(7));
+    }
+
+    fn toast(id: u32) -> NotificationToast {
+        NotificationToast {
+            id,
+            app_name: String::new(),
+            summary: format!("n{id}"),
+            body: String::new(),
+            app_icon: String::new(),
+            expire_timeout_ms: -1,
+            critical: false,
+        }
+    }
+
+    #[test]
+    fn the_card_stacks_replaces_and_reports_what_overflows() {
+        let mut card = CardState::default();
+        assert!(matches!(card.offer(toast(1), false), Offer::Show(_)));
+        assert!(matches!(card.offer(toast(2), true), Offer::Waiting(_)));
+        assert!(matches!(card.offer(toast(3), true), Offer::Waiting(_)));
+        // A waiting one is replaced in place, the visible one redrawn.
+        assert!(matches!(card.offer(toast(2), true), Offer::Waiting(_)));
+        assert!(matches!(card.offer(toast(1), true), Offer::Show(_)));
+        assert!(matches!(
+            card.offer(toast(4), true),
+            Offer::Overflow(4, Some(badge)) if badge == "+3"
+        ));
+
+        card.hide();
+        // While the card fades out, a replacement of a waiting one jumps in
+        // and does not show a second time later.
+        assert!(matches!(card.offer(toast(2), false), Offer::Show(_)));
+        assert_eq!(card.advance().map(|frame| frame.entry.id), Some(3));
+        assert!(card.advance().is_none());
+        assert_eq!(card.badge(), None);
     }
 }

@@ -11,6 +11,8 @@ use gtk::glib::{self, variant::ToVariant};
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const IFACE: &str = "org.freedesktop.Notifications";
+/// `app_icon` is a theme name or a path; anything longer is neither.
+const MAX_APP_ICON_BYTES: usize = 4096;
 
 const INTROSPECTION: &str = r#"
 <node>
@@ -241,7 +243,10 @@ fn handle_method_call(
             };
             let app_name = child_string(0);
             let replaces_id = child_u32(1);
-            let app_icon = child_string(2);
+            let mut app_icon = child_string(2);
+            if app_icon.len() > MAX_APP_ICON_BYTES {
+                app_icon = String::new();
+            }
             let summary = child_string(3);
             let body = child_string(4);
             let hints = (params.n_children() > 6).then(|| params.child_value(6));
@@ -251,7 +256,7 @@ fn handle_method_call(
                 .flatten()
                 .unwrap_or_default();
             let (critical, transient) = hints_of(hints);
-            let request = crate::services::notifications::NotificationRequest {
+            let mut request = crate::services::notifications::NotificationRequest {
                 app_name,
                 summary,
                 body,
@@ -261,8 +266,14 @@ fn handle_method_call(
                 expire_timeout,
                 actions,
             };
+            // Capped before the copy for the toast: Pango lays it out on
+            // this thread.
+            request.cap();
             let shown = request.clone();
             let id = crate::services::notifications::push_request_from(request, _sender);
+            // The id goes out first: a NotificationClosed for it must not
+            // reach the client before the id does.
+            invocation.return_value(Some(&(id,).to_variant()));
 
             // R3.7: a critical notification goes through Do Not Disturb.
             if critical || !crate::services::notifications::is_dnd_enabled() {
@@ -270,17 +281,20 @@ fn handle_method_call(
                     None,
                     super::osd::NotificationToast {
                         id,
-                        app_name: shown.app_name.clone(),
-                        summary: shown.summary.clone(),
-                        body: shown.body.clone(),
-                        app_icon: app_icon.clone(),
+                        app_name: shown.app_name,
+                        summary: shown.summary,
+                        body: shown.body,
+                        app_icon,
                         expire_timeout_ms: expire_timeout,
                         critical,
                     },
                 );
+            } else if transient {
+                // Do Not Disturb: it is never shown, so it is over now, and
+                // so is an earlier card it was replacing.
+                crate::services::notifications::expire_transient(id);
+                super::osd::hide_notification_toast(id);
             }
-
-            invocation.return_value(Some(&(id,).to_variant()));
         }
         "CloseNotification" => {
             let id = if params.n_children() > 0 {

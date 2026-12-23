@@ -108,6 +108,7 @@ pub fn media_control(control: MediaControl) {
 #[cfg(feature = "desktop")]
 mod mpris {
     use super::{MediaControl, MediaSnapshot};
+    use crate::services::variant::{children, property_from_reply, unboxed};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -216,9 +217,11 @@ mod mpris {
 
     /// The MPRIS names in a `ListNames` reply (`(as,)`).
     fn players_from_reply(reply: &glib::Variant) -> Vec<String> {
-        let names = reply.child_value(0);
-        (0..names.n_children())
-            .filter_map(|i| names.child_value(i).str().map(str::to_string))
+        let Some(names) = reply.try_child_value(0) else {
+            return Vec::new();
+        };
+        children(&names)
+            .filter_map(|name| name.str().map(str::to_string))
             .filter(|name| name.starts_with(PREFIX))
             .collect()
     }
@@ -245,7 +248,7 @@ mod mpris {
             CALL_TIMEOUT_MS,
             gio::Cancellable::NONE,
         )?;
-        Ok(reply.child_value(0).as_variant())
+        Ok(property_from_reply(&reply))
     }
 
     /// MPRIS time values are spec'd as `x` (i64) but some players (Spotify) use
@@ -352,13 +355,14 @@ mod mpris {
 
     /// Fill title/artist/album/art/length from an `a{sv}` MPRIS metadata dict.
     fn parse_metadata(metadata: &glib::Variant, snapshot: &mut MediaSnapshot) {
-        for i in 0..metadata.n_children() {
-            let entry = metadata.child_value(i);
-            let key_variant = entry.child_value(0);
+        for entry in children(metadata) {
+            let Some(key_variant) = entry.try_child_value(0) else {
+                continue;
+            };
             let Some(key) = key_variant.str() else {
                 continue;
             };
-            let Some(value) = entry.child_value(1).as_variant() else {
+            let Some(value) = entry.try_child_value(1).as_ref().and_then(unboxed) else {
                 continue;
             };
 
@@ -367,15 +371,16 @@ mod mpris {
                 "xesam:album" => snapshot.album = value.str().map(str::to_string),
                 "mpris:artUrl" => snapshot.art_url = value.str().map(str::to_string),
                 "xesam:artist" | "xesam:albumArtist" if snapshot.artist.is_none() => {
-                    // Array of strings — take the first non-empty.
-                    for j in 0..value.n_children() {
-                        if let Some(artist) = value.child_value(j).str()
-                            && !artist.is_empty()
-                        {
-                            snapshot.artist = Some(artist.to_string());
-                            break;
-                        }
-                    }
+                    // An array of strings by the spec, a plain string from
+                    // some players. The first non-empty one.
+                    let listed = children(&value).find_map(|artist| {
+                        artist.str().filter(|a| !a.is_empty()).map(String::from)
+                    });
+                    snapshot.artist = value
+                        .str()
+                        .filter(|artist| !artist.is_empty())
+                        .map(String::from)
+                        .or(listed);
                 }
                 "mpris:length" => {
                     snapshot.length_secs = variant_to_micros(&value)
@@ -522,7 +527,7 @@ mod mpris {
                 CALL_TIMEOUT_MS,
             )
             .await?;
-        Ok(reply.child_value(0).as_variant())
+        Ok(property_from_reply(&reply))
     }
 
     /// The D-Bus method a control maps to, and its arguments. Split out so the
@@ -557,6 +562,59 @@ mod mpris {
                     "org.mpris.MediaPlayer2.spotify"
                 ]
             );
+        }
+
+        #[test]
+        fn a_malformed_player_list_has_no_players() {
+            for reply in [
+                ().to_variant(),
+                (5u32,).to_variant(),
+                ("org.mpris.MediaPlayer2.mpv",).to_variant(),
+                7u32.to_variant(),
+            ] {
+                assert!(players_from_reply(&reply).is_empty(), "{reply:?}");
+            }
+        }
+
+        fn parsed(metadata: &str) -> MediaSnapshot {
+            let metadata = glib::Variant::parse(None, metadata).expect("valid GVariant text");
+            let mut snapshot = MediaSnapshot::default();
+            parse_metadata(&metadata, &mut snapshot);
+            snapshot
+        }
+
+        #[test]
+        fn an_artist_may_be_a_list_or_a_plain_string() {
+            for metadata in [
+                "{'xesam:artist': <['', 'Band']>}",
+                "{'xesam:artist': <'Band'>}",
+            ] {
+                assert_eq!(
+                    parsed(metadata).artist.as_deref(),
+                    Some("Band"),
+                    "{metadata}"
+                );
+            }
+        }
+
+        #[test]
+        fn malformed_metadata_is_ignored() {
+            for metadata in [
+                "()",
+                "'text'",
+                "uint32 5",
+                "[1, 2]",
+                "[()]",
+                "('xesam:title',)",
+                "{'xesam:title': 'unboxed'}",
+                "{'xesam:artist': <uint32 5>, 'mpris:length': <()>}",
+                "{'xesam:artist': <()>, 'xesam:albumArtist': <[1]>}",
+            ] {
+                let snapshot = parsed(metadata);
+                assert_eq!(snapshot.title, None, "{metadata}");
+                assert_eq!(snapshot.artist, None, "{metadata}");
+                assert_eq!(snapshot.length_secs, None, "{metadata}");
+            }
         }
 
         #[test]

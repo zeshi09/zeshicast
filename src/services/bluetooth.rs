@@ -116,6 +116,7 @@ fn read_state() -> BluetoothState {
 #[cfg(feature = "desktop")]
 pub(crate) mod dbus {
     use super::{BluetoothAdapter, BluetoothDevice, BluezObject};
+    use crate::services::variant::{children, dict};
 
     const BLUEZ: &str = "org.bluez";
 
@@ -142,7 +143,10 @@ pub(crate) mod dbus {
                     format!("BlueZ did not answer: {error}")
                 }
             })?;
-        Ok(objects_from_variant(&reply.child_value(0)))
+        let objects = reply
+            .try_child_value(0)
+            .ok_or("BlueZ sent an empty answer")?;
+        Ok(objects_from_variant(&objects))
     }
 
     fn property(properties: &glib::VariantDict, name: &str) -> Option<glib::Variant> {
@@ -154,22 +158,30 @@ pub(crate) mod dbus {
     /// still reads.
     pub(crate) fn objects_from_variant(objects: &glib::Variant) -> Vec<BluezObject> {
         let mut out = Vec::new();
-        for index in 0..objects.n_children() {
-            let entry = objects.child_value(index);
-            let Some(path) = entry.child_value(0).str().map(str::to_string) else {
+        for entry in children(objects) {
+            let (Some(path), Some(interfaces)) =
+                (entry.try_child_value(0), entry.try_child_value(1))
+            else {
                 continue;
             };
-            let interfaces = entry.child_value(1);
+            let Some(path) = path.str().map(str::to_string) else {
+                continue;
+            };
             let mut object = BluezObject {
                 path,
                 ..Default::default()
             };
-            for iface_index in 0..interfaces.n_children() {
-                let iface = interfaces.child_value(iface_index);
-                let Some(name) = iface.child_value(0).str().map(str::to_string) else {
+            for iface in children(&interfaces) {
+                let (Some(name), Some(properties)) =
+                    (iface.try_child_value(0), iface.try_child_value(1))
+                else {
                     continue;
                 };
-                let properties = glib::VariantDict::new(Some(&iface.child_value(1)));
+                let (Some(name), Some(properties)) =
+                    (name.str().map(str::to_string), dict(&properties))
+                else {
+                    continue;
+                };
                 let string = |key: &str| property(&properties, key).and_then(|v| v.get::<String>());
                 let boolean = |key: &str| {
                     property(&properties, key)
@@ -305,5 +317,28 @@ mod tests {
         assert_eq!(devices[0].name, "WH-1000XM4");
         assert_eq!(devices[0].battery, Some(65));
         assert_eq!(devices[0].icon.as_deref(), Some("audio-headset"));
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_malformed_bluez_answer_has_no_devices() {
+        for text in [
+            "()",
+            "uint32 5",
+            "[()]",
+            "[('/org/bluez/hci0',)]",
+            "{'/org/bluez/hci0': 'text'}",
+            "{'/org/bluez/hci0': {'org.bluez.Adapter1': 'text'}}",
+            "{'/org/bluez/hci0': [('org.bluez.Device1',)]}",
+        ] {
+            let variant = glib::Variant::parse(None, text).expect("valid GVariant text");
+            let objects = dbus::objects_from_variant(&variant);
+            assert!(
+                objects
+                    .iter()
+                    .all(|object| object.adapter.is_none() && object.device.is_none()),
+                "{text}"
+            );
+        }
     }
 }

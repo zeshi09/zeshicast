@@ -104,6 +104,7 @@ pub(crate) fn battery_from_upower(
 #[cfg(feature = "desktop")]
 pub(crate) mod dbus {
     use super::{PowerProfiles, UpowerBattery, battery_from_upower};
+    use crate::services::variant::{children, dict};
 
     /// The daemon's current name first, the name it had before 0.20.
     const PROFILE_SERVICES: [(&str, &str, &str); 2] = [
@@ -137,7 +138,10 @@ pub(crate) mod dbus {
             1000,
             gio::Cancellable::NONE,
         )?;
-        Ok(glib::VariantDict::new(Some(&reply.child_value(0))))
+        reply
+            .try_child_value(0)
+            .and_then(|properties| dict(&properties))
+            .ok_or_else(|| glib::Error::new(gio::IOErrorEnum::InvalidData, "malformed properties"))
     }
 
     fn system_bus() -> Result<gio::DBusConnection, String> {
@@ -173,9 +177,9 @@ pub(crate) mod dbus {
             .lookup_value("ActiveProfile", None)?
             .get::<String>()?;
         let list = properties.lookup_value("Profiles", None)?;
-        let available = (0..list.n_children())
-            .filter_map(|index| {
-                glib::VariantDict::new(Some(&list.child_value(index)))
+        let available = children(&list)
+            .filter_map(|profile| {
+                dict(&profile)?
                     .lookup_value("Profile", None)?
                     .get::<String>()
             })
@@ -342,5 +346,17 @@ mod tests {
             dbus::battery_from_properties(&glib::VariantDict::new(Some(&partial))),
             None
         );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn malformed_profiles_are_skipped() {
+        for list in ["'balanced'", "uint32 1", "()", "[1, 2]", "['balanced']"] {
+            let text = format!("{{'ActiveProfile': <'balanced'>, 'Profiles': <{list}>}}");
+            let properties = glib::Variant::parse(None, &text).expect("valid GVariant text");
+            let read =
+                dbus::profiles_from_properties(&glib::VariantDict::new(Some(&properties))).unwrap();
+            assert!(read.available.is_empty(), "{list}");
+        }
     }
 }

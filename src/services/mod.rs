@@ -46,3 +46,5 @@ pub mod terminal;
 pub mod text_input;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub mod thermal;
+#[cfg(feature = "desktop")]
+pub(crate) mod variant;

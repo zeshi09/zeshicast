@@ -99,6 +99,12 @@ pub(crate) fn run_json_command_action_or_confirm(
     );
 }
 
+thread_local! {
+    /// The newest JSON command run: two runs of the same query look alike, and
+    /// a slower older one must not replace the newer one's results.
+    static JSON_RUNS: crate::ui::worker::Generation = Default::default();
+}
+
 fn run_json_command_action_async(
     entry: &Entry,
     list: &ListBox,
@@ -130,10 +136,12 @@ fn run_json_command_action_async(
     let entry = entry.clone();
     let list = list.clone();
     let results = Rc::clone(results);
+    let run = JSON_RUNS.with(crate::ui::worker::Generation::begin);
     crate::ui::worker::spawn_blocking_then(
         move || crate::search::commands::run_json_command_actions(&command),
         move |actions| {
-            if entry.text().as_str() == query {
+            let latest = JSON_RUNS.with(|runs| runs.is_current(run));
+            if latest && entry.text().as_str() == query {
                 set_raw_result_actions(&results, &list, actions, &query, "No JSON results");
             }
         },

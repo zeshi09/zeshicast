@@ -82,8 +82,11 @@ fn finish_script_run(
             let _ = owned;
         }
         ScriptCaptureOutcome::NotCapturable => {
-            launcher.borrow_mut().run_action_confirmed(action);
-            finish_interaction(window, hold);
+            // The script vanished after the check in `dispatch_script_run`.
+            run_uncaptured(launcher, action);
+            if crate::ui::script_output_run_is(script_output_view, token) {
+                finish_interaction(window, hold);
+            }
         }
     }
 }
@@ -95,43 +98,37 @@ pub(crate) fn run_script_capture(action: &Action) -> ScriptCaptureOutcome {
     run_script_capture_with_args(action, &[])
 }
 
-fn run_script_capture_with_args(action: &Action, args: &[String]) -> ScriptCaptureOutcome {
+/// What the capture path would run for a Script action, with the arguments the
+/// action brings itself. `None`: there is nothing to capture (a shell line, a
+/// script that is gone) and the action runs the ordinary way.
+fn capture_target(action: &Action) -> Option<(&std::path::Path, &[String])> {
     // A program with its own arguments (a unit's journal, Q7.4): run it from
     // PATH as given instead of treating it as a script file.
     if let ActionKind::Command(cmd) = &action.kind
         && !cmd.args.is_empty()
     {
-        let mut all = cmd.args.clone();
-        all.extend_from_slice(args);
-        return match crate::search::scripts::run_script_with_args(
-            std::path::Path::new(&cmd.program),
-            &all,
-        ) {
-            Ok(run) => ScriptCaptureOutcome::Ran(ScriptCapture::from_run(run)),
-            // The spawn failed after we attempted it: the script was tried,
-            // so callers must never respawn it.
-            Err(error) => ScriptCaptureOutcome::Ran(ScriptCapture {
-                stdout: String::new(),
-                stderr: error.to_string(),
-                exit_code: None,
-                timed_out: false,
-            }),
-        };
+        return Some((std::path::Path::new(&cmd.program), &cmd.args));
     }
-    let path_str = match &action.kind {
+    let program = match &action.kind {
         ActionKind::Shell(cmd) => &cmd.command,
         ActionKind::Form(form) => match &form.command {
             ActionFormCommand::Argv { program, .. } => program,
             ActionFormCommand::Shell(cmd) => cmd,
         },
         ActionKind::Command(cmd) => &cmd.program,
-        _ => return ScriptCaptureOutcome::NotCapturable,
+        _ => return None,
     };
-    let path = std::path::Path::new(path_str);
-    if !path.exists() {
+    let path = std::path::Path::new(program);
+    path.exists().then_some((path, &[]))
+}
+
+fn run_script_capture_with_args(action: &Action, args: &[String]) -> ScriptCaptureOutcome {
+    let Some((path, own_args)) = capture_target(action) else {
         return ScriptCaptureOutcome::NotCapturable;
-    }
-    match crate::search::scripts::run_script_with_args(path, args) {
+    };
+    let mut all = own_args.to_vec();
+    all.extend_from_slice(args);
+    match crate::search::scripts::run_script_with_args(path, &all) {
         Ok(run) => ScriptCaptureOutcome::Ran(ScriptCapture::from_run(run)),
         // Executed with empty stdout (or the spawn failed after we attempted
         // it): the script was tried, so callers must never respawn it.
@@ -142,6 +139,13 @@ fn run_script_capture_with_args(action: &Action, args: &[String]) -> ScriptCaptu
             timed_out: false,
         }),
     }
+}
+
+/// Run a Script action that has nothing to capture, and say why if it cannot.
+fn run_uncaptured(launcher: &Rc<RefCell<Zeshicast>>, action: &Action) {
+    // Bound first: showing the outcome must not happen under the borrow.
+    let outcome = launcher.borrow_mut().run_action_confirmed_outcome(action);
+    report_outcome(outcome);
 }
 
 /// Whether running a script asks for confirmation here. A script reached
@@ -203,6 +207,13 @@ fn dispatch_script_run(
         ..
     } = ctx;
     let script_output_view = &ctx.views.script_output_view;
+    // In every mode: the capture threads below would just do nothing. This
+    // path records the run and audits it itself.
+    if capture_target(action).is_none() {
+        run_uncaptured(launcher, action);
+        finish_interaction(window, hold);
+        return;
+    }
     if let Err(error) = launcher.borrow_mut().record_recent(action) {
         log::warn!("failed to record recent script: {error}");
     }
@@ -315,6 +326,31 @@ fn script_failure_message(title: &str, capture: &ScriptCapture) -> String {
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn only_a_program_that_can_be_captured_is() {
+        let shell = |line: &str| {
+            Action::new(
+                "Script",
+                "s",
+                ActionKind::Shell(crate::action::ShellCommand::new(line)),
+                0,
+            )
+        };
+        assert!(capture_target(&shell("echo hello")).is_none());
+        assert!(capture_target(&shell("/nonexistent/script.sh")).is_none());
+        assert!(capture_target(&shell("/")).is_some());
+        let journal = Action::new(
+            "Script",
+            "s",
+            ActionKind::Command(crate::action::ProcessCommand::new(
+                "journalctl",
+                vec!["--user".to_string()],
+            )),
+            0,
+        );
+        assert!(capture_target(&journal).is_some(), "found on PATH");
+    }
 
     #[test]
     fn a_confirmed_script_is_not_confirmed_again() {

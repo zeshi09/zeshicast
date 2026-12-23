@@ -304,6 +304,56 @@ thread_local! {
     static CACHE: RefCell<Lru<PathBuf, Loaded>> = RefCell::new(Lru::new(CACHE_CAPACITY));
 }
 
+/// Longest edge an SVG notification icon is rendered at.
+const ICON_RENDER_EDGE: u32 = 128;
+/// Raster notification icons above this many pixels are refused.
+const MAX_ICON_PIXELS: u64 = 2048 * 2048;
+
+/// Decodes a notification's icon file, which the sender chose. Raster images
+/// are limited by their declared size before any decoder sees them; SVG is
+/// rendered at [`ICON_RENDER_EDGE`] whatever it declares. Blocking.
+pub(crate) fn decode_icon(bytes: &[u8]) -> io::Result<Thumb> {
+    if looks_like_svg(bytes) {
+        return decode_svg(bytes);
+    }
+    let (width, height) = check_dimensions(&bytes[..bytes.len().min(HEADER_PROBE_BYTES)])?;
+    if u64::from(width) * u64::from(height) > MAX_ICON_PIXELS {
+        return Err(io::Error::other(format!(
+            "icon is {width}x{height}, over the pixel limit"
+        )));
+    }
+    decode_bytes(bytes)
+}
+
+/// Markup, or gzip (`.svgz`). Only the SVG loader gets either, and it fails on
+/// anything else.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    bytes.starts_with(&[0x1f, 0x8b]) || text.trim_ascii_start().starts_with(b"<")
+}
+
+fn decode_svg(bytes: &[u8]) -> io::Result<Thumb> {
+    let loader = PixbufLoader::with_type("svg").map_err(to_io)?;
+    loader.connect_size_prepared(|loader, width, height| {
+        let longest = f64::from(width.max(height).max(1));
+        let scaled = |side: i32| {
+            (f64::from(side) * f64::from(ICON_RENDER_EDGE) / longest)
+                .round()
+                .max(1.0) as i32
+        };
+        loader.set_size(scaled(width), scaled(height));
+    });
+    let written = loader.write(bytes);
+    let closed = loader.close();
+    written.map_err(to_io)?;
+    closed.map_err(to_io)?;
+    let pixbuf = loader
+        .pixbuf()
+        .ok_or_else(|| io::Error::other("unrecognised image format"))?;
+    let size = (pixbuf.width(), pixbuf.height());
+    Ok(Thumb::from_pixbuf(&pixbuf, size))
+}
+
 /// Loads a thumbnail of `path` off the main thread and calls `on_ready` on it
 /// (with `None` on any failure). With `cache`, the path must be immutable
 /// (clipboard images are content-addressed) and repeated views are instant.
@@ -550,5 +600,39 @@ mod tests {
         assert_eq!(&out[0..4], &[10, 20, 30, 255]);
         assert_eq!(&out[4..8], &[128, 64, 0, 128]);
         assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_icon_is_limited_by_the_size_it_declares() {
+        // A header alone, declaring a huge image: refused before decoding.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        let error = decode_icon(&png).err().expect("refused");
+        assert!(error.to_string().contains("pixel limit"), "{error}");
+        // Within the thumbnail cap, but too big for an icon.
+        png.truncate(16);
+        png.extend_from_slice(&4000u32.to_be_bytes());
+        png.extend_from_slice(&4000u32.to_be_bytes());
+        let error = decode_icon(&png).err().expect("refused");
+        assert!(error.to_string().contains("pixel limit"), "{error}");
+    }
+
+    #[test]
+    fn an_svg_icon_is_rendered_at_a_bounded_size() {
+        // Without the librsvg loader there is no SVG to bound.
+        if !Pixbuf::formats()
+            .iter()
+            .any(|format| format.name().as_deref() == Some("svg"))
+        {
+            println!("skipped: no SVG pixbuf loader here");
+            return;
+        }
+        let svg = br#"<?xml version="1.0"?>
+            <svg xmlns="http://www.w3.org/2000/svg" width="100000" height="50000">
+              <rect width="100000" height="50000" fill="red"/>
+            </svg>"#;
+        let thumb = decode_icon(svg).expect("an SVG icon still loads");
+        assert_eq!((thumb.width, thumb.height), (128, 64));
     }
 }

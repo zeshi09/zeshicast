@@ -149,6 +149,9 @@ pub(crate) fn refresh_clipboard_view(
         .into_iter()
         .filter(|item| clipboard_filter_matches(filter, item))
         .collect::<Vec<_>>();
+    // Stored before the list changes: rebuilding it fires
+    // selected_rows_changed, which reads these by row index.
+    clipboard_items.borrow_mut().clone_from(&items);
     crate::ui::set_clipboard_history_items(&clipboard_view.list, &items);
     let values = items
         .iter()
@@ -159,7 +162,6 @@ pub(crate) fn refresh_clipboard_view(
     {
         crate::ui::select_row_clamped(&clipboard_view.list, index);
     }
-    *clipboard_items.borrow_mut() = items;
     let selected_item = clipboard_view
         .list
         .selected_row()

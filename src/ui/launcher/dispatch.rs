@@ -33,7 +33,11 @@ pub(crate) fn action_route(action: &Action) -> ActionRoute {
         ActionRoute::Form
     } else if action.json_command_data().is_some() {
         ActionRoute::JsonCommand
-    } else if action.category == "Script" || action.script_mode().is_some() {
+    } else if !matches!(action.kind, ActionKind::None)
+        && (action.category == "Script" || action.script_mode().is_some())
+    {
+        // A blocked script (no kind) is not a run: the ordinary path refuses
+        // it and audits the refusal.
         ActionRoute::Script
     } else {
         ActionRoute::Direct
@@ -278,6 +282,11 @@ mod tests {
         assert_eq!(action_route(&by_category), ActionRoute::Script);
         let by_mode = shell().with_script_mode(crate::action::ScriptMode::Silent);
         assert_eq!(action_route(&by_mode), ActionRoute::Script);
+
+        // A script its manifest blocked must not be run or logged as run.
+        let mut blocked = action(ActionKind::None).with_script_mode(by_mode.script_mode().unwrap());
+        blocked.category = "Script".into();
+        assert_eq!(action_route(&blocked), ActionRoute::Direct);
 
         assert_eq!(action_route(&shell()), ActionRoute::Direct);
         assert_eq!(

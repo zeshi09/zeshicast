@@ -119,6 +119,21 @@ impl<T> Recv<T> {
     }
 }
 
+impl<T> Drop for Recv<T> {
+    /// Nobody will read any more: refuse later values instead of queueing
+    /// them for ever.
+    fn drop(&mut self) {
+        let (queued, waker) = {
+            let mut inner = self.mailbox.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.closed = true;
+            (std::mem::take(&mut inner.queue), inner.waker.take())
+        };
+        // Outside the lock: a queued value may own a sender of this mailbox.
+        drop(queued);
+        drop(waker);
+    }
+}
+
 /// Sending half of a pushed stream; cheap to clone and safe to move to a
 /// worker thread (and to share when wrapped in `Arc`).
 pub(crate) struct Pusher<T> {
@@ -507,6 +522,33 @@ mod tests {
         assert!(second.send(1), "dropping one clone closed the stream");
         drop(second);
         assert!(!mailbox.push(2), "the last sender's drop ends the stream");
+    }
+
+    #[test]
+    fn send_fails_once_the_receiver_is_dropped() {
+        let mailbox = Mailbox::new();
+        let pusher = mailbox.pusher();
+        let receiver = Recv {
+            mailbox: Arc::clone(&mailbox),
+        };
+        let queued = Arc::new(());
+        assert!(pusher.send(Arc::clone(&queued)));
+        drop(receiver);
+        assert_eq!(Arc::strong_count(&queued), 1, "the queue is emptied");
+        assert!(!pusher.send(Arc::clone(&queued)));
+        assert_eq!(Arc::strong_count(&queued), 1);
+    }
+
+    #[test]
+    fn send_fails_after_a_cancelled_stream_ends() {
+        let ctx = glib::MainContext::new();
+        let (pusher, job) = push_events_on(&ctx, |_: u32| panic!("cancelled"));
+        job.cancel();
+        // The stream notices the cancel on its next value and drops the
+        // receiver.
+        pusher.send(0);
+        while ctx.iteration(false) {}
+        assert!(!pusher.send(1));
     }
 
     #[test]

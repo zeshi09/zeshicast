@@ -217,6 +217,10 @@ fn persisted_dir() -> Option<std::path::PathBuf> {
 const MAX_APP_NAME_BYTES: usize = 1024;
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Limits for `actions`, in pairs and in bytes per string.
+const MAX_ACTIONS: usize = 8;
+const MAX_ACTION_KEY_BYTES: usize = 256;
+const MAX_ACTION_LABEL_BYTES: usize = 256;
 
 /// Truncate `text` to at most `max_bytes`, never splitting a UTF-8 character.
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
@@ -228,6 +232,34 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// [`truncate_utf8`] in place, giving the rest of the allocation back.
+fn cap_string(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        *text = truncate_utf8(text, max_bytes).to_string();
+    }
+}
+
+/// Cap the wire `actions` array, keeping pairs whole. A key is sent back to
+/// the app, so an oversized one drops its pair instead of being cut; the
+/// `default` action keeps a place however late it comes.
+fn cap_actions(wire: &[String]) -> Vec<String> {
+    let mut pairs = parse_actions(wire);
+    pairs.retain(|(key, _)| key.len() <= MAX_ACTION_KEY_BYTES);
+    if let Some(position) = pairs.iter().position(|(key, _)| key == DEFAULT_ACTION_KEY)
+        && position >= MAX_ACTIONS
+    {
+        pairs.swap(MAX_ACTIONS - 1, position);
+    }
+    pairs.truncate(MAX_ACTIONS);
+    pairs
+        .into_iter()
+        .flat_map(|(key, mut label)| {
+            cap_string(&mut label, MAX_ACTION_LABEL_BYTES);
+            [key, label]
+        })
+        .collect()
 }
 
 /// DND is the one piece of notification state that must survive daemon restarts,
@@ -281,6 +313,17 @@ pub struct NotificationRequest {
     pub expire_timeout: i32,
     /// The wire `actions` array: alternating key, label.
     pub actions: Vec<String>,
+}
+
+impl NotificationRequest {
+    /// Cut untrusted text to the limits. The server does this before anything
+    /// reads the request, so the history and the toast share the result.
+    pub fn cap(&mut self) {
+        cap_string(&mut self.app_name, MAX_APP_NAME_BYTES);
+        cap_string(&mut self.summary, MAX_SUMMARY_BYTES);
+        cap_string(&mut self.body, MAX_BODY_BYTES);
+        self.actions = cap_actions(&self.actions);
+    }
 }
 
 /// The key of the action Enter / click invokes (freedesktop spec).
@@ -392,9 +435,11 @@ pub fn push_notification_from(
 
 /// Record an incoming notification as the server received it: transient ones
 /// stay out of the history, critical ones are kept and marked.
-pub fn push_request_from(request: NotificationRequest, sender: Option<&str>) -> u32 {
+pub fn push_request_from(mut request: NotificationRequest, sender: Option<&str>) -> u32 {
+    request.cap();
     let mut state = lock_state();
     let id = resolve_id(&mut state, request.replaces_id, sender);
+    let replaced_row = state.entries.iter().any(|entry| entry.id == id);
     state.entries.retain(|entry| entry.id != id);
     if request.transient {
         // Shown once by the caller, never remembered. The id is still spent so
@@ -402,16 +447,22 @@ pub fn push_request_from(request: NotificationRequest, sender: Option<&str>) -> 
         // that id until it expires or the user closes it.
         drop(state);
         transient_ids().insert(id, sender.map(str::to_string));
+        // The persistent one it replaced must not return after a restart.
+        if replaced_row {
+            delete_saved(id);
+        }
         bump();
         return id;
     }
+    // A transient replaced by a persistent one is no longer transient.
+    transient_ids().remove(&id);
     state.entries.insert(
         0,
         StoredNotification {
             id,
-            app_name: truncate_utf8(&request.app_name, MAX_APP_NAME_BYTES).to_string(),
-            summary: truncate_utf8(&request.summary, MAX_SUMMARY_BYTES).to_string(),
-            body: truncate_utf8(&request.body, MAX_BODY_BYTES).to_string(),
+            app_name: request.app_name,
+            summary: request.summary,
+            body: request.body,
             received_at: now_secs(),
             sender: sender.map(str::to_string),
             critical: request.critical,
@@ -459,9 +510,23 @@ fn transient_ids() -> std::sync::MutexGuard<'static, TransientIds> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// R3.7: a transient notification was closed; it leaves no history row.
-pub fn drop_transient(id: u32) {
-    transient_ids().remove(&id);
+/// R3.7: the toast of `id` closed (expired or dismissed): tell the client,
+/// once. A notification something else already removed was reported then.
+pub fn toast_closed(id: u32, reason: CloseReason) {
+    let transient = transient_ids().remove(&id).is_some();
+    if transient || lock_state().entries.iter().any(|entry| entry.id == id) {
+        notify_closed(id, reason);
+    }
+}
+
+/// A transient notification whose toast will never be shown is over: without
+/// this its id stayed for ever. Does nothing for a persistent one, which is
+/// still in the history.
+pub fn expire_transient(id: u32) {
+    let removed = transient_ids().remove(&id).is_some();
+    if removed {
+        notify_closed(id, CloseReason::Expired);
+    }
 }
 
 /// R3.7: a transient id lives only while its toast is on screen.
@@ -480,10 +545,6 @@ pub fn set_close_hook(hook: impl Fn(u32, CloseReason) + Send + Sync + 'static) {
     *CLOSE_HOOK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::new(hook));
-}
-
-pub fn notify_notification_closed(id: u32, reason: CloseReason) {
-    notify_closed(id, reason);
 }
 
 fn notify_closed(id: u32, reason: CloseReason) {
@@ -553,23 +614,27 @@ pub fn close_notification_reason(id: u32, sender: Option<&str>, reason: CloseRea
     state.entries.retain(|entry| entry.id != id);
     drop(state);
     bump();
+    delete_saved(id);
+    notify_closed(id, reason);
+    true
+}
+
+fn delete_saved(id: u32) {
     if let Some(dir) = persisted_dir()
         && let Err(error) = crate::services::storage::notification_delete_in_background(&dir, id)
     {
         log::warn!("could not delete the saved notification: {error}");
     }
-    notify_closed(id, reason);
-    true
 }
 
 pub fn clear_notifications() {
-    let closed: Vec<u32> = {
+    let mut closed: Vec<u32> = {
         let mut state = lock_state();
         let ids = state.entries.iter().map(|entry| entry.id).collect();
         state.entries.clear();
         ids
     };
-    transient_ids().clear();
+    closed.extend(transient_ids().drain().map(|(id, _)| id));
     bump();
     if let Some(dir) = persisted_dir()
         && let Err(error) = crate::services::storage::notifications_clear_in_background(&dir)
@@ -1103,5 +1168,104 @@ mod tests {
         );
         // Still in the history: the client decides whether to close it.
         assert_eq!(notification_snapshot().history.len(), 2);
+    }
+
+    /// Records what `NotificationClosed` would have said. The hook is global,
+    /// so only the ids the test asks about are read back.
+    fn record_closes() -> std::sync::Arc<Mutex<Vec<(u32, CloseReason)>>> {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        set_close_hook(move |id, reason| sink.lock().unwrap().push((id, reason)));
+        seen
+    }
+
+    fn transient_request(summary: &str, replaces_id: u32) -> NotificationRequest {
+        NotificationRequest {
+            summary: summary.to_string(),
+            replaces_id,
+            transient: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn actions_are_capped_in_count_and_length() {
+        let long_key = "k".repeat(MAX_ACTION_KEY_BYTES + 1);
+        let mut wire = vec![
+            long_key.clone(),
+            "dropped".to_string(),
+            "open".to_string(),
+            "l".repeat(MAX_ACTION_LABEL_BYTES + 10),
+        ];
+        for n in 0..MAX_ACTIONS * 2 {
+            wire.extend([format!("a{n}"), "label".to_string()]);
+        }
+        wire.extend([DEFAULT_ACTION_KEY.to_string(), "Open".to_string()]);
+        let mut request = NotificationRequest {
+            body: "b".repeat(MAX_BODY_BYTES + 1),
+            actions: wire,
+            ..Default::default()
+        };
+        request.cap();
+
+        assert_eq!(request.body.len(), MAX_BODY_BYTES);
+        let pairs = parse_actions(&request.actions);
+        assert_eq!(request.actions.len(), pairs.len() * 2, "pairs stay pairs");
+        assert_eq!(pairs.len(), MAX_ACTIONS);
+        assert_eq!(pairs[0].0, "open", "an oversized key is dropped, not cut");
+        assert_eq!(pairs[0].1.len(), MAX_ACTION_LABEL_BYTES);
+        assert!(pairs.iter().all(|(key, _)| key != &long_key));
+        assert!(has_default_action(&pairs), "the default action survives");
+    }
+
+    #[test]
+    fn a_transient_that_is_never_shown_is_closed_once() {
+        let _guard = isolated();
+        let seen = record_closes();
+        let id = push_request_from(transient_request("hidden", 0), None);
+        expire_transient(id);
+        expire_transient(id);
+        toast_closed(id, CloseReason::Dismissed);
+        assert!(!is_transient(id));
+        assert_eq!(*seen.lock().unwrap(), [(id, CloseReason::Expired)]);
+    }
+
+    #[test]
+    fn replacing_across_transient_and_persistent_leaves_nothing_behind() {
+        let _guard = isolated();
+        mark_server_active();
+        let dir = tempfile::tempdir().unwrap();
+        enable_persistence(dir.path(), true);
+
+        let id = push_notification("App", "kept", "", 0);
+        assert_eq!(push_request_from(transient_request("gone", id), None), id);
+        assert!(is_transient(id));
+        assert!(notification_snapshot().history.is_empty());
+        assert!(
+            crate::services::storage::notifications_load(dir.path(), 10)
+                .unwrap()
+                .is_empty(),
+            "the replaced row would come back after a restart"
+        );
+
+        assert_eq!(push_notification("App", "kept again", "", id), id);
+        assert!(!is_transient(id), "no longer transient");
+        *persistence() = None;
+    }
+
+    #[test]
+    fn clearing_reports_the_transient_ones_too() {
+        let _guard = isolated();
+        let seen = record_closes();
+        let stored = push_notification("App", "kept", "", 0);
+        let passing = push_request_from(transient_request("passing", 0), None);
+        clear_notifications();
+        // The toasts closing afterwards say nothing more.
+        toast_closed(stored, CloseReason::Expired);
+        toast_closed(passing, CloseReason::Expired);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.contains(&(stored, CloseReason::Dismissed)));
+        assert!(seen.contains(&(passing, CloseReason::Dismissed)));
     }
 }
