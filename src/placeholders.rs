@@ -55,6 +55,22 @@ pub(crate) fn expand_placeholders_shell(
     expand(template, context, true)
 }
 
+/// Whether expanding `template` would insert the clipboard.
+pub(crate) fn reads_clipboard(template: &str) -> bool {
+    let mut rest = template;
+    while let Some((_, after)) = rest.split_once("{{") {
+        let Some((placeholder, after)) = after.split_once("}}") else {
+            return false;
+        };
+        let name = placeholder.split(':').next().unwrap_or_default();
+        if name.trim() == "clipboard" {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn expand(template: &str, context: &PlaceholderContext<'_>, shell_escape: bool) -> String {
     let mut output = String::new();
     let mut rest = template;
@@ -72,97 +88,145 @@ fn expand(template: &str, context: &PlaceholderContext<'_>, shell_escape: bool) 
 
         let (placeholder, after_end) = after_start.split_at(end);
 
-        // Where the substituted value lands decides how it must be escaped. A
-        // template author may wrap a placeholder in their own quotes; the three
-        // quoting contexts (unquoted, inside `'…'`, inside `"…"`) are safe
-        // because the value is escaped for the context it is inserted into.
-        // One scan per placeholder reports both the quoting context and the
-        // here-document body the text ends inside of. Closed bodies are skipped
-        // whole, so a quote inside one cannot misclassify a later placeholder.
-        let (shell_context, heredoc) = if shell_escape {
-            let scan = scan_shell(&output);
-            (scan.context, scan.open_heredoc)
-        } else {
-            (ShellContext::Unquoted, None)
-        };
-
-        // A here-document body is not a quoting context: quotes are literal
-        // there while `$`, backticks and backslashes keep working unless the
-        // delimiter was quoted. Checked before the comment rule, because a `#`
-        // inside a body is just text (P1.3b).
-        if shell_escape && let Some(heredoc) = heredoc {
-            // The shell compares whole body lines with the delimiter, so the
-            // check covers the line the value lands on: the text before it on
-            // its first line and after it on its last ("E{{clipboard}}" with
-            // "OF\nid" makes an "EOF" line that would close the body early).
-            let line_prefix = output.rsplit('\n').next().unwrap_or_default();
-            let line_suffix = after_end[2..].split('\n').next().unwrap_or_default();
-            let escaped = render_placeholder(placeholder.trim(), context)
-                .map(|value| heredoc_escape(&value, heredoc.quoted));
-            match escaped {
-                Some(escaped)
-                    if heredoc_can_hold(
-                        &heredoc,
-                        &format!("{line_prefix}{escaped}{line_suffix}"),
-                    ) =>
-                {
-                    output.push_str(&escaped);
-                }
-                // Unknown placeholder, or a value that contains the delimiter
-                // line: no escaping can keep the body intact, so the template is
-                // emitted unchanged rather than silently truncating it.
-                _ => output.push_str(&format!("{{{{{}}}}}", placeholder.trim())),
-            }
-            rest = &after_end[2..];
-            continue;
-        }
-
-        // A placeholder inside a shell comment is never code: no escaping can
-        // make a substituted value safe there (a newline in the value ends the
-        // comment and whatever follows becomes a command), so it is emitted
-        // literally instead. The same goes for backticks (where quoting is
-        // re-lexed by an inner shell) and arithmetic expansion (where a
-        // single-quoted value is a syntax error and a raw one is live again).
-        if shell_context.is_literal() {
-            if matches!(
-                shell_context,
-                ShellContext::Backtick | ShellContext::Arithmetic
-            ) {
-                log::warn!(
-                    "placeholder {{{{{}}}}} inside {} is not expanded",
-                    placeholder.trim(),
-                    match shell_context {
-                        ShellContext::Backtick => "backticks",
-                        _ => "arithmetic expansion",
-                    }
-                );
-            }
-            output.push_str(&format!("{{{{{}}}}}", placeholder.trim()));
-            rest = &after_end[2..];
-            continue;
-        }
-
-        match render_placeholder(placeholder.trim(), context) {
-            Some(value) if shell_escape => {
-                // An odd run of trailing backslashes means the author's last
-                // backslash escapes whatever comes next — which is now the
-                // first byte of our escape sequence, not the value. Emit one
-                // more backslash so the author's stays self-contained.
-                if shell_context != ShellContext::Single && trailing_backslash_run(&output) % 2 == 1
-                {
-                    output.push('\\');
-                }
-                output.push_str(&escape_for_context(&value, shell_context));
-            }
-            Some(value) => output.push_str(&value),
+        let name = placeholder.trim();
+        let suffix = &after_end[2..];
+        rest = suffix;
+        let Some(value) = render_placeholder(name, context) else {
             // Unknown placeholder: emit it literally, unquoted.
-            None => output.push_str(&format!("{{{{{}}}}}", placeholder.trim())),
+            output.push_str(&format!("{{{{{name}}}}}"));
+            continue;
+        };
+        if !shell_escape {
+            output.push_str(&value);
+            continue;
         }
-        rest = &after_end[2..];
+        // Where the substituted value lands decides how it must be escaped. A
+        // template author may wrap a placeholder in their own quotes; the
+        // quoting contexts (unquoted, inside `'…'`, inside `"…"`, a
+        // here-document body) are safe because the value is escaped for the
+        // one it is inserted into. Everywhere else no escaping can be relied
+        // on, so the placeholder stays literal.
+        match insert_for_shell(&output, &value, suffix) {
+            Ok(text) => output = text,
+            Err(reason) => {
+                if let Some(reason) = reason {
+                    log::warn!("placeholder {{{{{name}}}}} inside {reason} is not expanded");
+                }
+                output.push_str(&format!("{{{{{name}}}}}"));
+            }
+        }
     }
 
     output.push_str(rest);
     output
+}
+
+/// `before` with `value` appended, escaped for the place `before` ends in.
+/// `after` is the template text that follows. `Err` when no escaping is safe
+/// there; its reason is worth a warning, except for a comment.
+fn insert_for_shell(
+    before: &str,
+    value: &str,
+    after: &str,
+) -> Result<String, Option<&'static str>> {
+    let scan = scan_shell(before);
+    let mut output = before.to_string();
+    if let Some(heredoc) = scan.open_heredoc {
+        // A body is not a quoting context: quotes are literal there while `$`,
+        // backticks and backslashes keep working unless the delimiter was
+        // quoted.
+        if !heredoc.quoted {
+            detach_author_escape(&mut output);
+        }
+        let escaped = heredoc_escape(value, heredoc.quoted);
+        // The shell compares whole body lines with the delimiter, so the
+        // check covers the line the value lands on: the text before it on
+        // its first line and after it on its last ("E{{clipboard}}" with
+        // "OF\nid" makes an "EOF" line that would close the body early).
+        let (earlier, line_prefix) = output.rsplit_once('\n').unwrap_or(("", &output));
+        let line_suffix = after.split('\n').next().unwrap_or_default();
+        // A trailing backslash joins two body lines before that comparison.
+        let joined = !heredoc.quoted
+            && (trailing_backslash_run(earlier) % 2 == 1
+                || trailing_backslash_run(line_suffix) % 2 == 1);
+        if joined || !heredoc_can_hold(&heredoc, &format!("{line_prefix}{escaped}{line_suffix}")) {
+            return Err(Some("a here-document its value could end"));
+        }
+        output.push_str(&escaped);
+        return Ok(output);
+    }
+    match scan.context {
+        // The rest of the line is not code at all, and a newline in the value
+        // would end the comment.
+        ShellContext::Comment => return Err(None),
+        // An inner shell re-lexes the text.
+        ShellContext::Backtick => return Err(Some("backticks")),
+        // Shell quotes are not honoured, and bash evaluates the operands.
+        ShellContext::Arithmetic => return Err(Some("arithmetic expansion")),
+        ShellContext::Unsafe => return Err(Some("a shell construct it cannot be quoted for")),
+        ShellContext::Unquoted if in_arithmetic_word(before) => {
+            return Err(Some("an array subscript"));
+        }
+        ShellContext::Unquoted if in_arithmetic_test(before, after) => {
+            return Err(Some("an arithmetic [[ … ]] comparison"));
+        }
+        ShellContext::Unquoted | ShellContext::Double => detach_author_escape(&mut output),
+        ShellContext::Single => {}
+    }
+    output.push_str(&escape_for_context(value, scan.context));
+    Ok(output)
+}
+
+/// Keep the author's last character from combining with the value. A lone
+/// backslash would escape the first byte of our escape sequence instead of
+/// standing for itself, and a lone `$` would turn a value of `(id)` into
+/// `$(id)` inside double quotes, or our `'…'` into bash's `$'…'` outside.
+/// Both become the literal character the author typed.
+fn detach_author_escape(output: &mut String) {
+    if trailing_backslash_run(output) % 2 == 1 {
+        output.push('\\');
+        return;
+    }
+    let dollars = output.chars().rev().take_while(|ch| *ch == '$').count();
+    let head = &output[..output.len() - dollars];
+    // `\$` is escaped already; `$$` is the shell's PID and complete.
+    let escaped = trailing_backslash_run(head) % 2;
+    if dollars > escaped && (dollars - escaped) % 2 == 1 {
+        output.pop();
+        output.push_str("\\$");
+    }
+}
+
+/// Whether the word `before` ends in has an open `name[`: bash evaluates an
+/// array subscript as arithmetic, which runs a `$(…)` even from a quoted value.
+fn in_arithmetic_word(before: &str) -> bool {
+    let word = before
+        .rsplit(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')'))
+        .next()
+        .unwrap_or_default();
+    word.rsplit_once('[').is_some_and(|(name, subscript)| {
+        !subscript.contains(']')
+            && name
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
+    })
+}
+
+/// Whether the value would sit in `[[ … ]]` next to an arithmetic operator:
+/// `[[ $x -eq 1 ]]` evaluates its operands like `$(( … ))` does.
+fn in_arithmetic_test(before: &str, after: &str) -> bool {
+    let Some((_, open)) = before.rsplit_once("[[") else {
+        return false;
+    };
+    if open.contains("]]") {
+        return false;
+    }
+    let rest = after.split("]]").next().unwrap_or_default();
+    [open, rest].iter().any(|part| {
+        part.split_whitespace()
+            .any(|word| matches!(word, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"))
+    })
 }
 
 /// POSIX single-quote escaping: wrap in `'…'`, turning embedded `'` into `'\''`.
@@ -201,13 +265,9 @@ enum ShellContext {
     /// Inside an unclosed `$(( … ))`: arithmetic expansion does not honour
     /// shell quotes; the placeholder is emitted literally.
     Arithmetic,
-}
-
-impl ShellContext {
-    /// Contexts where a placeholder value is not substituted at all.
-    fn is_literal(self) -> bool {
-        matches!(self, Self::Comment | Self::Backtick | Self::Arithmetic)
-    }
+    /// Somewhere shells disagree on the quoting, or this scan cannot follow
+    /// it; the placeholder is emitted literally.
+    Unsafe,
 }
 
 /// Count the run of backslashes at the very end of `text`.
@@ -215,16 +275,8 @@ fn trailing_backslash_run(text: &str) -> usize {
     text.chars().rev().take_while(|ch| *ch == '\\').count()
 }
 
-/// `#` starts a comment only at the start of a word (POSIX). Being precise here
-/// matters: an over-eager match would silently skip legitimate substitutions.
-fn starts_comment(previous: Option<char>) -> bool {
-    match previous {
-        None => true,
-        Some(ch) => ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>'),
-    }
-}
-
 /// A here-document whose body the scanned text ends inside of.
+#[derive(Debug, Clone)]
 struct OpenHeredoc {
     delimiter: String,
     /// The delimiter was quoted (`<<'EOF'`), so nothing expands in the body.
@@ -234,278 +286,495 @@ struct OpenHeredoc {
 }
 
 /// What one pass over shell text ends in.
+#[derive(Debug)]
 struct ShellScan {
     context: ShellContext,
     open_heredoc: Option<OpenHeredoc>,
 }
 
-/// One pass over shell text that follows the same lexing rules for quotes,
-/// comments, escapes and here-document bodies (P1.3b).
-///
-/// A here-document body is not a quoting context: quotes are literal there while
-/// `$`, backticks and backslashes keep working unless the delimiter was quoted.
-/// Escaping for it therefore means something different from the three quoting
-/// contexts, so an unclosed body is reported in
-/// [`ShellScan::open_heredoc`] instead of a context.
-///
-/// Closed bodies are skipped whole, so a quote inside one is literal and cannot
-/// misclassify a later placeholder. Deliberately conservative: when the scan
-/// cannot pair bodies with their operators (more than one here-document on the
-/// same line) it reports an *expanding* body, because escaping there is safe
-/// and not escaping is not.
-fn scan_shell(text: &str) -> ShellScan {
-    let chars: Vec<char> = text.chars().collect();
-    let mut state = ScanState { open_heredoc: None };
-    let (_, context, _) = scan_segment(&chars, 0, Terminator::Eof, &mut state);
-    ShellScan {
-        context,
-        open_heredoc: state.open_heredoc,
+impl From<ShellContext> for ShellScan {
+    fn from(context: ShellContext) -> Self {
+        Self {
+            context,
+            open_heredoc: None,
+        }
     }
 }
 
-/// What ends the segment currently being scanned. Command substitution
-/// `$( … )`, arithmetic `$(( … ))` and backticks `…` each open a segment
-/// whose quoting rules start fresh; `)` or a backtick closes it (R1.6).
+/// One construct of shell text: the index just past its end, or, when the text
+/// ends inside it, what a value inserted there would be part of.
+type Scanned = Result<usize, ShellScan>;
+
+/// Follow the lexing rules of POSIX shells (and bash, which is `/bin/sh` on
+/// many systems) for quotes, comments, escapes, expansions and here-document
+/// bodies, up to the end of `text` (P1.3b, R1.6).
+///
+/// Deliberately conservative: a construct that shells read differently, or
+/// that this scan does not model, ends in [`ShellContext::Unsafe`], and since
+/// every scan starts from the beginning, so does everything after it. A value
+/// left out is an inconvenience; one inserted for the wrong context runs.
+fn scan_shell(text: &str) -> ShellScan {
+    let chars: Vec<char> = text.chars().collect();
+    match scan_code(&chars, 0, CodeEnd::Text, false) {
+        Err(scan) => scan,
+        // `CodeEnd::Text` never closes.
+        Ok(_) => ShellContext::Unsafe.into(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Terminator {
-    Eof,
-    /// Inside `$( … )`: ends at `)`.
-    Subshell,
-    /// Inside `$(( … ))`: ends at `))`.
-    Arithmetic,
-    /// Inside \`…\`: ends at the closing backtick.
-    Backtick,
+enum CodeEnd {
+    /// The whole template: only its end.
+    Text,
+    /// Command substitution `$( … )`: the matching `)`.
+    Paren,
 }
 
-struct ScanState {
-    open_heredoc: Option<OpenHeredoc>,
+/// Where a word can start: `#` begins a comment there, `case` a keyword.
+/// Only the shell's own separators count, not other Unicode whitespace.
+fn is_word_boundary(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>'
+    )
 }
 
-/// Scans one quoting segment. Returns the index after the terminator, the
-/// quoting context at that point (or at the end of input), and whether the
-/// terminator was found.
-fn scan_segment(
-    chars: &[char],
-    mut index: usize,
-    terminator: Terminator,
-    state: &mut ScanState,
-) -> (usize, ShellContext, bool) {
-    let mut single = false;
-    let mut double = false;
-    let mut comment = false;
+/// Words after which another command (so possibly `case`) starts.
+fn keeps_command_position(word: &str) -> bool {
+    matches!(
+        word,
+        "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "time" | "coproc"
+    )
+}
 
-    loop {
-        if index >= chars.len() {
-            // An unclosed arithmetic expansion stays literal: shell quoting does
-            // not apply inside `$(( … ))`, so no substitution is safe there.
-            let context = if terminator == Terminator::Arithmetic {
-                ShellContext::Arithmetic
-            } else if comment {
-                ShellContext::Comment
-            } else if single {
-                ShellContext::Single
-            } else if double {
-                ShellContext::Double
-            } else {
-                ShellContext::Unquoted
-            };
-            return (index, context, terminator == Terminator::Eof);
-        }
-        let ch = chars[index];
+/// Commands with fresh quoting rules, from `index`. `body_pending`: a
+/// here-document was announced outside this construct and its body starts
+/// at a newline the shells do not agree on when it comes from in here.
+fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool) -> Scanned {
+    let mut pending: Vec<OpenHeredoc> = Vec::new();
+    // Whether the next character starts a word, and a command. Tracked rather
+    // than read from the previous character: a line continuation or a closed
+    // `$( … )` before `#` leaves it in the middle of a word.
+    let mut at_word_start = true;
+    let mut at_command = true;
+    let mut depth = 0usize;
 
-        if comment {
-            if ch == '\n' {
-                comment = false;
-            }
-            index += 1;
-            continue;
-        }
-        if single {
-            if ch == '\'' {
-                single = false;
-            }
-            index += 1;
-            continue;
-        }
-        if double {
-            match ch {
-                '\\' => {
-                    index += 2;
-                    continue;
-                }
-                '"' => {
-                    double = false;
-                    index += 1;
-                    continue;
-                }
-                // Command substitution and backticks are live inside double
-                // quotes and re-lex their contents with fresh quoting rules.
-                '$' if chars.get(index + 1) == Some(&'(') => {
-                    let (next, context, closed) = scan_dollar_paren(chars, index, state);
-                    if !closed {
-                        return (next, context, false);
-                    }
-                    index = next;
-                    continue;
-                }
-                '`' => {
-                    let (next, context, closed) = scan_backtick(chars, index, state);
-                    if !closed {
-                        return (next, context, false);
-                    }
-                    index = next;
-                    continue;
-                }
-                _ => {
-                    index += 1;
-                    continue;
-                }
-            }
-        }
-
-        // Unquoted text of this segment: check for its terminator first.
-        match terminator {
-            Terminator::Subshell if ch == ')' => return (index + 1, ShellContext::Unquoted, true),
-            Terminator::Arithmetic if ch == ')' && chars.get(index + 1) == Some(&')') => {
-                return (index + 2, ShellContext::Unquoted, true);
-            }
-            Terminator::Backtick if ch == '`' => return (index + 1, ShellContext::Unquoted, true),
-            _ => {}
-        }
-
+    while let Some(&ch) = chars.get(index) {
+        let next = chars.get(index + 1).copied();
+        let waiting = body_pending || !pending.is_empty();
+        let started_word = at_word_start;
+        at_word_start = is_word_boundary(ch);
         match ch {
-            '\\' => {
-                // A backslash escapes the next character, so a `<<` after one
-                // is not an operator.
+            '\\' if next == Some('\n') => {
+                at_word_start = started_word;
                 index += 2;
-                continue;
+            }
+            '\\' => {
+                at_command = false;
+                index += 2;
             }
             '\'' => {
-                single = true;
-                index += 1;
-                continue;
+                at_command = false;
+                index = scan_single(chars, index + 1)?;
             }
             '"' => {
-                double = true;
-                index += 1;
-                continue;
-            }
-            '#' if starts_comment(index.checked_sub(1).map(|i| chars[i])) => {
-                comment = true;
-                index += 1;
-                continue;
+                at_command = false;
+                index = scan_double(chars, index + 1, waiting)?;
             }
             '`' => {
-                let (next, context, closed) = scan_backtick(chars, index, state);
-                if !closed {
-                    return (next, context, false);
-                }
-                index = next;
-                continue;
+                at_command = false;
+                index = scan_backtick(chars, index + 1)?;
             }
-            '$' if chars.get(index + 1) == Some(&'(') => {
-                let (next, context, closed) = scan_dollar_paren(chars, index, state);
-                if !closed {
-                    return (next, context, false);
-                }
-                index = next;
-                continue;
+            '$' => {
+                at_command = false;
+                index = scan_dollar(chars, index, waiting)?;
             }
-            '(' if terminator == Terminator::Subshell => {
-                // A subshell `( … )` inside `$( … )` nests; scan it as
-                // another segment so its `)` does not close the outer one.
-                let (next, context, closed) =
-                    scan_segment(chars, index + 1, Terminator::Subshell, state);
-                if !closed {
-                    return (next, context, false);
-                }
-                index = next;
-                continue;
-            }
-            '(' if terminator == Terminator::Arithmetic => {
-                let (next, context, closed) =
-                    scan_segment(chars, index + 1, Terminator::Subshell, state);
-                if !closed {
-                    return (next, context, false);
-                }
-                index = next;
-                continue;
-            }
-            '<' if terminator != Terminator::Arithmetic
-                && chars.get(index + 1) == Some(&'<')
-                && chars.get(index + 2) != Some(&'<') =>
-            {
-                let operator = index + 2;
-                let strip_tabs = chars.get(operator) == Some(&'-');
-                let start = if strip_tabs { operator + 1 } else { operator };
-
-                let Some((delimiter, quoted, after_delimiter)) =
-                    parse_heredoc_delimiter(chars, start)
-                else {
-                    index += 2;
-                    continue;
-                };
-
-                let line_rest: String = chars[after_delimiter..]
+            '#' if started_word => {
+                // The newline is left for the arm below: it may start a body.
+                index = chars[index..]
                     .iter()
-                    .take_while(|c| **c != '\n')
-                    .collect();
-                let multiple = line_rest.contains("<<");
-
-                let Some(line_break) = chars[after_delimiter..].iter().position(|c| *c == '\n')
-                else {
-                    // The body has not started: the cursor is still on the
-                    // command line, where normal quoting rules apply.
-                    index += 1;
-                    continue;
-                };
-                let body_start = after_delimiter + line_break + 1;
-
-                match heredoc_body_end(chars, body_start, &delimiter, strip_tabs) {
-                    Some(after_body) => {
-                        index = after_body;
-                        continue;
-                    }
-                    None => {
-                        state.open_heredoc = Some(OpenHeredoc {
-                            delimiter,
-                            quoted: quoted && !multiple,
-                            strip_tabs,
-                        });
-                        return (chars.len(), ShellContext::Unquoted, false);
-                    }
+                    .position(|ch| *ch == '\n')
+                    .map(|line_end| index + line_end)
+                    .ok_or(ShellContext::Comment)?;
+                at_word_start = true;
+            }
+            '\n' => {
+                at_command = true;
+                index += 1;
+                if body_pending {
+                    return Err(ShellContext::Unsafe.into());
                 }
+                for heredoc in pending.drain(..) {
+                    index = scan_heredoc_body(chars, index, heredoc)?;
+                }
+            }
+            '<' if next == Some('<') && chars.get(index + 2) == Some(&'<') => {
+                at_command = false;
+                index += 3;
+            }
+            '<' if next == Some('<') => {
+                at_command = false;
+                let strip_tabs = chars.get(index + 2) == Some(&'-');
+                let start = index + 2 + usize::from(strip_tabs);
+                let (delimiter, quoted, after) = scan_heredoc_delimiter(chars, start)?;
+                pending.push(OpenHeredoc {
+                    delimiter,
+                    quoted,
+                    strip_tabs,
+                });
+                index = after;
+            }
+            '(' if next == Some('(') && started_word => {
+                at_command = true;
+                at_word_start = true;
+                index = scan_arithmetic(chars, index + 2, waiting)?;
+            }
+            '(' => {
+                at_command = true;
+                depth += 1;
+                index += 1;
+            }
+            ')' if end == CodeEnd::Paren && depth == 0 => {
+                // A body announced here but never started: shells differ.
+                if !pending.is_empty() {
+                    return Err(ShellContext::Unsafe.into());
+                }
+                return Ok(index + 1);
+            }
+            ')' => {
+                at_command = true;
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            ';' | '|' | '&' => {
+                at_command = true;
+                index += 1;
+            }
+            ' ' | '\t' | '<' | '>' => index += 1,
+            // bash takes some other whitespace for a blank, others do not.
+            _ if ch.is_whitespace() || ch.is_control() => {
+                return Err(ShellContext::Unsafe.into());
+            }
+            _ if started_word => {
+                let word: String = chars[index..]
+                    .iter()
+                    .take_while(|ch| {
+                        !is_word_boundary(**ch) && !matches!(ch, '\\' | '\'' | '"' | '`' | '$')
+                    })
+                    .collect();
+                // The `)` of a `case` pattern does not close `$( … )`.
+                if word == "case" && at_command && end == CodeEnd::Paren {
+                    return Err(ShellContext::Unsafe.into());
+                }
+                at_command = at_command && keeps_command_position(&word);
+                index += word.chars().count();
             }
             _ => index += 1,
         }
     }
+    Err(ShellContext::Unquoted.into())
 }
 
-/// `$( … )` or `$(( … ))` starting at `index` (the `$`).
-fn scan_dollar_paren(
-    chars: &[char],
-    index: usize,
-    state: &mut ScanState,
-) -> (usize, ShellContext, bool) {
-    if chars.get(index + 2) == Some(&'(') {
-        scan_segment(chars, index + 3, Terminator::Arithmetic, state)
-    } else {
-        scan_segment(chars, index + 2, Terminator::Subshell, state)
+/// The rest of `'…'`.
+fn scan_single(chars: &[char], start: usize) -> Scanned {
+    chars
+        .get(start..)
+        .and_then(|rest| rest.iter().position(|ch| *ch == '\''))
+        .map(|end| start + end + 1)
+        .ok_or_else(|| ShellContext::Single.into())
+}
+
+/// The rest of `"…"`. Command substitution and backticks are live inside and
+/// re-lex their contents with fresh quoting rules.
+fn scan_double(chars: &[char], mut index: usize, body_pending: bool) -> Scanned {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => index += 2,
+            '"' => return Ok(index + 1),
+            '`' => index = scan_backtick(chars, index + 1)?,
+            '$' => index = scan_dollar_in_quotes(chars, index, body_pending)?,
+            _ => index += 1,
+        }
+    }
+    Err(ShellContext::Double.into())
+}
+
+/// The rest of a backtick run: up to the next backtick that is not escaped,
+/// whatever quotes are in between.
+fn scan_backtick(chars: &[char], mut index: usize) -> Scanned {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => index += 2,
+            '`' => return Ok(index + 1),
+            _ => index += 1,
+        }
+    }
+    Err(ShellContext::Backtick.into())
+}
+
+/// An unquoted `$` at `index` and what it introduces.
+fn scan_dollar(chars: &[char], index: usize, body_pending: bool) -> Scanned {
+    match chars.get(index + 1) {
+        // `$'…'`: backslash escapes in bash, a plain `'…'` elsewhere. Only
+        // the same thing to both when it is closed and has no backslash.
+        Some('\'') => {
+            let end = scan_single(chars, index + 2).map_err(|_| ShellContext::Unsafe)?;
+            if chars[index..end].contains(&'\\') {
+                return Err(ShellContext::Unsafe.into());
+            }
+            Ok(end)
+        }
+        Some('{') => scan_braces(chars, index + 2, body_pending),
+        _ => scan_dollar_in_quotes(chars, index, body_pending),
     }
 }
 
-/// A backtick run starting at `index`. An unclosed run reports
-/// [`ShellContext::Backtick`]: nothing inside it is safe to substitute.
-fn scan_backtick(
+/// A `$` at `index` inside double quotes or a here-document body.
+fn scan_dollar_in_quotes(chars: &[char], index: usize, body_pending: bool) -> Scanned {
+    match (chars.get(index + 1), chars.get(index + 2)) {
+        (Some('('), Some('(')) => scan_arithmetic(chars, index + 3, body_pending),
+        (Some('('), _) => scan_code(chars, index + 2, CodeEnd::Paren, body_pending),
+        (Some('{'), _) => scan_quoted_braces(chars, index + 2),
+        // bash's old spelling of `$(( … ))`, plain text elsewhere.
+        (Some('['), _) => Err(ShellContext::Unsafe.into()),
+        // `$$` is complete: the second one introduces nothing.
+        (Some('$'), _) => Ok(index + 2),
+        _ => Ok(index + 1),
+    }
+}
+
+/// The rest of `$(( … ))`, or of `((`, by its parentheses. `$((` may also be a
+/// command substitution that starts with a subshell; the same parenthesis
+/// closes it, so the end is right for both readings.
+///
+/// Nothing inside takes a value, not even in a nested `$( … )`: bash evaluates
+/// what the operands expand to, so a value of `a[$(id)]` runs however it was
+/// quoted.
+fn scan_arithmetic(chars: &[char], mut index: usize, body_pending: bool) -> Scanned {
+    let open = |_: ShellScan| ShellScan::from(ShellContext::Arithmetic);
+    let mut depth = 2;
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => index += 2,
+            '(' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+            '"' => index = scan_double(chars, index + 1, body_pending).map_err(open)?,
+            '`' => index = scan_backtick(chars, index + 1).map_err(open)?,
+            '$' => index = scan_dollar(chars, index, body_pending).map_err(open)?,
+            // The two readings differ from here: a quote or a comment only
+            // counts in one of them, and a newline may start a body.
+            '\'' | '\n' => return Err(ShellContext::Unsafe.into()),
+            '#' if chars[..index]
+                .last()
+                .is_none_or(|before| is_word_boundary(*before)) =>
+            {
+                return Err(ShellContext::Unsafe.into());
+            }
+            _ => index += 1,
+        }
+    }
+    Err(ShellContext::Arithmetic.into())
+}
+
+/// The rest of an unquoted `${ … }`, whose quotes work as usual.
+fn scan_braces(chars: &[char], start: usize, body_pending: bool) -> Scanned {
+    let takes_value = has_word_operator(&chars[start.min(chars.len())..]);
+    let open = |scan: ShellScan| {
+        if takes_value {
+            scan
+        } else {
+            ShellContext::Unsafe.into()
+        }
+    };
+    let mut index = start;
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => index += 2,
+            '}' => return Ok(index + 1),
+            '\'' => index = scan_single(chars, index + 1).map_err(open)?,
+            '"' => index = scan_double(chars, index + 1, body_pending).map_err(open)?,
+            '`' => index = scan_backtick(chars, index + 1).map_err(open)?,
+            '$' => index = scan_dollar(chars, index, body_pending).map_err(open)?,
+            '\n' if body_pending => return Err(ShellContext::Unsafe.into()),
+            _ => index += 1,
+        }
+    }
+    Err(open(ShellContext::Unquoted.into()))
+}
+
+/// Whether `${` is followed by a plain name and an operator that takes a word
+/// (`:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`). Elsewhere (a subscript, an
+/// offset) bash evaluates the text as arithmetic.
+fn has_word_operator(chars: &[char]) -> bool {
+    let name = chars
+        .iter()
+        .take_while(|ch| **ch == '_' || ch.is_ascii_alphanumeric())
+        .count();
+    let rest = &chars[name..];
+    let rest = rest.strip_prefix(&[':']).unwrap_or(rest);
+    name > 0 && matches!(rest.first(), Some('-' | '=' | '?' | '+'))
+}
+
+/// The rest of a `${ … }` inside double quotes or a here-document body. Shells
+/// disagree on what quotes mean in it, so no value goes in, and the text is
+/// followed past it only where they agree.
+fn scan_quoted_braces(chars: &[char], mut index: usize) -> Scanned {
+    let unsafe_here = |_: ShellScan| ShellScan::from(ShellContext::Unsafe);
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => index += 2,
+            '}' => return Ok(index + 1),
+            '\'' | '"' | '\n' => return Err(ShellContext::Unsafe.into()),
+            '`' => index = scan_backtick(chars, index + 1).map_err(unsafe_here)?,
+            '$' => index = scan_dollar_in_quotes(chars, index, true).map_err(unsafe_here)?,
+            _ => index += 1,
+        }
+    }
+    Err(ShellContext::Unsafe.into())
+}
+
+/// The delimiter word after `<<`: any mix of plain, quoted and escaped parts
+/// (`E'O'F`, `\EOF`). Quoting any part of it makes the body literal.
+fn scan_heredoc_delimiter(
     chars: &[char],
-    index: usize,
-    state: &mut ScanState,
-) -> (usize, ShellContext, bool) {
-    let (next, context, closed) = scan_segment(chars, index + 1, Terminator::Backtick, state);
-    if closed {
-        (next, context, true)
-    } else {
-        (next, ShellContext::Backtick, false)
+    start: usize,
+) -> Result<(String, bool, usize), ShellScan> {
+    let unsafe_here = || ShellScan::from(ShellContext::Unsafe);
+    let mut index = start;
+    while matches!(chars.get(index), Some(' ' | '\t')) {
+        index += 1;
+    }
+    let word_start = index;
+    let mut delimiter = String::new();
+    let mut quoted = false;
+    // A word that touches the end of the text would go on with the value.
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\\' => {
+                quoted = true;
+                match chars.get(index + 1) {
+                    Some(escaped) if *escaped != '\n' => delimiter.push(*escaped),
+                    _ => return Err(unsafe_here()),
+                }
+                index += 2;
+            }
+            '\'' | '"' => {
+                quoted = true;
+                let rest = &chars[index + 1..];
+                let length = rest
+                    .iter()
+                    .position(|other| *other == ch)
+                    .ok_or_else(unsafe_here)?;
+                let part = &rest[..length];
+                // Expansions and escapes in `"…"`, or a line break in either:
+                // not worth following for a delimiter.
+                if part.iter().any(|ch| matches!(ch, '\\' | '$' | '`' | '\n')) {
+                    return Err(unsafe_here());
+                }
+                delimiter.extend(part);
+                index += length + 2;
+            }
+            '$' | '`' => return Err(unsafe_here()),
+            _ if is_word_boundary(ch) => {
+                if index == word_start {
+                    return Err(unsafe_here());
+                }
+                return Ok((delimiter, quoted, index));
+            }
+            _ => {
+                delimiter.push(ch);
+                index += 1;
+            }
+        }
+    }
+    Err(unsafe_here())
+}
+
+/// The body of `heredoc` from `start`: the index just past its closing line.
+fn scan_heredoc_body(chars: &[char], start: usize, heredoc: OpenHeredoc) -> Scanned {
+    let mut index = start;
+    // An unquoted body joins a line that ends in a backslash with the next
+    // one; whether that hides the delimiter depends on the shell.
+    let mut joined: Option<String> = None;
+    loop {
+        let line_end = chars[index..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map(|offset| index + offset);
+        let line: String = chars[index..line_end.unwrap_or(chars.len())]
+            .iter()
+            .collect();
+        let stripped = heredoc.strip(&line);
+        let closes = stripped == heredoc.delimiter;
+        if joined.as_ref().is_some_and(|earlier| {
+            closes || format!("{}{stripped}", heredoc.strip(earlier)) == heredoc.delimiter
+        }) {
+            return Err(ShellContext::Unsafe.into());
+        }
+        // bash also takes `EOF)` for the end inside `$( … )`.
+        if !closes && heredoc.ended_by(&line) {
+            return Err(ShellContext::Unsafe.into());
+        }
+        let Some(line_end) = line_end else {
+            // The last line may still go on with the value, unless it is empty
+            // text; `heredoc_can_hold` checks what it becomes.
+            break;
+        };
+        if closes {
+            return Ok(line_end + 1);
+        }
+        if !heredoc.quoted && trailing_backslash_run(&line) % 2 == 1 {
+            joined
+                .get_or_insert_default()
+                .push_str(&line[..line.len() - 1]);
+        } else {
+            joined = None;
+        }
+        index = line_end + 1;
+    }
+    if !heredoc.quoted {
+        // Expansions are live in the body: inside one, neither the body's
+        // escaping nor ordinary quoting is enough on its own.
+        let unsafe_here = |_: ShellScan| ShellScan::from(ShellContext::Unsafe);
+        let mut index = start;
+        while let Some(&ch) = chars.get(index) {
+            match ch {
+                '\\' => index += 2,
+                '`' => index = scan_backtick(chars, index + 1).map_err(unsafe_here)?,
+                '$' => index = scan_dollar_in_quotes(chars, index, true).map_err(unsafe_here)?,
+                _ => index += 1,
+            }
+        }
+    }
+    Err(ShellScan {
+        context: ShellContext::Unquoted,
+        open_heredoc: Some(heredoc),
+    })
+}
+
+impl OpenHeredoc {
+    fn strip<'line>(&self, line: &'line str) -> &'line str {
+        if self.strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        }
+    }
+
+    /// Whether a shell may take `line` for the closing one.
+    fn ended_by(&self, line: &str) -> bool {
+        self.strip(line)
+            .strip_prefix(self.delimiter.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(')'))
     }
 }
 
@@ -513,90 +782,6 @@ fn scan_backtick(
 #[cfg(test)]
 fn open_heredoc(text: &str) -> Option<OpenHeredoc> {
     scan_shell(text).open_heredoc
-}
-
-/// Read a here-document delimiter, honouring a quoted form and backslash
-/// escapes. Returns the delimiter, whether it was quoted, and where it ended.
-fn parse_heredoc_delimiter(chars: &[char], start: usize) -> Option<(String, bool, usize)> {
-    let mut index = start;
-    while matches!(chars.get(index), Some(c) if c.is_whitespace()) {
-        index += 1;
-    }
-
-    let mut delimiter = String::new();
-    let mut quoted = false;
-
-    match chars.get(index) {
-        Some('\'') | Some('"') => {
-            let quote = chars[index];
-            quoted = true;
-            index += 1;
-            while let Some(&ch) = chars.get(index) {
-                index += 1;
-                if ch == quote {
-                    break;
-                }
-                delimiter.push(ch);
-            }
-        }
-        Some(_) => {
-            while let Some(&ch) = chars.get(index) {
-                if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
-                    break;
-                }
-                index += 1;
-                if ch == '\\' {
-                    if let Some(&escaped) = chars.get(index) {
-                        delimiter.push(escaped);
-                        index += 1;
-                    }
-                    continue;
-                }
-                delimiter.push(ch);
-            }
-        }
-        None => return None,
-    }
-
-    if delimiter.is_empty() {
-        return None;
-    }
-    Some((delimiter, quoted, index))
-}
-
-/// Where the here-document body ends, if it does: the index just past the line
-/// that holds nothing but the delimiter.
-fn heredoc_body_end(
-    chars: &[char],
-    body_start: usize,
-    delimiter: &str,
-    strip_tabs: bool,
-) -> Option<usize> {
-    let mut index = body_start;
-
-    while index <= chars.len() {
-        let line_end = chars[index..]
-            .iter()
-            .position(|c| *c == '\n')
-            .map(|offset| index + offset)
-            .unwrap_or(chars.len());
-        let line: String = chars[index..line_end].iter().collect();
-        let candidate = if strip_tabs {
-            line.trim_start_matches('\t')
-        } else {
-            line.as_str()
-        };
-
-        if candidate == delimiter {
-            return Some((line_end + 1).min(chars.len()));
-        }
-        if line_end >= chars.len() {
-            return None;
-        }
-        index = line_end + 1;
-    }
-
-    None
 }
 
 /// Escape `value` for a here-document body: a backslash escapes `\`, `$` and a
@@ -622,14 +807,7 @@ fn heredoc_escape(value: &str, quoted_delimiter: bool) -> String {
 /// A value containing a line equal to the delimiter would end the here-document
 /// and turn the rest of it into commands, and no escaping prevents that.
 fn heredoc_can_hold(heredoc: &OpenHeredoc, value: &str) -> bool {
-    !value.lines().any(|line| {
-        let line = if heredoc.strip_tabs {
-            line.trim_start_matches('\t')
-        } else {
-            line
-        };
-        line == heredoc.delimiter
-    })
+    !value.split('\n').any(|line| heredoc.ended_by(line))
 }
 
 /// The quoting context `text` ends in. Test-only: expansion uses [`scan_shell`]
@@ -649,11 +827,11 @@ fn escape_for_context(value: &str, context: ShellContext) -> String {
         // close the author's run early.
         ShellContext::Single => value.replace('\'', "'\\''"),
         // Never reached: `expand` emits the placeholder literally when it sits
-        // inside a comment, backticks or arithmetic instead of substituting a
-        // value there.
-        ShellContext::Comment | ShellContext::Backtick | ShellContext::Arithmetic => {
-            value.to_string()
-        }
+        // inside one of these instead of substituting a value there.
+        ShellContext::Comment
+        | ShellContext::Backtick
+        | ShellContext::Arithmetic
+        | ShellContext::Unsafe => shell_quote(value),
     }
 }
 
@@ -1258,13 +1436,12 @@ mod tests {
     }
 
     #[test]
-    fn two_heredocs_on_one_line_are_treated_as_expanding() {
-        // Bodies arrive in order and this scan does not pair them with their
-        // operators, so it takes the safe direction: escape.
+    fn two_heredocs_on_one_line_pair_with_their_bodies_in_order() {
         let ctx = PlaceholderContext::new("", Some(&"$(x)".to_string()));
-        let expanded = expand_placeholders_shell("cat <<'A' <<B\n{{clipboard}}\n", &ctx);
+        let expanded =
+            expand_placeholders_shell("cat <<'A' <<B\n{{clipboard}}\nA\n{{clipboard}}\nB\n", &ctx);
 
-        assert!(expanded.contains("\\$(x)"), "got {expanded}");
+        assert_eq!(expanded, "cat <<'A' <<B\n$(x)\nA\n\\$(x)\nB\n");
     }
 
     #[test]
@@ -1356,6 +1533,112 @@ mod tests {
                 !marker.exists(),
                 "value executed from {template}: {expanded}"
             );
+        }
+    }
+
+    /// Constructs where a value used to be escaped for the wrong context, each
+    /// with a value that ran a command. The shell must not run it, whether the
+    /// value goes in or the placeholder stays literal.
+    #[test]
+    fn values_do_not_execute_in_any_shell_construct() {
+        const SUBSTITUTION: &str = "$(echo PWNED >&2)";
+        let cases = [
+            ("cat <<EOF\n\\{{clipboard}}\nEOF\n", SUBSTITUTION),
+            ("cat <<A; cat <<B\nx\nA\n{{clipboard}}\nB\n", SUBSTITUTION),
+            ("cat <<A; echo \"x\ny\nA\n{{clipboard}}\"\n", SUBSTITUTION),
+            (
+                "cat <<'E'OF\n{{clipboard}}\nEOF\n",
+                "a\nEOF\necho PWNED >&2",
+            ),
+            (
+                "cat <<E'O'F\n{{clipboard}}\nEOF\n",
+                "a\nEOF\necho PWNED >&2",
+            ),
+            (
+                "cat <<\\EOF\n{{clipboard}}\nEOF\n",
+                "a\nEOF\necho PWNED >&2",
+            ),
+            (
+                "cat <<EOF\n$(echo {{clipboard}})\nEOF\n",
+                "; echo PWNED >&2",
+            ),
+            ("cat <<EOF\nEO\\\n{{clipboard}}\nEOF\n", "F\necho PWNED >&2"),
+            (
+                "echo \"$(cat <<EOF\n{{clipboard}}\nEOF\n)\"",
+                "EOF)\"; echo PWNED >&2; echo \"$(",
+            ),
+            ("echo \"${zz:-\"{{clipboard}}\"}\"", SUBSTITUTION),
+            ("echo \"${{clipboard}}\"", "(echo PWNED >&2)"),
+            ("echo ${{clipboard}}", "a\\'; echo PWNED >&2 #"),
+            ("echo $'x{{clipboard}}'", "\\'; echo PWNED >&2 #"),
+            (
+                "echo \"$(case a in a) echo {{clipboard}} ;; esac)\"",
+                "x; echo PWNED >&2",
+            ),
+            ("echo $(( (1 + {{clipboard}}) ))", "a[$(echo PWNED >&2)]"),
+            ("echo $(( $(echo {{clipboard}}) ))", "a[$(echo PWNED >&2)]"),
+            ("[[ {{clipboard}} -eq 1 ]]", "a[$(echo PWNED >&2)]"),
+            ("a[{{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
+            ("a\\\n#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
+            ("echo $(true)#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
+        ];
+        for (template, value) in cases {
+            let ctx = PlaceholderContext::new("", Some(&value.to_string()));
+            let expanded = expand_placeholders_shell(template, &ctx);
+            for shell in ["sh", "bash", "dash"] {
+                let Ok(output) = std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(&expanded)
+                    .output()
+                else {
+                    continue;
+                };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !stderr.lines().any(|line| line == "PWNED"),
+                    "{shell} ran the value in {template:?}: {expanded:?}"
+                );
+            }
+        }
+    }
+
+    /// Being careful must not cost the ordinary templates their values.
+    #[test]
+    fn values_still_reach_ordinary_shell_constructs() {
+        let ctx = PlaceholderContext::new("a b", None);
+        for (template, expected) in [
+            (
+                "cd ${HOME:-/} && echo {{query}}",
+                "cd ${HOME:-/} && echo 'a b'",
+            ),
+            ("echo \"${HOME} {{query}}\"", "echo \"${HOME} a b\""),
+            (
+                "q={{query}}; echo ${q:+-- \"$q\"} {{query}}",
+                "q='a b'; echo ${q:+-- \"$q\"} 'a b'",
+            ),
+            ("echo ${x:-{{query}}}", "echo ${x:-'a b'}"),
+            (
+                "echo $((1 + 2)) \"$(id -u)\" {{query}}",
+                "echo $((1 + 2)) \"$(id -u)\" 'a b'",
+            ),
+            (
+                "case x in x) echo {{query}} ;; esac",
+                "case x in x) echo 'a b' ;; esac",
+            ),
+            ("echo $(grep case {{query}})", "echo $(grep case 'a b')"),
+            ("(cd /; echo {{query}}) | cat", "(cd /; echo 'a b') | cat"),
+            (
+                "[[ {{query}} == a* ]] && echo $$ {{query}}",
+                "[[ 'a b' == a* ]] && echo $$ 'a b'",
+            ),
+            ("echo \"cost: ${{query}}\"", "echo \"cost: \\$a b\""),
+            (
+                "cat <<EOF | grep {{query}}\n${HOME} {{query}}\nEOF\n",
+                "cat <<EOF | grep 'a b'\n${HOME} a b\nEOF\n",
+            ),
+            ("echo $'x' {{query}}", "echo $'x' 'a b'"),
+        ] {
+            assert_eq!(expand_placeholders_shell(template, &ctx), expected);
         }
     }
 

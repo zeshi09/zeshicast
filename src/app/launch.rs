@@ -338,15 +338,20 @@ impl Zeshicast {
                 Outcome::Ok("Clipboard history cleared".to_string())
             }
             SecondaryActionKind::RunInTerminal => {
-                // The terminal runs the action's text through a login shell, so
-                // it is gated exactly like a command: capabilities from the
-                // action, Shell risk, and the decision returned upward instead
-                // of spawning directly (P1.1).
+                // A terminal launch is gated exactly like a command:
+                // capabilities from the action, Shell risk, and the decision
+                // returned upward instead of spawning directly (P1.1).
                 let pref = self
                     .get_preferences()
                     .get("default_terminal")
                     .map(String::as_str);
-                let command = terminal_command_for(action, pref);
+                // The panel does not offer it for other kinds; do not rely
+                // on that here.
+                let Some(command) = terminal_command_for(action, pref) else {
+                    return Ok(SecondaryOutcome::Ran(Outcome::Denied(
+                        "This item cannot run in a terminal".to_string(),
+                    )));
+                };
                 let ticket = ExecutionTicket {
                     policy: if confirmed {
                         ExecutionPolicy::confirmed()
@@ -478,17 +483,19 @@ impl Zeshicast {
             .collect();
         let request = match &form.command {
             ActionFormCommand::Shell(command) => ExecutionRequest::Shell {
-                command: ShellCommand::with_env(expand_placeholders_shell(command, &context), env),
+                command: ShellCommand::with_env(expand_placeholders_shell(command, &context), env)
+                    .with_template(command),
             },
-            ActionFormCommand::Argv { program, args } => {
-                ExecutionRequest::Command(ProcessCommand::with_env(
+            ActionFormCommand::Argv { program, args } => ExecutionRequest::Command(
+                ProcessCommand::with_env(
                     expand_placeholders(program, &context),
                     args.iter()
                         .map(|arg| expand_placeholders(arg, &context))
                         .collect(),
                     env,
-                ))
-            }
+                )
+                .with_template(form.command.display()),
+            ),
         };
         Ok((request, ticket))
     }
@@ -576,24 +583,40 @@ fn offers_run_in_terminal(action: &Action) -> bool {
         action.category.as_str(),
         "App" | "Script" | "Command" | "System"
     ) && !action.runs_in_terminal
+        && terminal_inner_command(action).is_some()
 }
 
-/// The terminal launch for "Run in Terminal". An action that is already an argv
-/// is handed to the terminal as that argv; only one that is genuinely a shell
-/// line (a script, a `Shell` action) goes through `sh -c`, as one argument.
-fn terminal_command_for(action: &Action, preferred: Option<&str>) -> ProcessCommand {
+/// What "Run in Terminal" runs: a command's argv as it is, or a shell line as
+/// one `sh -c` argument with its environment. `None` for every other kind:
+/// a URL, path or copied text is not a command, and a form's arguments are not
+/// filled in yet.
+fn terminal_inner_command(action: &Action) -> Option<ProcessCommand> {
+    let shell = |command: &ShellCommand| {
+        ProcessCommand::with_env(
+            "sh",
+            vec!["-c".to_string(), command.command.clone()],
+            command.env.clone(),
+        )
+        .with_template(format!("sh -c {}", command.audit_text()))
+    };
+    match &action.kind {
+        ActionKind::Command(command) => Some(command.clone()),
+        ActionKind::Shell(command) => Some(shell(command)),
+        ActionKind::JsonCommand(json) => Some(shell(&json.command)),
+        _ => None,
+    }
+}
+
+/// The terminal launch for "Run in Terminal", if the action has one.
+fn terminal_command_for(action: &Action, preferred: Option<&str>) -> Option<ProcessCommand> {
     let terminal = crate::services::terminal::detect_terminal(preferred)
         .or_else(|| preferred.map(ToString::to_string))
         .unwrap_or_else(|| "xterm".to_string());
     terminal_command_with(action, &terminal)
 }
 
-fn terminal_command_with(action: &Action, terminal: &str) -> ProcessCommand {
-    let inner = match &action.kind {
-        ActionKind::Command(command) => command.clone(),
-        _ => ProcessCommand::new("sh", vec!["-c".to_string(), action.value()]),
-    };
-    inner.in_terminal(terminal, true)
+fn terminal_command_with(action: &Action, terminal: &str) -> Option<ProcessCommand> {
+    Some(terminal_inner_command(action)?.in_terminal(terminal, true))
 }
 
 #[cfg(test)]
@@ -613,7 +636,7 @@ mod terminal_tests {
     fn an_argv_action_reaches_the_terminal_as_argv() {
         let command = ProcessCommand::new("/opt/my tools/run", vec!["x;reboot.sh".to_string()]);
         let action = Action::new("Command", "c", ActionKind::Command(command), 0);
-        let wrapped = terminal_command_with(&action, "foot");
+        let wrapped = terminal_command_with(&action, "foot").unwrap();
         assert_eq!(wrapped.program, "foot");
         assert_eq!(
             wrapped.args,
@@ -629,10 +652,79 @@ mod terminal_tests {
             ActionKind::Shell(ShellCommand::new("echo hi; rm -rf /tmp/x")),
             0,
         );
-        let wrapped = terminal_command_with(&action, "foot");
+        let wrapped = terminal_command_with(&action, "foot").unwrap();
         assert_eq!(
             wrapped.args,
             vec!["--hold", "-e", "sh", "-c", "echo hi; rm -rf /tmp/x"]
         );
+    }
+
+    fn env() -> HashMap<String, String> {
+        HashMap::from([("TOKEN".to_string(), "t".to_string())])
+    }
+
+    #[test]
+    fn a_command_keeps_its_env_in_a_terminal() {
+        let shell = ShellCommand::with_env("deploy", env());
+        let json = crate::action::JsonCommandAction {
+            category: "Command".to_string(),
+            command: shell.clone(),
+            capabilities: Vec::new(),
+            score: 0,
+            origin: None,
+        };
+        let argv = ProcessCommand::with_env("deploy", vec![], env());
+        for kind in [
+            ActionKind::Command(argv),
+            ActionKind::Shell(shell),
+            ActionKind::JsonCommand(json),
+        ] {
+            let action = Action::new("Command", "c", kind, 0);
+            assert!(offers_run_in_terminal(&action));
+            let wrapped = terminal_command_with(&action, "foot").unwrap();
+            assert_eq!(wrapped.env, env());
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_command_never_reaches_a_shell() {
+        let form = crate::action::ActionForm {
+            name: "f".to_string(),
+            fields: Vec::new(),
+            command: ActionFormCommand::Argv {
+                program: "/scripts/x;reboot.sh".to_string(),
+                args: Vec::new(),
+            },
+            env: HashMap::new(),
+            preferences: HashMap::new(),
+            current_args: HashMap::new(),
+            partial_query: String::new(),
+            capabilities: crate::action::CapabilitySet::trusted(),
+            risk: ActionRisk::Shell,
+        };
+        for kind in [
+            ActionKind::Form(form),
+            ActionKind::OpenUrl("https://example.com/$(reboot)".to_string()),
+            ActionKind::OpenPath("/tmp/x;reboot".into()),
+            ActionKind::Copy("reboot".to_string()),
+            ActionKind::None,
+        ] {
+            let action = Action::new("Command", "reboot", kind, 0);
+            assert!(!offers_run_in_terminal(&action), "{:?}", action.kind);
+            assert!(terminal_command_with(&action, "foot").is_none());
+
+            // Asked for anyway, the confirmed run is refused too.
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+            let _ = crate::action::take_exec_count();
+            let decision = app
+                .run_secondary_action_confirmed(&action, SecondaryActionKind::RunInTerminal)
+                .unwrap();
+            assert!(
+                matches!(decision, ExecutionDecision::Denied(_)),
+                "{decision:?}"
+            );
+            assert_eq!(crate::action::take_exec_count(), 0);
+        }
     }
 }

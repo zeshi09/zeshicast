@@ -1050,7 +1050,7 @@ fn a_usage_identity_needing_the_key_is_derived_on_the_worker() {
     usage_record_event_in_background_with(
         &dir,
         usage_event("Clipboard", "secret", None),
-        move |_| {
+        move |_, _| {
             let _ = looked_up_tx.send(std::thread::current().id());
             Some(found)
         },

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Result, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 
 use super::crypto::Cipher;
 
@@ -285,12 +285,17 @@ fn migrate_9_to_10(conn: &Connection) -> Result<()> {
 }
 
 fn meta_get(conn: &Connection, key: &str) -> Option<Vec<u8>> {
+    meta_read(conn, key).ok().flatten()
+}
+
+/// [`meta_get`] that tells "not there" from "could not be read".
+fn meta_read(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
     conn.query_row(
         "SELECT value FROM meta WHERE key = ?1",
         params![key],
         |row| row.get(0),
     )
-    .ok()
+    .optional()
 }
 
 fn meta_set(conn: &Connection, key: &str, value: &[u8]) -> Result<()> {
@@ -385,20 +390,18 @@ fn open_keyed(config_dir: &Path) -> Result<(Connection, Arc<Cipher>)> {
 }
 
 fn keyed_cipher(conn: &mut Connection, config_dir: &Path) -> Result<Arc<Cipher>> {
-    let stored_store = meta_get(conn, "key_store")
+    // An error must not pass for "no key was set up yet": that would create a
+    // second key over encrypted rows.
+    let stored_check = meta_read(conn, "key_check")?;
+    let stored_store = meta_read(conn, "key_store")?
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|label| super::db_key::KeyStore::from_label(label.trim()));
     let conn_ref: &Connection = conn;
-    super::db_key::cipher_for(
-        config_dir,
-        meta_get(conn_ref, "key_check"),
-        stored_store,
-        |check, store| {
-            meta_set(conn_ref, "key_check", check)
-                .and_then(|()| meta_set(conn_ref, "key_store", store.label().as_bytes()))
-                .map_err(std::io::Error::other)
-        },
-    )
+    super::db_key::cipher_for(config_dir, stored_check, stored_store, |check, store| {
+        meta_set(conn_ref, "key_check", check)
+            .and_then(|()| meta_set(conn_ref, "key_store", store.label().as_bytes()))
+            .map_err(std::io::Error::other)
+    })
     .map_err(key_error)
 }
 
@@ -1076,7 +1079,7 @@ pub(crate) fn usage_record_event_in_background(config_dir: &Path, event: UsageEv
 fn usage_record_event_in_background_with(
     config_dir: &Path,
     event: UsageEvent,
-    find_cipher: impl FnOnce(&Path) -> Option<Arc<Cipher>> + Send + 'static,
+    find_cipher: impl FnOnce(&Path, Option<Vec<u8>>) -> Option<Arc<Cipher>> + Send + 'static,
 ) -> Result<()> {
     let job = usage_event_job(event, find_cipher);
     submit(config_dir, "record the recent action", move |store| {
@@ -1086,20 +1089,21 @@ fn usage_record_event_in_background_with(
 
 fn usage_event_job(
     event: UsageEvent,
-    find_cipher: impl FnOnce(&Path) -> Option<Arc<Cipher>> + Send + 'static,
+    find_cipher: impl FnOnce(&Path, Option<Vec<u8>>) -> Option<Arc<Cipher>> + Send + 'static,
 ) -> impl FnOnce(&mut Store) -> Result<String> + Send + 'static {
     move |store: &mut Store| {
         let identity = match event.identity {
             Some(identity) => identity,
             None => {
                 // Never mints a key: a usage row alone is no reason to (R1.7).
-                let cipher = usage_cipher(&store.config_dir).or_else(|| {
-                    let found = find_cipher(&store.config_dir);
-                    if let Some(cipher) = &found {
+                let mut cipher = usage_cipher(&store.config_dir);
+                if cipher.is_none() {
+                    let check = meta_read(store.connection()?, "key_check")?;
+                    cipher = find_cipher(&store.config_dir, check);
+                    if let Some(cipher) = &cipher {
                         publish_usage_cipher(&store.config_dir, cipher);
                     }
-                    found
-                });
+                }
                 super::crypto::usage_identity(&event.category, &event.value, cipher.as_deref())
                     .unwrap_or(event.fallback)
             }

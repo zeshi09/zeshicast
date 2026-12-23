@@ -15,7 +15,9 @@ use crate::action::{
 };
 use crate::config::{normalize_alias, toml_value_string};
 use crate::extensions::{ExtensionManifest, ExtensionOrigin};
-use crate::placeholders::{PlaceholderContext, expand_placeholders, expand_placeholders_shell};
+use crate::placeholders::{
+    PlaceholderContext, expand_placeholders, expand_placeholders_shell, reads_clipboard,
+};
 use crate::search::fuzzy_score;
 use crate::search::named_values::tagged_subtitle;
 
@@ -53,6 +55,15 @@ impl CommandEntry {
             self.tags.join(" "),
             self.keyword.as_deref().unwrap_or_default()
         )
+    }
+
+    /// Whether any part of the command inserts the clipboard.
+    pub(crate) fn reads_clipboard(&self) -> bool {
+        std::iter::once(&self.command)
+            .chain(&self.program)
+            .chain(&self.args)
+            .chain(self.env.values())
+            .any(|template| reads_clipboard(template))
     }
 
     /// The extension manifest is a ceiling, not a grant: `effective =
@@ -368,7 +379,8 @@ pub(crate) fn search_commands(
             // a plain shell run whose result list was thrown away.
             if entry.mode == CommandMode::Json && command_match.missing.is_empty() {
                 let command = expand_placeholders_shell(&entry.command, &command_context);
-                let shell_command = ShellCommand::with_env(command, env);
+                let shell_command =
+                    ShellCommand::with_env(command, env).with_template(&entry.command);
                 return Some(vec![with_entry_origin(
                     json_command_action(entry, shell_command, command_match.score),
                     entry,
@@ -386,13 +398,17 @@ pub(crate) fn search_commands(
                     }
                     (None, true) => match entry.mode {
                         CommandMode::Argv => (
-                            ActionKind::Command(argv_process_command(entry, &command_context, env)),
+                            ActionKind::Command(
+                                argv_process_command(entry, &command_context, env)
+                                    .with_template(form_command(entry).display()),
+                            ),
                             entry.icon_name.as_str(),
                         ),
                         CommandMode::Shell | CommandMode::Json => {
                             let command =
                                 expand_placeholders_shell(&entry.command, &command_context);
-                            let shell_command = ShellCommand::with_env(command, env);
+                            let shell_command =
+                                ShellCommand::with_env(command, env).with_template(&entry.command);
                             (ActionKind::Shell(shell_command), entry.icon_name.as_str())
                         }
                     },
@@ -420,7 +436,7 @@ pub(crate) fn search_commands(
                             fields,
                             command: form_command(entry),
                             env: entry.env.clone(),
-                            preferences: command_preferences(entry, &context.preferences),
+                            preferences: command_context.preferences.into_owned(),
                             current_args: command_match.args.clone(),
                             partial_query: command_match.argument.clone(),
                             capabilities: capabilities.clone(),
@@ -462,6 +478,8 @@ fn with_entry_origin(action: Action, entry: &CommandEntry) -> Action {
 }
 
 const BLOCKED_LACKS_SHELL: &str = "Blocked: command manifest lacks permissions = [\"shell\"]";
+const BLOCKED_LACKS_CLIPBOARD: &str =
+    "Blocked: {{clipboard}} requires permissions = [\"clipboard_read\"]";
 
 /// `Some(reason)` when the command must not run at all (not even as a form).
 ///
@@ -469,9 +487,16 @@ const BLOCKED_LACKS_SHELL: &str = "Blocked: command manifest lacks permissions =
 /// an extension is not a loophole and needs the manifest to grant
 /// `shell`/`exec` too. A hand-written argv command in the user's own config dir
 /// has no manifest behind it and is gated by the confirmation prompt instead.
+///
+/// An extension command that inserts the clipboard has to say so. This keeps
+/// the permission list honest; it is no sandbox, as code that runs can read
+/// the clipboard on its own.
 pub(crate) fn capability_denial(entry: &CommandEntry) -> Option<&'static str> {
     if has_capability(&entry.capabilities, Capability::Shell) {
-        return None;
+        let undeclared = entry.origin.is_some()
+            && entry.reads_clipboard()
+            && !has_capability(&entry.capabilities, Capability::ClipboardRead);
+        return undeclared.then_some(BLOCKED_LACKS_CLIPBOARD);
     }
     match entry.mode {
         CommandMode::Shell | CommandMode::Json => Some(BLOCKED_LACKS_SHELL),
@@ -530,9 +555,9 @@ fn form_command(entry: &CommandEntry) -> ActionFormCommand {
 
 fn json_command_action(entry: &CommandEntry, command: ShellCommand, score: i32) -> Action {
     let capabilities = CapabilitySet::new(entry.capabilities.clone());
-    if !has_capability(&entry.capabilities, Capability::Shell) {
+    if let Some(reason) = capability_denial(entry) {
         return Action::new(&entry.category, &entry.name, ActionKind::None, score + 1)
-            .with_subtitle(BLOCKED_LACKS_SHELL)
+            .with_subtitle(reason)
             .with_icon("dialog-warning-symbolic")
             .with_capabilities(capabilities);
     }
@@ -814,12 +839,29 @@ fn keyword_argument(query: &str, keyword: &str) -> Option<String> {
     (normalize_alias(candidate) == keyword).then(|| argument.trim().to_string())
 }
 
+/// Zeshicast's own keys, which no extension may ask for by name.
+const APP_SECRET_PREFERENCES: [&str; 2] = ["ai_api_key", "translate_api_key"];
+
+/// The values `{{pref:…}}` has in `entry`: its own defaults, overridden by the
+/// user's `preferences.toml`. The user's own command sees that whole file; an
+/// extension's sees only the keys it declares under `[preferences]`.
 pub(crate) fn command_preferences(
     entry: &CommandEntry,
     global_preferences: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut preferences = entry.preferences.clone();
-    preferences.extend(global_preferences.clone());
+    if entry.origin.is_none() {
+        preferences.extend(global_preferences.clone());
+        return preferences;
+    }
+    for (key, value) in &mut preferences {
+        if APP_SECRET_PREFERENCES.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(global) = global_preferences.get(key) {
+            value.clone_from(global);
+        }
+    }
     preferences
 }
 
@@ -999,6 +1041,101 @@ permissions = ["shell"]
             name: "Empty".to_string(),
             version: "0.1.0".to_string(),
             capabilities: Vec::new(),
+        }
+    }
+
+    /// `toml` as a command of an extension whose manifest grants `granted`.
+    fn extension_entry(toml: &str, granted: &[&str]) -> CommandEntry {
+        entry(toml).with_extension_origin(ExtensionOrigin {
+            capabilities: granted.iter().map(ToString::to_string).collect(),
+            ..empty_manifest()
+        })
+    }
+
+    #[test]
+    fn an_extension_command_needs_clipboard_read_to_insert_the_clipboard() {
+        let declared = "permissions = [\"shell\", \"clipboard_read\"]\n";
+        let quiet = "permissions = [\"shell\"]\n";
+        let templates = [
+            "name = \"Clip\"\ncommand = \"echo {{ clipboard }}\"\n",
+            "name = \"Clip\"\nmode = \"json\"\ncommand = \"echo {{clipboard}}\"\n",
+            "name = \"Clip\"\nmode = \"argv\"\nprogram = \"echo\"\nargs = [\"{{clipboard}}\"]\n",
+        ];
+        let secret = "copied text".to_string();
+        let context = PlaceholderContext::new("clip", Some(&secret));
+        let blocked = |entry: CommandEntry| {
+            let actions = search_commands(&[entry], "clip", &context);
+            assert_eq!(actions.len(), 1);
+            let blocked = matches!(actions[0].kind, ActionKind::None);
+            if blocked {
+                assert!(actions[0].subtitle.contains("[\"clipboard_read\"]"));
+            }
+            blocked
+        };
+        for template in templates {
+            let all = ["shell", "clipboard_read"];
+            let with = |permissions: &str| format!("{template}{permissions}");
+            assert!(blocked(extension_entry(&with(quiet), &all)), "{template}");
+            assert!(blocked(extension_entry(&with(declared), &["shell"])));
+            assert!(!blocked(extension_entry(&with(declared), &all)));
+            assert!(!blocked(entry(&with(quiet))), "the user's own command");
+        }
+        let env = "[env]\nTEXT = \"{{clipboard}}\"\n";
+        let in_env = format!("name = \"Clip\"\ncommand = \"true\"\n{quiet}{env}");
+        assert!(blocked(extension_entry(&in_env, &["shell"])));
+    }
+
+    #[test]
+    fn an_extension_command_sees_only_the_preferences_it_declares() {
+        let toml = "name = \"A\"\ncommand = \"true\"\n[preferences]\nworkspace = \"~\"\nai_api_key = \"\"\n";
+        let global = HashMap::from(
+            [
+                ("workspace", "/src"),
+                ("ai_api_key", "sk-secret"),
+                ("other_token", "t"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+
+        let seen = command_preferences(&extension_entry(toml, &["shell"]), &global);
+        assert_eq!(
+            seen,
+            HashMap::from([
+                ("workspace".to_string(), "/src".to_string()),
+                ("ai_api_key".to_string(), String::new()),
+            ])
+        );
+        assert_eq!(command_preferences(&entry(toml), &global), global);
+    }
+
+    /// The log is plain text on disk: it gets the template, not the values.
+    #[test]
+    fn substituted_values_are_not_written_to_the_audit_log() {
+        let permissions = "permissions = [\"shell\", \"clipboard_read\"]\n";
+        let secret = "hunter2".to_string();
+        let context = PlaceholderContext::new("clip", Some(&secret));
+        for (template, logged) in [
+            ("command = \"echo {{clipboard}}\"\n", "echo {{clipboard}}"),
+            (
+                "mode = \"argv\"\nprogram = \"echo\"\nargs = [\"{{clipboard}}\"]\n",
+                "echo {{clipboard}}",
+            ),
+            (
+                "mode = \"json\"\ncommand = \"echo {{clipboard}}\"\n",
+                "echo {{clipboard}}",
+            ),
+        ] {
+            let entry = extension_entry(
+                &format!("name = \"Clip\"\n{template}{permissions}"),
+                &["shell", "clipboard_read"],
+            );
+            let actions = search_commands(&[entry], "clip", &context);
+            let _ = crate::audit::take_test_log();
+            actions[0].audit_ran();
+            actions[0].audit_cancelled();
+            let log = crate::audit::take_test_log();
+            assert_eq!(log.len(), 2);
+            assert!(log.iter().all(|row| row.detail == logged), "{template}");
         }
     }
 

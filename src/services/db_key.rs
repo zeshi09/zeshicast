@@ -210,7 +210,7 @@ fn cipher_for_with(
     let cipher = match (found, stored_check) {
         (Some((key, _)), Some(check)) => {
             let cipher = Cipher::new(&key);
-            if cipher.open(&check).ok().as_deref() != Some(CHECK_PLAINTEXT) {
+            if !opens_check(&cipher, &check) {
                 return Err(KeyError::Lost(
                     "the key found does not match the database".to_string(),
                 ));
@@ -247,6 +247,11 @@ fn cipher_for_with(
     let cipher = Arc::new(cipher);
     remember(config_dir, Cached::Ready(Arc::clone(&cipher)));
     Ok(cipher)
+}
+
+/// Whether `cipher` is the one the database's check value was sealed with.
+fn opens_check(cipher: &Cipher, check: &[u8]) -> bool {
+    cipher.open(check).ok().as_deref() == Some(CHECK_PLAINTEXT)
 }
 
 fn seal_check(cipher: &Cipher) -> Result<Vec<u8>, KeyError> {
@@ -297,15 +302,24 @@ fn write_key_file(config_dir: &Path, key: &[u8; KEY_LEN]) -> std::io::Result<()>
 /// The cipher for `config_dir` only when a key already exists: never creates
 /// one. Used for the `usage` identity of clipboard/snippet/calculator values
 /// (R1.7), which must not mint a key on its own.
+///
+/// `stored_check` is the database's check value: a key that does not open it
+/// belongs to another database and is not used. Only a key that did is cached,
+/// because [`cipher_for`] trusts the cache without checking again: an unchecked
+/// key left there used to encrypt new rows next to rows of the real one.
 /// It runs on the storage worker (R4.2: the GTK main thread only reads the
 /// cached `storage::usage_cipher`); a keyring that just failed is not asked
 /// again within [`UNAVAILABLE_TTL`].
-pub(crate) fn existing_cipher(config_dir: &Path) -> Option<Arc<Cipher>> {
-    existing_cipher_with(config_dir, secret_service::find, &SystemClock)
+pub(crate) fn existing_cipher(
+    config_dir: &Path,
+    stored_check: Option<Vec<u8>>,
+) -> Option<Arc<Cipher>> {
+    existing_cipher_with(config_dir, stored_check, secret_service::find, &SystemClock)
 }
 
 fn existing_cipher_with(
     config_dir: &Path,
+    stored_check: Option<Vec<u8>>,
     find: impl Fn(&Path) -> KeyLookup,
     clock: &impl Clock,
 ) -> Option<Arc<Cipher>> {
@@ -320,7 +334,12 @@ fn existing_cipher_with(
         },
     };
     let cipher = Arc::new(Cipher::new(&key));
-    remember(config_dir, Cached::Ready(Arc::clone(&cipher)));
+    if let Some(check) = stored_check {
+        if !opens_check(&cipher, &check) {
+            return None;
+        }
+        remember(config_dir, Cached::Ready(Arc::clone(&cipher)));
+    }
     Some(cipher)
 }
 
@@ -378,6 +397,7 @@ mod secret_service {
                 SERVICE,
                 "OpenSession",
                 ("plain", "".to_variant()).to_variant(),
+                "(vo)",
             )?;
             let path = reply.child_value(1).str()?.to_string();
             Some(Self { bus, path })
@@ -394,8 +414,9 @@ mod secret_service {
             interface: &str,
             method: &str,
             params: glib::Variant,
+            reply: &str,
         ) -> Option<glib::Variant> {
-            call(&self.bus, path, interface, method, params)
+            call(&self.bus, path, interface, method, params, reply)
         }
     }
 
@@ -407,24 +428,29 @@ mod secret_service {
                 "org.freedesktop.Secret.Session",
                 "Close",
                 ().to_variant(),
+                "()",
             );
         }
     }
 
+    /// One call; a reply of another type than `reply` is an error, so the
+    /// readers below may take its shape for granted.
     fn call(
         bus: &gio::DBusConnection,
         path: &str,
         interface: &str,
         method: &str,
         params: glib::Variant,
+        reply: &str,
     ) -> Option<glib::Variant> {
+        let reply_type = glib::VariantType::new(reply).ok()?;
         bus.call_sync(
             Some(BUS_NAME),
             path,
             interface,
             method,
             Some(&params),
-            None,
+            Some(&reply_type),
             gio::DBusCallFlags::NONE,
             TIMEOUT_MS,
             gio::Cancellable::NONE,
@@ -451,6 +477,7 @@ mod secret_service {
             SERVICE,
             "SearchItems",
             (attributes(config_dir),).to_variant(),
+            "(aoao)",
         ) else {
             return Err(KeyError::Unavailable(
                 "the secret service did not answer the search".to_string(),
@@ -477,6 +504,7 @@ mod secret_service {
             SERVICE,
             "GetSecrets",
             (items, session_path).to_variant(),
+            "(a{o(oayays)})",
         ) else {
             return Err(KeyError::Unavailable(
                 "the keyring did not return the key".to_string(),
@@ -509,6 +537,7 @@ mod secret_service {
             SERVICE,
             "ReadAlias",
             ("default",).to_variant(),
+            "(o)",
         ) else {
             return false;
         };
@@ -540,6 +569,7 @@ mod secret_service {
             "org.freedesktop.Secret.Collection",
             "CreateItem",
             (properties, secret, true).to_variant(),
+            "(oo)",
         ) else {
             return false;
         };
@@ -557,6 +587,7 @@ mod secret_service {
             SERVICE,
             "SearchItems",
             (attributes(config_dir),).to_variant(),
+            "(aoao)",
         ) else {
             return;
         };
@@ -566,6 +597,7 @@ mod secret_service {
                 "org.freedesktop.Secret.Item",
                 "Delete",
                 ().to_variant(),
+                "(o)",
             );
         }
     }
@@ -716,6 +748,43 @@ mod tests {
         assert_eq!(cipher.open(&sealed).unwrap(), b"x");
     }
 
+    /// A key of another database, found by a usage write, must not get past the
+    /// check through the cache and encrypt new rows with it.
+    #[test]
+    fn a_wrong_key_found_for_usage_is_not_used_for_the_database() {
+        let dir = temp("wrong-key-usage");
+        let check = seal_check(&Cipher::new(&[1u8; KEY_LEN])).ok();
+        write_key_file(dir.path(), &[2u8; KEY_LEN]).unwrap();
+        let open = || {
+            cipher_for(dir.path(), check.clone(), Some(KeyStore::File), |_, _| {
+                panic!("already set up")
+            })
+        };
+
+        assert!(matches!(open(), Err(KeyError::Lost(_))));
+        assert!(existing_cipher(dir.path(), check.clone()).is_none());
+        assert!(matches!(open(), Err(KeyError::Lost(_))));
+        forget(dir.path());
+    }
+
+    /// The same for a database without a check value yet: the first keyed job
+    /// still has to save one, or a key lost later is replaced in silence.
+    #[test]
+    fn a_key_found_for_usage_does_not_skip_saving_the_check() {
+        let dir = temp("usage-first");
+        write_key_file(dir.path(), &[2u8; KEY_LEN]).unwrap();
+        assert!(existing_cipher(dir.path(), None).is_some());
+
+        let saved = std::cell::Cell::new(false);
+        cipher_for(dir.path(), None, None, |_, _| {
+            saved.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(saved.get());
+        forget(dir.path());
+    }
+
     /// A locked or hung keyring is asked once per TTL, not on every keyed
     /// job or every main-thread `existing_cipher` call.
     #[test]
@@ -748,11 +817,11 @@ mod tests {
         clock.advance(UNAVAILABLE_TTL - Duration::from_secs(1));
         let error = open(&locked).err().unwrap();
         assert_eq!(error, KeyError::Unavailable("locked".to_string()));
-        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert!(existing_cipher_with(dir.path(), None, locked, &clock).is_none());
         assert_eq!(asked.get(), 1, "the cached failure answered both calls");
 
         clock.advance(Duration::from_secs(1));
-        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert!(existing_cipher_with(dir.path(), None, locked, &clock).is_none());
         assert_eq!(asked.get(), 2, "past the TTL the keyring is asked again");
 
         forget(dir.path());
@@ -761,7 +830,7 @@ mod tests {
 
         // A key file that appears meanwhile (an import) is still read.
         std::fs::write(dir.path().join(KEY_FILE), [3u8; KEY_LEN]).unwrap();
-        assert!(existing_cipher_with(dir.path(), locked, &clock).is_some());
+        assert!(existing_cipher_with(dir.path(), None, locked, &clock).is_some());
         assert_eq!(asked.get(), 3);
     }
 
@@ -779,16 +848,17 @@ mod tests {
             asked.set(asked.get() + 1);
             Err(KeyError::Unavailable("locked".to_string()))
         };
-        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
-        assert!(existing_cipher_with(dir.path(), locked, &clock).is_none());
+        assert!(existing_cipher_with(dir.path(), None, locked, &clock).is_none());
+        assert!(existing_cipher_with(dir.path(), None, locked, &clock).is_none());
         assert_eq!(asked.get(), 1, "within the TTL the failure is cached");
 
         forget_unavailable(dir.path());
         let unlocked = |_: &Path| Ok(Some([4u8; KEY_LEN]));
-        let cipher = existing_cipher_with(dir.path(), unlocked, &clock).unwrap();
+        let check = seal_check(&Cipher::new(&[4u8; KEY_LEN])).ok();
+        let cipher = existing_cipher_with(dir.path(), check, unlocked, &clock).unwrap();
 
         forget_unavailable(dir.path());
-        let found = existing_cipher_with(dir.path(), locked, &clock).unwrap();
+        let found = existing_cipher_with(dir.path(), None, locked, &clock).unwrap();
         assert!(Arc::ptr_eq(&cipher, &found), "the found key stayed cached");
         assert_eq!(asked.get(), 1);
         forget(dir.path());

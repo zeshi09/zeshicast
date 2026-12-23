@@ -152,11 +152,12 @@ pub(crate) enum ExecutionRequest {
 
 impl ExecutionRequest {
     /// What the audit log shows for this request. Clipboard text is not
-    /// stored, only its length: the log must not become a second history.
+    /// stored, only its length, and a command is stored as its template: the
+    /// log must not become a second history.
     fn audit_detail(&self) -> String {
         match self {
-            Self::Shell { command } => command.command.clone(),
-            Self::Command(command) => command.display(),
+            Self::Shell { command } => command.audit_text(),
+            Self::Command(command) => command.audit_text(),
             Self::OpenPath(path) => path.display().to_string(),
             Self::OpenUrl(url) => url.clone(),
             Self::Copy(text) => format!("{} characters", text.chars().count()),
@@ -1111,6 +1112,21 @@ impl Action {
         }
     }
 
+    /// [`value`](Self::value) without what must not reach the audit log; see
+    /// [`ExecutionRequest::audit_detail`].
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    fn audit_detail(&self) -> String {
+        match &self.kind {
+            ActionKind::Shell(command) => command.audit_text(),
+            ActionKind::JsonCommand(command) => command.command.audit_text(),
+            ActionKind::Command(command) => command.audit_text(),
+            ActionKind::Copy(text) => format!("{} characters", text.chars().count()),
+            ActionKind::HttpCopy(_) => "HTTP request".to_string(),
+            // A form's text is its template already.
+            _ => self.value(),
+        }
+    }
+
     /// Log a run that does not pass through [`execute`] (scripts, JSON
     /// commands): confirmed when its risk asked first, granted otherwise.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -1121,7 +1137,12 @@ impl Action {
             } else {
                 crate::audit::Outcome::Granted
             };
-            crate::audit::record(extension, &self.audit_capability(), &self.value(), outcome);
+            crate::audit::record(
+                extension,
+                &self.audit_capability(),
+                &self.audit_detail(),
+                outcome,
+            );
         }
     }
 
@@ -1132,7 +1153,7 @@ impl Action {
             crate::audit::record(
                 extension,
                 &self.audit_capability(),
-                &self.value(),
+                &self.audit_detail(),
                 crate::audit::Outcome::Cancelled,
             );
         }
@@ -1736,6 +1757,8 @@ pub(crate) enum ActionKind {
 pub(crate) struct ShellCommand {
     pub(crate) command: String,
     pub(crate) env: HashMap<String, String>,
+    /// See [`ShellCommand::with_template`].
+    template: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1743,6 +1766,8 @@ pub(crate) struct ProcessCommand {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: HashMap<String, String>,
+    /// See [`ProcessCommand::with_template`].
+    template: Option<String>,
 }
 
 impl ProcessCommand {
@@ -1751,6 +1776,7 @@ impl ProcessCommand {
             program: program.into(),
             args,
             env: HashMap::new(),
+            template: None,
         }
     }
 
@@ -1763,7 +1789,21 @@ impl ProcessCommand {
             program: program.into(),
             args,
             env,
+            template: None,
         }
+    }
+
+    /// Remember the text this command was expanded from. The audit log shows
+    /// that instead of the values: they can be clipboard text or a secret
+    /// preference, and the log is not encrypted.
+    pub(crate) fn with_template(mut self, template: impl Into<String>) -> Self {
+        self.template = Some(template.into());
+        self
+    }
+
+    /// The command as the audit log shows it.
+    fn audit_text(&self) -> String {
+        self.template.clone().unwrap_or_else(|| self.display())
     }
 
     /// This command wrapped to run inside `terminal`. The terminal argv comes
@@ -1772,7 +1812,9 @@ impl ProcessCommand {
     pub(crate) fn in_terminal(&self, terminal: &str, hold: bool) -> ProcessCommand {
         let (program, args) =
             crate::services::terminal::terminal_argv(terminal, &self.program, &self.args, hold);
-        ProcessCommand::with_env(program, args, self.env.clone())
+        let mut wrapped = ProcessCommand::with_env(program, args, self.env.clone());
+        wrapped.template = self.template.clone();
+        wrapped
     }
 
     pub(crate) fn display(&self) -> String {
@@ -1785,17 +1827,28 @@ impl ProcessCommand {
 
 impl ShellCommand {
     pub(crate) fn new(command: impl Into<String>) -> Self {
-        Self {
-            command: command.into(),
-            env: HashMap::new(),
-        }
+        Self::with_env(command, HashMap::new())
     }
 
     pub(crate) fn with_env(command: impl Into<String>, env: HashMap<String, String>) -> Self {
         Self {
             command: command.into(),
             env,
+            template: None,
         }
+    }
+
+    /// See [`ProcessCommand::with_template`].
+    pub(crate) fn with_template(mut self, template: impl Into<String>) -> Self {
+        self.template = Some(template.into());
+        self
+    }
+
+    /// The command as the audit log shows it.
+    pub(crate) fn audit_text(&self) -> String {
+        self.template
+            .clone()
+            .unwrap_or_else(|| self.command.clone())
     }
 }
 

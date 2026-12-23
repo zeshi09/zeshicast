@@ -1260,7 +1260,8 @@ pub(crate) mod tests {
     fn run_in_terminal_is_offered_for_apps() {
         let app = test_app(PathBuf::from("/tmp/zeshicast-test"), HashMap::new());
         let offered = |category: &str| {
-            let action = copy_row(category);
+            let command = crate::action::ProcessCommand::new("htop", vec![]);
+            let action = Action::new(category, "hello", ActionKind::Command(command), 1);
             app.available_secondary_actions(&action)
                 .iter()
                 .any(|secondary| secondary.kind == SecondaryActionKind::RunInTerminal)

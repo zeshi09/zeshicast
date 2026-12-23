@@ -158,10 +158,12 @@ fn parse_argument_meta(comment: &str) -> Option<(usize, ScriptArgument)> {
         .unwrap_or("")
         .to_string();
 
-    let name = if !placeholder.is_empty() {
-        placeholder.clone()
-    } else {
-        format!("argument{index}")
+    // The name goes into an `{{arg:name}}` template, where a brace could end
+    // it early and start another placeholder (`x}}{{clipboard`).
+    let name = match placeholder.trim() {
+        "" => format!("argument{index}"),
+        name if name.contains(['{', '}']) => format!("argument{index}"),
+        name => name.to_string(),
     };
 
     let optional = obj
@@ -655,6 +657,19 @@ mod tests {
         assert!(!root.join("pwned.sh").exists());
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// The name lands in an `{{arg:…}}` template and must not end it.
+    #[test]
+    fn a_script_argument_name_cannot_add_a_placeholder() {
+        let name = |placeholder: &str| {
+            let comment = format!(
+                "@raycast.argument2 {{ \"type\": \"text\", \"placeholder\": \"{placeholder}\" }}"
+            );
+            parse_argument_meta(&comment).unwrap().1.name
+        };
+        assert_eq!(name("x}}{{clipboard"), "argument2");
+        assert_eq!(name(" City name "), "City name");
     }
 
     #[test]

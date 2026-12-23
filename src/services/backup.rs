@@ -24,9 +24,7 @@ pub fn export_config_with_options(
     // never the history filter (R1.9).
     let parent = config_dir.parent().unwrap_or(config_dir);
     fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".zeshicast-export-")
-        .tempdir_in(parent)?;
+    let staging = staging_dir(parent, ".zeshicast-export-")?;
     // The archive's root is always `zeshicast/`: import accepts nothing else.
     let staged_config = staging.path().join(ARCHIVE_ROOT);
     fs::create_dir_all(&staged_config)?;
@@ -42,6 +40,16 @@ pub fn export_config_with_options(
         stage_database_key(config_dir, &staged_config, include_secrets)?;
     }
     export_config_dir(&staged_config, dest)
+}
+
+/// A staging directory beside the config. Owner-only, so nothing unpacked or
+/// copied into it is readable by others, whatever its own mode is at the time.
+fn staging_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 fn export_config_dir(config_dir: &Path, dest: &Path) -> io::Result<()> {
@@ -218,13 +226,28 @@ fn copy_config_file(
     if !include_history && HISTORY_FILES.contains(&name) {
         return Ok(());
     }
+    if !include_secrets && is_stray_toml_copy(name) {
+        log::info!("{} is left out of the export", path.display());
+        return Ok(());
+    }
     if !include_secrets && is_command_toml(child_relative) {
         // `[env]` values are frequently tokens, so the safe export drops the
         // table (M-12).
-        // An unreadable command fails the export instead of being archived
-        // as an empty file.
+        // An unreadable or unparseable command fails the export: archived as
+        // it is it could carry tokens, left out it would be lost on import.
+        // The parser's message quotes the line, so it is not repeated here.
         let content = fs::read_to_string(path)?;
-        return fs::write(dest_path, strip_env_table(&content));
+        let stripped = strip_env_table(&content).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is not valid TOML, so its `env` cannot be removed: \
+                     fix the file or export with --include-secrets",
+                    path.display()
+                ),
+            )
+        })?;
+        return fs::write(dest_path, stripped);
     }
     fs::copy(path, dest_path)?;
     if name == KEY_FILE {
@@ -252,13 +275,28 @@ fn set_owner_only(path: &Path) -> io::Result<()> {
 /// Snapshot the live database with `VACUUM INTO` instead of copying the file
 /// (a plain copy of a WAL database can be torn) (R1.9).
 fn snapshot_database(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let connection = rusqlite::Connection::open(source)
         .map_err(|error| io::Error::other(format!("cannot open {}: {error}", source.display())))?;
     let dest_string = dest.to_string_lossy().into_owned();
+    // SQLite would create the file under the umask. It accepts an existing
+    // empty one, so create that owner-only first.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)?;
     connection
         .execute("VACUUM INTO ?1", rusqlite::params![dest_string])
         .map_err(|error| io::Error::other(format!("VACUUM INTO failed: {error}")))?;
     set_owner_only(dest)
+}
+
+/// A copy of a TOML file under another name: `preferences.toml.bad-<time>` kept
+/// from a corrupt file, a temporary one, an editor's `deploy.toml.bak`. It holds
+/// the secrets of the original and nothing loads it.
+fn is_stray_toml_copy(name: &str) -> bool {
+    name.contains(".toml") && !name.ends_with(".toml")
 }
 
 /// `commands/*.toml` (custom commands) and `extensions/*/extension.toml`.
@@ -276,93 +314,35 @@ fn is_command_toml(relative: &Path) -> bool {
         )
 }
 
-/// Remove the `[env]` table (and any `[env.*]` sub-table) from a command TOML,
-/// as well as the inline forms `env = { ... }` and `env.TOKEN = ...`.
-///
-/// The old check only matched the exact spellings `[env]`, `[env.` and
-/// `[ env]`, so `[ env ]`, `[env ]`, array-of-tables `[[env]]` and inline tables
-/// all slipped through with their tokens intact (M-12 / N-9).
-fn strip_env_table(content: &str) -> String {
-    let mut stripped = String::with_capacity(content.len());
-    let mut in_env_table = false;
-    // Brace depth while inside an `env = { ... }` inline table spanning lines.
-    let mut inline_env_depth: Option<i32> = None;
-
-    for line in content.lines() {
-        if let Some(depth) = inline_env_depth {
-            let next = depth + brace_delta(line);
-            inline_env_depth = (next > 0).then_some(next);
-            continue;
-        }
-
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            in_env_table = is_env_table_header(trimmed);
-            if in_env_table {
-                continue;
-            }
-        }
-        if in_env_table {
-            continue;
-        }
-        if is_inline_env_key(trimmed) {
-            let depth = brace_delta(line);
-            if depth > 0 {
-                inline_env_depth = Some(depth);
-            }
-            continue;
-        }
-
-        stripped.push_str(line);
-        stripped.push('\n');
+/// A command TOML without its `env` tables. Parsed by the same crate that runs
+/// the commands, so no spelling of the key can hide from it; a file without
+/// `env` keeps its text (and comments) as it is.
+fn strip_env_table(content: &str) -> Result<String, toml::de::Error> {
+    let mut table = content.parse::<toml::Table>()?;
+    if !remove_env(&mut table) {
+        return Ok(content.to_string());
     }
-    stripped
+    Ok(table.to_string())
 }
 
-/// Whether a table header line names `env` or a sub-table of it, tolerating
-/// whitespace (`[ env ]`), array-of-tables (`[[env]]`) and dotted names.
-fn is_env_table_header(trimmed: &str) -> bool {
-    let Some(inner) = trimmed.strip_prefix('[') else {
-        return false;
-    };
-    let inner = inner.strip_prefix('[').unwrap_or(inner).trim_start();
-    let name_end = inner
-        .find(|character: char| character == ']' || character == '.' || character.is_whitespace())
-        .unwrap_or(inner.len());
-    &inner[..name_end] == "env"
-}
-
-/// Whether a line assigns the `env` key directly (`env = { ... }`) or a dotted
-/// member of it (`env.TOKEN = ...`).
-fn is_inline_env_key(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("env") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    rest.starts_with('=') || rest.starts_with('.')
-}
-
-/// Net `{` minus `}` on a line, ignoring braces inside quoted strings.
-fn brace_delta(line: &str) -> i32 {
-    let mut depth = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for character in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if in_double => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '{' if !in_single && !in_double => depth += 1,
-            '}' if !in_single && !in_double => depth -= 1,
-            _ => {}
-        }
+/// Drop every `env` key, nested ones too: a token is a token wherever it sits.
+fn remove_env(table: &mut toml::Table) -> bool {
+    let mut removed = table.remove("env").is_some();
+    for (_, value) in table.iter_mut() {
+        removed |= remove_env_in(value);
     }
-    depth
+    removed
+}
+
+fn remove_env_in(value: &mut toml::Value) -> bool {
+    match value {
+        toml::Value::Table(table) => remove_env(table),
+        // Not `any`: every item has to be visited.
+        toml::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |removed, item| remove_env_in(item) | removed),
+        _ => false,
+    }
 }
 
 fn sanitized_preferences(mut preferences: HashMap<String, String>) -> HashMap<String, String> {
@@ -420,9 +400,7 @@ pub(crate) fn import_config_with_limits(
     // twice and left a TOCTOU window between the checks and the writes.
     let parent = config_dir.parent().unwrap_or(config_dir);
     fs::create_dir_all(parent)?;
-    let temp_staging = tempfile::Builder::new()
-        .prefix(".zeshicast-import-")
-        .tempdir_in(parent)?;
+    let temp_staging = staging_dir(parent, ".zeshicast-import-")?;
     let staging = temp_staging.path();
 
     extract_archive(src, staging, limits)?;
@@ -446,12 +424,16 @@ pub(crate) fn import_config_with_limits(
     // handle follows the renamed directory into the backup.
     crate::services::storage::invalidate_connection(config_dir);
     if had_old {
+        // Into the staged import, so the config appears with its history:
+        // restored after the swap, a running daemon could create an empty
+        // database first and the restore was skipped. What is written after
+        // this snapshot stays in the backup.
+        restore_local_history(config_dir, &imported);
         fs::rename(config_dir, &backup)?;
     }
     match fs::rename(&imported, config_dir) {
         Ok(()) => {
             if had_old {
-                restore_local_history(&backup, config_dir);
                 prune_old_backups(parent, BACKUPS_TO_KEEP);
             }
             // Anything opened meanwhile saw a half-swapped dir: start over.
@@ -522,35 +504,37 @@ fn prune_old_backups(parent: &Path, keep: usize) {
     }
 }
 
-/// Copy back the history files the import did not carry.
+/// Copy the history files the import does not carry from `old` into it.
 ///
 /// A safe export excludes history by design, so importing one left the user
 /// with an empty clipboard history even though their old one was right there in
 /// the backup. If the archive *did* include history, that explicit choice wins.
 ///
 /// The database is snapshotted, not copied with its `-wal`/`-shm` (L6): a
-/// running daemon may still be writing to the moved-aside file until it
-/// notices the swap, and three separate copies of a live WAL set can tear.
-fn restore_local_history(backup: &Path, config_dir: &Path) {
-    if config_dir.join("zeshicast.db").exists() {
+/// running daemon may still be writing to it, and three separate copies of a
+/// live WAL set can tear.
+fn restore_local_history(old: &Path, imported: &Path) {
+    if imported.join("zeshicast.db").exists() {
         return;
     }
     for name in HISTORY_FILES {
-        let source = backup.join(name);
+        let source = old.join(name);
         if !source.exists() {
             continue;
         }
-        let dest = config_dir.join(name);
+        let dest = imported.join(name);
         let restored = match name {
             "zeshicast.db" => snapshot_database(&source, &dest),
             // The snapshot already holds what the WAL had.
             "zeshicast.db-wal" | "zeshicast.db-shm" => continue,
+            KEY_FILE => fs::copy(&source, &dest).and_then(|_| set_owner_only(&dest)),
             _ => fs::copy(&source, &dest).map(drop),
         };
         if let Err(error) = restored {
+            // No half-written file in the new config.
+            let _ = fs::remove_file(&dest);
             log::warn!(
-                "could not restore {name} from the import backup {}: {error}",
-                backup.display()
+                "could not restore {name}, it stays in the replaced config's backup: {error}"
             );
         }
     }
@@ -592,14 +576,50 @@ fn member_is_extractable(path: &Path, entry_type: tar::EntryType) -> io::Result<
     Ok(())
 }
 
+/// Tar framing allowed on top of `unpacked_bytes`, per member: header,
+/// padding and a long-name or PAX header for the longest path.
+const MEMBER_OVERHEAD: u64 = 8 * 1024;
+/// End-of-archive blocks and the padding to a full tar record.
+const ARCHIVE_OVERHEAD: u64 = 64 * 1024;
+
+/// A reader that fails, rather than ends, once `left` bytes have been read:
+/// a silent end of stream would look like a shorter archive.
+struct LimitedReader<R> {
+    inner: R,
+    left: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 && !buf.is_empty() {
+            if self.inner.read(&mut [0])? == 0 {
+                return Ok(0);
+            }
+            self.exceeded = true;
+            return Err(io::Error::other("decompressed size limit reached"));
+        }
+        let want = self.left.min(buf.len() as u64) as usize;
+        let read = self.inner.read(&mut buf[..want])?;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+fn unpacks_too_large(limits: ImportLimits) -> io::Error {
+    io::Error::other(format!(
+        "archive unpacks to more than {} bytes",
+        limits.unpacked_bytes
+    ))
+}
+
 /// Validate and write every member of `src` in one pass, bounded by `limits`.
 ///
-/// The byte counter wraps the *decompressed* stream, so a member whose declared
-/// size lies (a decompression bomb) is stopped after `unpacked_bytes + 1` bytes
-/// have been written instead of filling the disk.
+/// The whole *decompressed* stream is limited, not only file contents: tar
+/// decompresses the data of members we skip and loads long-name and PAX headers
+/// into memory, so either could carry a decompression bomb. File contents are
+/// also counted against `unpacked_bytes` itself.
 fn extract_archive(src: &Path, staging: &Path, limits: ImportLimits) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let compressed = fs::metadata(src)?.len();
     if compressed > limits.archive_bytes {
         return Err(io::Error::other(format!(
@@ -609,8 +629,26 @@ fn extract_archive(src: &Path, staging: &Path, limits: ImportLimits) -> io::Resu
     }
 
     let file = fs::File::open(src)?;
-    let gz = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(gz);
+    let framing = (limits.members as u64)
+        .saturating_mul(MEMBER_OVERHEAD)
+        .saturating_add(ARCHIVE_OVERHEAD);
+    let mut stream = LimitedReader {
+        inner: flate2::read::GzDecoder::new(file),
+        left: limits.unpacked_bytes.saturating_add(framing),
+        exceeded: false,
+    };
+    let unpacked = unpack_members(&mut stream, staging, limits);
+    // Whatever tar made of the failed read, say what actually happened.
+    if stream.exceeded {
+        return Err(unpacks_too_large(limits));
+    }
+    unpacked
+}
+
+fn unpack_members(stream: impl Read, staging: &Path, limits: ImportLimits) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut archive = tar::Archive::new(stream);
     let mut members = 0usize;
     let mut unpacked: u64 = 0;
 
@@ -650,25 +688,40 @@ fn extract_archive(src: &Path, staging: &Path, limits: ImportLimits) -> io::Resu
         }
 
         let remaining = limits.unpacked_bytes.saturating_sub(unpacked);
-        let mut out = fs::File::create(&out_path)?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&out_path)?;
         let written = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
         unpacked += written;
         if unpacked > limits.unpacked_bytes {
-            return Err(io::Error::other(format!(
-                "archive unpacks to more than {} bytes",
-                limits.unpacked_bytes
-            )));
+            return Err(unpacks_too_large(limits));
         }
-        let mode = entry.header().mode()? & 0o777;
-        if mode != 0 {
-            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
-        }
+        let mode = imported_mode(&out_path, entry.header().mode()?);
+        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
     }
 
     if members == 0 {
         return Err(io::Error::other("empty archive"));
     }
     Ok(())
+}
+
+/// The mode an imported file ends with. The header is untrusted: it never
+/// grants group or other write, nor any access to the key, the database or
+/// the preferences (they hold API keys).
+fn imported_mode(path: &Path, header_mode: u32) -> u32 {
+    let secret = path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name == KEY_FILE || name == "preferences.toml" || name.starts_with("zeshicast.db")
+    });
+    match header_mode & 0o755 {
+        0 => 0o600,
+        _ if secret => 0o600,
+        mode => mode,
+    }
 }
 
 /// Defense in depth: refuse any symlink in the extracted tree (our exports never
@@ -719,6 +772,33 @@ mod tests {
     }
 
     #[test]
+    fn the_safe_export_leaves_out_copies_of_files_with_secrets() {
+        let root = test_dir("export-stray-copies");
+        let config = root.join("zeshicast");
+        fs::create_dir_all(config.join("commands")).unwrap();
+        let copies = [
+            "preferences.toml.bad-1766500000",
+            ".preferences.toml.tmp-1",
+            "commands/deploy.toml.bak",
+            "commands/deploy.toml~",
+        ];
+        for copy in copies {
+            fs::write(config.join(copy), "ai_api_key = \"sk-secret\"\n").unwrap();
+        }
+        for include_secrets in [false, true] {
+            let archive = root.join("export.tar.gz");
+            export_config_with_options(&config, &archive, include_secrets, false).unwrap();
+            let unpacked = tempfile::tempdir().unwrap();
+            extract_archive(&archive, unpacked.path(), ImportLimits::default()).unwrap();
+            for copy in copies {
+                let exported = unpacked.path().join(ARCHIVE_ROOT).join(copy).exists();
+                assert_eq!(exported, include_secrets, "{copy}");
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn export_preferences_sanitizer_removes_secret_keys() {
         let dir = test_dir("export-sanitize");
         fs::create_dir_all(&dir).unwrap();
@@ -751,25 +831,63 @@ mod tests {
 
     #[test]
     fn strip_env_table_covers_all_spellings() {
-        let content = "[env]\nA = \"x\"\n\n[ env ]\nB = \"y\"\n\n[env.sub]\nC = \"z\"\n\n[[env]]\nD = \"w\"\n\nenv = { E = \"v\" }\n\nenv.F = \"u\"\n\n[other]\nkeep = \"yes\"\n";
-        let stripped = strip_env_table(content);
-
-        for token in ["A", "B", "C", "D", "E", "F"] {
-            assert!(
-                !stripped.contains(&format!("{token} = ")),
-                "{token} survived the strip: {stripped}"
-            );
+        let spellings = [
+            "[env]\nA = \"SECRET\"\n",
+            "[ env ]\nA = \"SECRET\"\n",
+            "[env.sub]\nA = \"SECRET\"\n",
+            "[[env]]\nA = \"SECRET\"\n",
+            "[\"env\"]\nA = \"SECRET\"\n",
+            "['env']\nA = \"SECRET\"\n",
+            "[ \"env\" . sub ]\nA = \"SECRET\"\n",
+            "[\"\\u0065nv\"]\nA = \"SECRET\"\n",
+            "env = { A = \"SECRET\" }\n",
+            "\"env\" = { A = \"SECRET\" }\n",
+            "'env' = { A = \"SECRET\" }\n",
+            "\"\\u0065nv\" = { A = \"SECRET\" }\n",
+            "env.A = \"SECRET\"\n",
+            "\"env\".TOKEN = \"SECRET\"\n",
+            "env = {\n  A = \"SECRET\"\n}\n",
+            "env = { # }\n  A = \"SECRET\",\n}\n",
+            "env = { B = \"\"\"\n}\n\"\"\", A = \"SECRET\" }\n",
+            "env = { B = '''\n}\n''', A = \"SECRET\" }\n",
+            "[[commands]]\nenv = { A = \"SECRET\" }\n",
+            "[commands.env]\nA = \"SECRET\"\n",
+        ];
+        for spelling in spellings {
+            let content = format!("name = \"keep\"\n{spelling}");
+            let stripped = strip_env_table(&content).expect(spelling);
+            assert!(!stripped.contains("SECRET"), "{spelling:?}: {stripped}");
+            let table: toml::Table = stripped.parse().expect(spelling);
+            assert_eq!(table["name"].as_str(), Some("keep"), "{spelling:?}");
         }
-        assert!(stripped.contains("[other]"), "{stripped}");
-        assert!(stripped.contains("keep = \"yes\""), "{stripped}");
     }
 
     #[test]
-    fn strip_env_table_drops_a_multiline_inline_table() {
-        let content = "env = {\n  TOKEN = \"secret\"\n}\n\n[safe]\nkeep = 1\n";
-        let stripped = strip_env_table(content);
-        assert!(!stripped.contains("TOKEN"), "{stripped}");
-        assert!(stripped.contains("[safe]"), "{stripped}");
+    fn a_command_without_env_keeps_its_text() {
+        let content = "# my note\nname = 'x'   # env = secret?\n\n[[arguments]]\nname = \"env\"\n";
+        assert_eq!(strip_env_table(content).unwrap(), content);
+    }
+
+    #[test]
+    fn an_unparseable_command_stops_the_safe_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("zeshicast");
+        fs::create_dir_all(config.join("commands")).unwrap();
+        fs::write(
+            config.join("commands/broken.toml"),
+            "[env]\nTOKEN = \"SECRET\n",
+        )
+        .unwrap();
+
+        let dest = dir.path().join("safe.tar.gz");
+        let error = export_config_with_options(&config, &dest, false, false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("broken.toml"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(!dest.exists());
+
+        // With secrets asked for, the file goes in as it is.
+        export_config_with_options(&config, &dest, true, false).unwrap();
     }
 
     /// Build a `.tar.gz` from `(member path, content)` pairs.
@@ -878,6 +996,79 @@ mod tests {
             "{error}"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Import an archive made of one hand-built entry followed by a small
+    /// file, under limits that entry's data exceeds.
+    fn import_with_entry(name: &str, entry_type: tar::EntryType, data: &[u8]) -> io::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("bomb.tar.gz");
+        let enc = flate2::write::GzEncoder::new(
+            fs::File::create(&src).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(enc);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, data).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "zeshicast/one.txt", &b"1"[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let limits = ImportLimits {
+            archive_bytes: 1 << 20,
+            members: 16,
+            unpacked_bytes: 1024,
+        };
+        let target = dir.path().join("config");
+        let error = import_config_with_limits(&src, &target, limits).unwrap_err();
+        assert!(!target.exists());
+        error
+    }
+
+    #[test]
+    fn a_bomb_in_a_skipped_member_is_stopped() {
+        let data = vec![0; 1 << 20];
+        let error = import_with_entry("zeshicast/pipe", tar::EntryType::Fifo, &data);
+        assert_eq!(error.to_string(), "archive unpacks to more than 1024 bytes");
+    }
+
+    #[test]
+    fn a_huge_extension_header_is_stopped() {
+        let data = vec![b'a'; 1 << 20];
+        for entry_type in [tar::EntryType::GNULongName, tar::EntryType::XHeader] {
+            let error = import_with_entry("zeshicast/long", entry_type, &data);
+            assert_eq!(error.to_string(), "archive unpacks to more than 1024 bytes");
+        }
+    }
+
+    #[test]
+    fn an_archive_exactly_at_the_limits_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("full.tar.gz");
+        // Long names cost an extra header each.
+        let names: Vec<String> = (0..16)
+            .map(|i| format!("zeshicast/{}{i}", "n".repeat(200)))
+            .collect();
+        let content = [b'a'; 64];
+        let members: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), &content[..]))
+            .collect();
+        write_archive(&src, &members);
+
+        let limits = ImportLimits {
+            archive_bytes: 1 << 20,
+            members: 16,
+            unpacked_bytes: 16 * 64,
+        };
+        import_config_with_limits(&src, &dir.path().join("config"), limits).unwrap();
     }
 
     #[test]
@@ -1239,6 +1430,73 @@ mod tests {
             "{backups:?}"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn staging_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = staging_dir(dir.path(), ".staging-").unwrap();
+        assert_eq!(file_mode(staging.path()), 0o700);
+    }
+
+    #[test]
+    fn header_modes_do_not_widen_imported_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("modes.tar.gz");
+        let enc = flate2::write::GzEncoder::new(
+            fs::File::create(&src).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(enc);
+        let members = [
+            ("db.key", 0o666, 0o600),
+            ("zeshicast.db", 0o644, 0o600),
+            ("zeshicast.db-wal", 0o777, 0o600),
+            ("preferences.toml", 0o644, 0o600),
+            ("script.sh", 0o777, 0o755),
+            ("notes.txt", 0o664, 0o644),
+            ("unset", 0, 0o600),
+        ];
+        for (name, mode, _) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(mode);
+            builder
+                .append_data(&mut header, format!("zeshicast/{name}"), &b"1"[..])
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let config = dir.path().join("zeshicast");
+        import_config(&src, &config).unwrap();
+
+        for (name, _, expected) in members {
+            assert_eq!(file_mode(&config.join(name)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn restored_history_and_key_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("zeshicast");
+        fs::create_dir_all(&config).unwrap();
+        make_sqlite_db(&config.join("zeshicast.db"), "local history");
+        fs::write(config.join("db.key"), [3u8; 32]).unwrap();
+        for name in ["zeshicast.db", "db.key"] {
+            fs::set_permissions(config.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let src = dir.path().join("safe.tar.gz");
+        write_archive(&src, &[("zeshicast/quicklinks.txt", b"")]);
+
+        import_config(&src, &config).unwrap();
+
+        assert_eq!(file_mode(&config.join("zeshicast.db")), 0o600);
+        assert_eq!(file_mode(&config.join("db.key")), 0o600);
+        assert_eq!(
+            clipboard_texts(&config.join("zeshicast.db")),
+            ["local history"]
+        );
     }
 
     #[test]

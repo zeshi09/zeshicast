@@ -118,11 +118,23 @@ directories in `script_dirs` loads its scripts as plain user scripts
 (`origin: None`): they skip the manifest capability check and are treated as
 trusted user scripts, gated only by the shell confirmation prompt.
 
+An extension command that inserts `{{clipboard}}` anywhere (command, arguments,
+`[env]`) needs `clipboard_read`, and is shown as blocked without it.
+`{{pref:name}}` in an extension command reads only the keys its own
+`[preferences]` declares, never the rest of `preferences.toml`, and never
+Zeshicast's own `ai_api_key` and `translate_api_key`.
+<!-- test: an_extension_command_needs_clipboard_read_to_insert_the_clipboard -->
+<!-- test: an_extension_command_sees_only_the_preferences_it_declares -->
+
+These rules make the permission list say what a command template takes. They
+are not a sandbox: anything granted `shell` runs as the user and can read the
+clipboard or `preferences.toml` without asking Zeshicast.
+
 ### Permission Audit Log
 
 Every permission decision on something an extension produced is written to
 the `extension_audit` table of `zeshicast.db`: the extension id, the
-capability, a short detail (command line, URL, item id) and the outcome:
+capability, a short detail (command template, URL, item id) and the outcome:
 
 - `granted`: ran without a prompt (its risk does not ask);
 - `confirmed`: ran after the user confirmed it;
@@ -139,6 +151,10 @@ The user's own commands and built-in rows are not logged.
 Clipboard text an extension copies is logged as its length only, so the log
 does not become a second clipboard history.
 <!-- test: copied_text_is_not_written_to_the_log -->
+A command is logged as its template (`deploy {{arg:env}}`), not with the
+values filled in: those can be clipboard text or a token, and the table is not
+encrypted.
+<!-- test: substituted_values_are_not_written_to_the_audit_log -->
 Private mode does not pause the log: it is a security record, not usage
 history.
 <!-- test: private_mode_does_not_turn_off_the_extension_audit_log -->
@@ -181,7 +197,7 @@ being substituted.
 <!-- test: a_placeholder_in_a_heredoc_body_is_escaped_for_that_body -->
 <!-- test: a_quoted_delimiter_keeps_the_body_literal -->
 <!-- test: a_value_that_would_end_the_body_is_not_substituted -->
-<!-- test: two_heredocs_on_one_line_are_treated_as_expanding -->
+<!-- test: two_heredocs_on_one_line_pair_with_their_bodies_in_order -->
 <!-- test: a_placeholder_on_the_command_line_is_not_a_body -->
 
 A placeholder sitting inside a `#` comment is likewise emitted literally, since
@@ -191,13 +207,21 @@ The scanner follows structure, not just the outermost quotes (R1.6). `$( … )` 
 `$(( … ))` are scanned as fresh quoting segments, so a placeholder inside
 `"$(echo {{arg:env}})"` is escaped for the *inner* context (single-quoted), not
 for the enclosing double quotes. A `<<` inside `"…"` or `$(( … ))` is not a
-here-document operator. Placeholders inside backticks or arithmetic expansion are
-not substituted at all (the text is emitted literally), because an inner shell
-re-lexes backtick content and arithmetic expansion does not honour shell quotes;
-both cases log a warning.
+here-document operator. Placeholders inside backticks or arithmetic (`$(( … ))`,
+an array subscript, `[[ {{x}} -eq 1 ]]`) are not substituted at all (the text is
+emitted literally), because an inner shell re-lexes backtick content and bash
+evaluates arithmetic operands whatever their quoting; these cases log a warning.
 <!-- test: placeholders_inside_command_substitution_stay_quoted -->
 <!-- test: placeholders_inside_backticks_are_not_substituted -->
 <!-- test: shift_is_not_a_heredoc_inside_quotes_or_arithmetic -->
+
+The same happens wherever shells disagree on the quoting or the scanner does not
+follow it: inside `"${name:-…}"`, `case` inside `$( … )`, `$'…'` with a
+backslash, an expansion in a here-document body. From such a construct on, the
+placeholders that cannot be placed safely stay literal. To use a value there,
+assign it first: `v={{clipboard}}; echo "${v:-none}"`.
+<!-- test: values_do_not_execute_in_any_shell_construct -->
+<!-- test: values_still_reach_ordinary_shell_constructs -->
 
 The command template itself is still executable shell code. Review the whole
 template before installing a command, especially when it uses `{{clipboard}}` or

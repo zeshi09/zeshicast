@@ -53,7 +53,7 @@ Executables belong in `binaries`.
 | `filesystem` | opening local paths and `file://` URLs (implies `open_path`) |
 | `open_path` | opening local paths and `file://` URLs |
 | `clipboard_write` | putting text on the clipboard |
-| `clipboard_read` | reading clipboard history |
+| `clipboard_read` | inserting `{{clipboard}}` into a command |
 
 The manifest's `capabilities` are a **ceiling, not a grant**. A command gets
 `its own permissions ∩ the manifest's capabilities`, so a command cannot give
@@ -63,7 +63,8 @@ itself `shell` inside an extension that does not have it.
 Anything that runs code needs `shell`, and the user confirms it before it
 runs:
 
-- a shell-mode command without `shell` is shown as blocked;
+- a shell-mode command without `shell` is shown as blocked, and so is one that
+  uses `{{clipboard}}` without `clipboard_read`;
   <!-- test: gateway_denies_shell_without_capability -->
 - argv commands run a program too: they need `permissions = ["shell"]`, and
   they always ask, even though they bypass the shell;
@@ -91,7 +92,7 @@ granted, and why it is blocked, if it is.
 Every time something your extension produced asks for a capability, the
 decision goes to a permission log the user can read in the Extension Browser
 (Ctrl+B): `granted`, `confirmed`, `cancelled` or `denied`, with the
-capability and the command line, URL or item id. A reply effect your
+capability and the command template, URL or item id. A reply effect your
 manifest does not allow shows up there as `denied`. `docs/security.md`
 describes the log.
 <!-- test: every_extension_request_is_logged_with_its_outcome -->
@@ -101,7 +102,9 @@ describes the log.
 A command file has the same format as one in `~/.config/zeshicast/commands/`;
 the README documents the modes (`argv`, `shell`, `json`), arguments,
 `[preferences]`, `[env]` and placeholders. Inside an extension, their
-`permissions` are capped by the manifest.
+`permissions` are capped by the manifest, and `{{pref:name}}` reads only the
+keys the command declares under `[preferences]` (the user overrides them in
+`preferences.toml`).
 
 Placeholders (`{{query}}`, `{{arg:name}}`, `{{clipboard}}`, …) are escaped for
 the context they land in, so a typed value cannot inject shell syntax. In

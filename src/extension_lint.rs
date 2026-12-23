@@ -362,6 +362,17 @@ fn lint_command(path: &Path, manifest: &[Capability], findings: &mut Vec<Finding
             ),
         ));
     }
+    if command.reads_clipboard()
+        && !(declared.contains(&Capability::ClipboardRead)
+            && manifest.contains(&Capability::ClipboardRead))
+    {
+        findings.push(Finding::error(
+            "needs-clipboard-read",
+            path,
+            "blocked: {{clipboard}} needs \"clipboard_read\" in the command's permissions and in \
+             the manifest's capabilities",
+        ));
+    }
     for capability in declared {
         if !manifest.contains(&capability) && capability != Capability::Shell {
             findings.push(Finding::warning(
@@ -702,6 +713,28 @@ mod tests {
                 "needs-shell"
             ]
         );
+    }
+
+    #[test]
+    fn inserting_the_clipboard_needs_clipboard_read_in_both_files() {
+        let command = |permissions: &str| {
+            format!(
+                "name = \"A\"\ncommand = \"echo {{{{clipboard}}}}\"\npermissions = {permissions}\n"
+            )
+        };
+        let both = "[\"shell\", \"clipboard_read\"]";
+        for (manifest, permissions, expected) in [
+            (both, both, &[][..]),
+            (both, "[\"shell\"]", &["needs-clipboard-read"][..]),
+            ("[\"shell\"]", both, &["needs-clipboard-read"][..]),
+        ] {
+            let ext = Extension::new(
+                "clipboard",
+                &format!("{HEAD}capabilities = {manifest}\ncommands = [\"a.toml\"]\n"),
+            )
+            .file("a.toml", &command(permissions), false);
+            assert_eq!(errors(&ext.rules()), expected);
+        }
     }
 
     #[test]
