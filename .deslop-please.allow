@@ -27,3 +27,7 @@ time-in-test zeshicast::process::tests::run_capped_returns_even_if_a_pipe_holder
 time-in-test zeshicast::process::tests::sweep_until_gone
 time-in-test zeshicast::services::extension_protocol::tests::a_grandchild_holding_stdout_does_not_hang_the_timeout
 time-in-test zeshicast::services::extension_protocol::tests::lingering_child_is_reaped_after_answering
+
+# A shell nests quotes in substitutions in quotes, so the functions that follow
+# its text call each other: a recursive-descent scanner, all in one file.
+tangle zeshicast::placeholders::scan_arithmetic,zeshicast::placeholders::scan_braces,zeshicast::placeholders::scan_code,zeshicast::placeholders::scan_dollar,zeshicast::placeholders::scan_dollar_in_quotes,zeshicast::placeholders::scan_double,zeshicast::placeholders::scan_heredoc_body,zeshicast::placeholders::scan_quoted_braces,zeshicast::placeholders::scan_subscript

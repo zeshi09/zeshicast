@@ -454,6 +454,18 @@ pub fn toggle_launcher(
     }
 }
 
+// R3.1: the one place a run outcome becomes a toast. An Ok from an ordinary
+// action is silent (the action itself is the feedback); failures and refusals
+// are shown in the error style.
+pub(crate) fn report_outcome(outcome: crate::action::Outcome) {
+    match outcome {
+        crate::action::Outcome::Ok(_) => {}
+        crate::action::Outcome::Failed(reason) | crate::action::Outcome::Denied(reason) => {
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
+        }
+    }
+}
+
 fn select_first_action_row(list: &ListBox) {
     let mut index = 0;
     while let Some(row) = list.row_at_index(index) {

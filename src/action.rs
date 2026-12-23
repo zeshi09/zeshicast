@@ -1758,7 +1758,7 @@ pub(crate) struct ShellCommand {
     pub(crate) command: String,
     pub(crate) env: HashMap<String, String>,
     /// See [`ShellCommand::with_template`].
-    template: Option<String>,
+    pub(crate) template: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1767,7 +1767,7 @@ pub(crate) struct ProcessCommand {
     pub(crate) args: Vec<String>,
     pub(crate) env: HashMap<String, String>,
     /// See [`ProcessCommand::with_template`].
-    template: Option<String>,
+    pub(crate) template: Option<String>,
 }
 
 impl ProcessCommand {

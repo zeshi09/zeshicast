@@ -312,18 +312,6 @@ pub(crate) fn run_secondary_action_or_confirm<F>(
     );
 }
 
-// R3.1: the one place a run outcome becomes a toast. An Ok from an ordinary
-// action is silent (the action itself is the feedback); failures and refusals
-// are shown in the error style.
-pub(crate) fn report_outcome(outcome: crate::action::Outcome) {
-    match outcome {
-        crate::action::Outcome::Ok(_) => {}
-        crate::action::Outcome::Failed(reason) | crate::action::Outcome::Denied(reason) => {
-            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &reason);
-        }
-    }
-}
-
 // R3.1: secondary-action counterpart of report_outcome.
 pub(crate) fn report_secondary_outcome(outcome: std::io::Result<crate::app::SecondaryOutcome>) {
     match outcome {
