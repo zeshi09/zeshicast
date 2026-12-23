@@ -487,6 +487,10 @@ fn handle_view_key(
             media_view.play_pause.emit_clicked();
             glib::Propagation::Stop
         }
+        gdk::Key::space if navigation.current() == crate::ui::LauncherView::Extensions => {
+            views.extension_view.toggle_selected();
+            glib::Propagation::Stop
+        }
         // R2.13: every list view pages with PageUp/PageDown and jumps with
         // Home/End; views without a list fall through to the widget.
         gdk::Key::Page_Down => match view_list(ctx, key) {

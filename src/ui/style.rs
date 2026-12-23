@@ -267,7 +267,10 @@ fn remembered_scheme(
         return scheme;
     }
     let scheme = read();
-    known.set(Some(scheme));
+    // A failed read (the portal is still starting) is tried again next time.
+    if scheme.is_some() {
+        known.set(Some(scheme));
+    }
     scheme
 }
 
@@ -397,11 +400,11 @@ mod theme_tests {
 
     #[test]
     fn the_portal_is_asked_for_the_scheme_only_once() {
-        for answer in [Some(1), None] {
-            let known = Cell::new(None);
-            assert_eq!(remembered_scheme(&known, || answer), answer);
-            assert_eq!(remembered_scheme(&known, || panic!("asked again")), answer);
-        }
+        let known = Cell::new(None);
+        // No answer is not remembered: the portal may still be starting.
+        assert_eq!(remembered_scheme(&known, || None), None);
+        assert_eq!(remembered_scheme(&known, || Some(1)), Some(1));
+        assert_eq!(remembered_scheme(&known, || panic!("asked again")), Some(1));
     }
 
     #[test]

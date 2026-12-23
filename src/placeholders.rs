@@ -164,11 +164,9 @@ fn insert_for_shell(
         // Shell quotes are not honoured, and bash evaluates the operands.
         ShellContext::Arithmetic => return Err(Some("arithmetic expansion")),
         ShellContext::Unsafe => return Err(Some("a shell construct it cannot be quoted for")),
-        ShellContext::Unquoted if in_arithmetic_word(before) => {
-            return Err(Some("an array subscript"));
-        }
-        ShellContext::Unquoted if in_arithmetic_test(before, after) => {
-            return Err(Some("an arithmetic [[ … ]] comparison"));
+        // Quoting does not matter to bash here.
+        _ if in_arithmetic_test(before, after) => {
+            return Err(Some("an arithmetic [[ … ]] test"));
         }
         ShellContext::Unquoted | ShellContext::Double => detach_author_escape(&mut output),
         ShellContext::Single => {}
@@ -197,22 +195,6 @@ fn detach_author_escape(output: &mut String) {
     }
 }
 
-/// Whether the word `before` ends in has an open `name[`: bash evaluates an
-/// array subscript as arithmetic, which runs a `$(…)` even from a quoted value.
-fn in_arithmetic_word(before: &str) -> bool {
-    let word = before
-        .rsplit(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')'))
-        .next()
-        .unwrap_or_default();
-    word.rsplit_once('[').is_some_and(|(name, subscript)| {
-        !subscript.contains(']')
-            && name
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
-    })
-}
-
 /// Whether the value would sit in `[[ … ]]` next to an arithmetic operator:
 /// `[[ $x -eq 1 ]]` evaluates its operands like `$(( … ))` does.
 fn in_arithmetic_test(before: &str, after: &str) -> bool {
@@ -225,7 +207,7 @@ fn in_arithmetic_test(before: &str, after: &str) -> bool {
     let rest = after.split("]]").next().unwrap_or_default();
     [open, rest].iter().any(|part| {
         part.split_whitespace()
-            .any(|word| matches!(word, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"))
+            .any(|word| matches!(word, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v"))
     })
 }
 
@@ -358,6 +340,8 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
     let mut at_word_start = true;
     let mut at_command = true;
     let mut depth = 0usize;
+    // `name=( … )`: the depth its elements are at.
+    let mut array_depth = None;
 
     while let Some(&ch) = chars.get(index) {
         let next = chars.get(index + 1).copied();
@@ -366,6 +350,9 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
         at_word_start = is_word_boundary(ch);
         match ch {
             '\\' if next == Some('\n') => {
+                if continuation_joins(chars, index) {
+                    return Err(ShellContext::Unsafe.into());
+                }
                 at_word_start = started_word;
                 index += 2;
             }
@@ -408,6 +395,14 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
                     index = scan_heredoc_body(chars, index, heredoc)?;
                 }
             }
+            // An error in an array makes bash resume at the next line, even one
+            // inside our quotes; its `[index]=` is arithmetic.
+            '(' | ';' | '&' | '|' | '<' | '>' if array_depth.is_some() => {
+                return Err(ShellContext::Unsafe.into());
+            }
+            '[' if array_depth.is_some() && started_word => {
+                return Err(ShellContext::Unsafe.into());
+            }
             '<' if next == Some('<') && chars.get(index + 2) == Some(&'<') => {
                 at_command = false;
                 index += 3;
@@ -432,6 +427,9 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             '(' => {
                 at_command = true;
                 depth += 1;
+                if index > 0 && chars[index - 1] == '=' {
+                    array_depth = Some(depth);
+                }
                 index += 1;
             }
             ')' if end == CodeEnd::Paren && depth == 0 => {
@@ -443,6 +441,9 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             }
             ')' => {
                 at_command = true;
+                if array_depth == Some(depth) {
+                    array_depth = None;
+                }
                 depth = depth.saturating_sub(1);
                 index += 1;
             }
@@ -462,6 +463,15 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
                         !is_word_boundary(**ch) && !matches!(ch, '\\' | '\'' | '"' | '`' | '$')
                     })
                     .collect();
+                if let Some(name) = subscripted_name(&word) {
+                    at_command = false;
+                    index = scan_subscript(chars, index + name + 1, waiting)?;
+                    continue;
+                }
+                // `let` evaluates its arguments as arithmetic.
+                if word == "let" && at_command {
+                    return Err(ShellContext::Arithmetic.into());
+                }
                 // The `)` of a `case` pattern does not close `$( … )`.
                 if word == "case" && at_command && end == CodeEnd::Paren {
                     return Err(ShellContext::Unsafe.into());
@@ -473,6 +483,65 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
         }
     }
     Err(ShellContext::Unquoted.into())
+}
+
+/// Whether the line continuation at `index` glues its neighbours into one
+/// token (`<\` + `<EOF`), which this scan would see as two.
+fn continuation_joins(chars: &[char], index: usize) -> bool {
+    let blank = |ch: char| matches!(ch, ' ' | '\t' | '\n');
+    let before = index.checked_sub(1).map(|index| chars[index]);
+    let Some(before) = before.filter(|ch| !blank(*ch)) else {
+        // Two in a row: what is before the first one is out of sight.
+        return index >= 2 && chars[index - 1] == '\n' && chars[index - 2] == '\\';
+    };
+    match chars.get(index + 2) {
+        Some(after) if blank(*after) => false,
+        // `&&` and `|` at the end of a line, the next command on the next.
+        Some(after) => !(matches!(before, ';' | '&' | '|') && after.is_alphanumeric()),
+        None => true,
+    }
+}
+
+/// The length of `name` when `word` starts with `name[`.
+fn subscripted_name(word: &str) -> Option<usize> {
+    let name = word.split('[').next()?;
+    let identifier = name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
+    (identifier && word.len() > name.len()).then_some(name.len())
+}
+
+/// The rest of an array subscript, `name[ … ]`. bash evaluates it as arithmetic
+/// and reads it as one word, blanks and operators included; other shells end
+/// the word there, so past an operator the two no longer agree.
+fn scan_subscript(chars: &[char], mut index: usize, body_pending: bool) -> Scanned {
+    let open = |_: ShellScan| ShellScan::from(ShellContext::Arithmetic);
+    let mut depth = 1;
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\'' => index = scan_single(chars, index + 1).map_err(open)?,
+            '"' => index = scan_double(chars, index + 1, body_pending).map_err(open)?,
+            '`' => index = scan_backtick(chars, index + 1).map_err(open)?,
+            '$' => index = scan_dollar(chars, index, body_pending).map_err(open)?,
+            '\\' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '#' => {
+                return Err(ShellContext::Unsafe.into());
+            }
+            '[' => {
+                depth += 1;
+                index += 1;
+            }
+            ']' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    Err(ShellContext::Arithmetic.into())
 }
 
 /// The rest of `'…'`.
@@ -515,11 +584,12 @@ fn scan_backtick(chars: &[char], mut index: usize) -> Scanned {
 /// An unquoted `$` at `index` and what it introduces.
 fn scan_dollar(chars: &[char], index: usize, body_pending: bool) -> Scanned {
     match chars.get(index + 1) {
-        // `$'…'`: backslash escapes in bash, a plain `'…'` elsewhere. Only
-        // the same thing to both when it is closed and has no backslash.
+        // `$'…'`: backslash escapes in bash, a plain `'…'` elsewhere. Both end
+        // at the same quote unless it is escaped (`\'`).
         Some('\'') => {
             let end = scan_single(chars, index + 2).map_err(|_| ShellContext::Unsafe)?;
-            if chars[index..end].contains(&'\\') {
+            let escapes = chars[..end - 1].iter().rev().take_while(|ch| **ch == '\\');
+            if escapes.count() % 2 == 1 {
                 return Err(ShellContext::Unsafe.into());
             }
             Ok(end)
@@ -532,6 +602,11 @@ fn scan_dollar(chars: &[char], index: usize, body_pending: bool) -> Scanned {
 /// A `$` at `index` inside double quotes or a here-document body.
 fn scan_dollar_in_quotes(chars: &[char], index: usize, body_pending: bool) -> Scanned {
     match (chars.get(index + 1), chars.get(index + 2)) {
+        // A line continuation inside `$(`, `$((` or `${`.
+        (Some('\\'), Some('\n')) => Err(ShellContext::Unsafe.into()),
+        (Some('('), Some('\\')) if chars.get(index + 3) == Some(&'\n') => {
+            Err(ShellContext::Unsafe.into())
+        }
         (Some('('), Some('(')) => scan_arithmetic(chars, index + 3, body_pending),
         (Some('('), _) => scan_code(chars, index + 2, CodeEnd::Paren, body_pending),
         (Some('{'), _) => scan_quoted_braces(chars, index + 2),
@@ -555,6 +630,9 @@ fn scan_arithmetic(chars: &[char], mut index: usize, body_pending: bool) -> Scan
     let mut depth = 2;
     while let Some(&ch) = chars.get(index) {
         match ch {
+            '\\' if chars.get(index + 1) == Some(&'\n') => {
+                return Err(ShellContext::Unsafe.into());
+            }
             '\\' => index += 2,
             '(' => {
                 depth += 1;
@@ -567,7 +645,14 @@ fn scan_arithmetic(chars: &[char], mut index: usize, body_pending: bool) -> Scan
                     return Ok(index);
                 }
             }
-            '"' => index = scan_double(chars, index + 1, body_pending).map_err(open)?,
+            '"' => {
+                let end = scan_double(chars, index + 1, body_pending).map_err(open)?;
+                // A plain character to dash and busybox: they count these.
+                if chars[index..end].iter().any(|ch| matches!(ch, '(' | ')')) {
+                    return Err(ShellContext::Unsafe.into());
+                }
+                index = end;
+            }
             '`' => index = scan_backtick(chars, index + 1).map_err(open)?,
             '$' => index = scan_dollar(chars, index, body_pending).map_err(open)?,
             // The two readings differ from here: a quote or a comment only
@@ -587,6 +672,9 @@ fn scan_arithmetic(chars: &[char], mut index: usize, body_pending: bool) -> Scan
 
 /// The rest of an unquoted `${ … }`, whose quotes work as usual.
 fn scan_braces(chars: &[char], start: usize, body_pending: bool) -> Scanned {
+    if !starts_parameter(chars, start) {
+        return Err(ShellContext::Unsafe.into());
+    }
     let takes_value = has_word_operator(&chars[start.min(chars.len())..]);
     let open = |scan: ShellScan| {
         if takes_value {
@@ -598,6 +686,9 @@ fn scan_braces(chars: &[char], start: usize, body_pending: bool) -> Scanned {
     let mut index = start;
     while let Some(&ch) = chars.get(index) {
         match ch {
+            '\\' if chars.get(index + 1) == Some(&'\n') => {
+                return Err(ShellContext::Unsafe.into());
+            }
             '\\' => index += 2,
             '}' => return Ok(index + 1),
             '\'' => index = scan_single(chars, index + 1).map_err(open)?,
@@ -609,6 +700,14 @@ fn scan_braces(chars: &[char], start: usize, body_pending: bool) -> Scanned {
         }
     }
     Err(open(ShellContext::Unquoted.into()))
+}
+
+/// Whether `${` starts an expansion. bash 5.3 runs `${ cmd; }` and `${|cmd; }`,
+/// which end at another `}` than an expansion would.
+fn starts_parameter(chars: &[char], start: usize) -> bool {
+    chars
+        .get(start)
+        .is_none_or(|ch| !ch.is_whitespace() && !matches!(ch, '|' | '(' | '\\'))
 }
 
 /// Whether `${` is followed by a plain name and an operator that takes a word
@@ -629,11 +728,35 @@ fn has_word_operator(chars: &[char]) -> bool {
 /// followed past it only where they agree.
 fn scan_quoted_braces(chars: &[char], mut index: usize) -> Scanned {
     let unsafe_here = |_: ShellScan| ShellScan::from(ShellContext::Unsafe);
+    if !starts_parameter(chars, index) {
+        return Err(ShellContext::Unsafe.into());
+    }
     while let Some(&ch) = chars.get(index) {
         match ch {
+            '\\' if chars.get(index + 1) == Some(&'\n') => {
+                return Err(ShellContext::Unsafe.into());
+            }
             '\\' => index += 2,
             '}' => return Ok(index + 1),
-            '\'' | '"' | '\n' => return Err(ShellContext::Unsafe.into()),
+            // A closed pair around plain text or `$name` ends at the same
+            // place whether or not the shell takes it for quotes.
+            '\'' | '"' => {
+                let rest = &chars[index + 1..];
+                let length = rest
+                    .iter()
+                    .position(|other| *other == ch)
+                    .ok_or(ShellContext::Unsafe)?;
+                let plain = rest[..length].iter().enumerate().all(|(at, inner)| {
+                    let expands = matches!(rest.get(at + 1), Some('(' | '{' | '[' | '\'' | '"'));
+                    !matches!(inner, '\'' | '"' | '\\' | '`' | '{' | '}' | '\n')
+                        && !(*inner == '$' && expands)
+                });
+                if !plain {
+                    return Err(ShellContext::Unsafe.into());
+                }
+                index += length + 2;
+            }
+            '\n' => return Err(ShellContext::Unsafe.into()),
             '`' => index = scan_backtick(chars, index + 1).map_err(unsafe_here)?,
             '$' => index = scan_dollar_in_quotes(chars, index, true).map_err(unsafe_here)?,
             _ => index += 1,
@@ -1579,6 +1702,31 @@ mod tests {
             ("echo $(( $(echo {{clipboard}}) ))", "a[$(echo PWNED >&2)]"),
             ("[[ {{clipboard}} -eq 1 ]]", "a[$(echo PWNED >&2)]"),
             ("a[{{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
+            ("a[1 + {{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
+            ("a[\"$i\" + {{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
+            ("a['{{clipboard}}']=1", "a[$(echo PWNED >&2)]"),
+            ("a[$(echo {{clipboard}})]=1", "a[$(echo PWNED >&2)]"),
+            ("a=([{{clipboard}}]=1)", "a[$(echo PWNED >&2)]"),
+            ("let x={{clipboard}}", "a[$(echo PWNED >&2)]"),
+            ("[[ \"{{clipboard}}\" -eq 1 ]]", "a[$(echo PWNED >&2)]"),
+            ("[[ -v {{clipboard}} ]]", "a[$(echo PWNED >&2)]"),
+            (
+                "a[x<<2]=1; cat <<EOF\n{{clipboard}}\nEOF",
+                "x\nEOF\necho PWNED >&2",
+            ),
+            ("cat <\\\n<EOF\n{{clipboard}}\nEOF", SUBSTITUTION),
+            ("echo \"$\\\n(echo {{clipboard}})\"", "; echo PWNED >&2"),
+            ("$\\\n{{clipboard}}", "\\'\necho PWNED >&2\n#"),
+            (
+                "false && echo $(( 1 \"))\" )) {{clipboard}}",
+                "\"\necho PWNED >&2\n",
+            ),
+            (
+                "x=${ echo a # it's\n}; echo 'x} {{clipboard}}'",
+                "; echo PWNED >&2;",
+            ),
+            ("a=(1 && 2); echo {{clipboard}}", "\necho PWNED >&2\n"),
+            ("x=((1)); echo {{clipboard}}", "\necho PWNED >&2\n"),
             ("a\\\n#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
             ("echo $(true)#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
         ];
@@ -1637,6 +1785,30 @@ mod tests {
                 "cat <<EOF | grep 'a b'\n${HOME} a b\nEOF\n",
             ),
             ("echo $'x' {{query}}", "echo $'x' 'a b'"),
+            ("printf $'a\\tb\\n' {{query}}", "printf $'a\\tb\\n' 'a b'"),
+            (
+                "echo \"${x:-\"default\"}\" {{query}}",
+                "echo \"${x:-\"default\"}\" 'a b'",
+            ),
+            (
+                "echo \"${x#\"$prefix\"}\" {{query}}",
+                "echo \"${x#\"$prefix\"}\" 'a b'",
+            ),
+            ("echo \"${x:-'d'}\" {{query}}", "echo \"${x:-'d'}\" 'a b'"),
+            ("jq .items[{{query}}]", "jq .items['a b']"),
+            (
+                "a=(1 2 {{query}}); echo {{query}}",
+                "a=(1 2 'a b'); echo 'a b'",
+            ),
+            (
+                "echo \"${a[1]}\" ${#a[@]} {{query}}",
+                "echo \"${a[1]}\" ${#a[@]} 'a b'",
+            ),
+            ("a[1]=2; echo {{query}}", "a[1]=2; echo 'a b'"),
+            (
+                "cd / &&\\\necho \\\n  {{query}}",
+                "cd / &&\\\necho \\\n  'a b'",
+            ),
         ] {
             assert_eq!(expand_placeholders_shell(template, &ctx), expected);
         }

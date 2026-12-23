@@ -18,6 +18,23 @@ pub struct ExtensionBrowserView {
     pub summary: Label,
 }
 
+impl ExtensionBrowserView {
+    /// Flip the selected row's switch, unless it is blocked.
+    pub fn toggle_selected(&self) {
+        let Some(row) = self.list.selected_row() else {
+            return;
+        };
+        let selected = self
+            .toggles
+            .iter()
+            .map(|(_, switch)| switch)
+            .find(|switch| switch.is_ancestor(&row) && switch.is_sensitive());
+        if let Some(switch) = selected {
+            switch.set_active(!switch.is_active());
+        }
+    }
+}
+
 /// Recount the summary from the switches.
 pub fn update_active_summary(summary: &Label, toggles: &[(EntryKey, gtk::Switch)]) {
     let active = toggles
@@ -293,6 +310,8 @@ fn extension_row(command: &CommandSummary) -> (gtk::ListBoxRow, gtk::Switch) {
     let icon_box = GtkBox::new(Orientation::Vertical, 0);
     icon_box.set_width_request(32);
     icon_box.set_height_request(32);
+    // The icon's own hexpand would otherwise give this box half the row.
+    icon_box.set_hexpand(false);
     icon_box.add_css_class("control-card-icon");
     if on {
         icon_box.add_css_class("active");
@@ -333,6 +352,9 @@ fn extension_row(command: &CommandSummary) -> (gtk::ListBoxRow, gtk::Switch) {
         format!("permissions: {}", command.permissions.join(", "))
     };
     meta.push(permission_text);
+    if command.blocked {
+        meta.push("blocked, a permission is missing".to_string());
+    }
 
     let meta_text = meta.join(" - ");
     let subtitle_text = if command.description.is_empty() {

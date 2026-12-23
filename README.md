@@ -274,7 +274,7 @@ Enter        Run selected result (opens form panel for commands with missing arg
              (Preferences → General → "Enter on clipboard & snippets": Paste/Copy)
 Ctrl+Enter   Copy selected value
 Ctrl+K       Action panel — pin, unpin, set alias, secondary actions
-Ctrl+B       Extension browser — list all custom commands
+Ctrl+B       Extension browser — list custom commands, switch them on or off (Space)
 Ctrl+,       Preferences editor — UI, privacy, AI, translate, integration settings
 Ctrl+D       Dashboard — clock, system, network, audio, media, notifications
 Ctrl+T       System Monitor — load, memory, disk, temperatures, top processes
@@ -586,6 +586,10 @@ pause/disable clipboard capture, disable image capture, or adjust retention.
 `zeshicast --export` excludes API keys and secret-like preference keys by
 default; pass `--include-secrets` only for trusted backups.
 
+A command, script or binary switched off in the Extension browser (Ctrl+B) is
+left out of the search and of `--cmd`; the list is kept in
+`~/.config/zeshicast/disabled.txt`.
+
 See [docs/security.md](docs/security.md) and [docs/privacy.md](docs/privacy.md)
 for the full threat model and storage policy.
 
@@ -658,8 +662,8 @@ until the input is complete. Shell and JSON producer commands run through
 > inject commands. `--env {{arg:env}}`, `--env "{{arg:env}}"` and
 > `'prefix {{arg:env}}'` are equally safe; prefer the unquoted form for
 > readability. A placeholder inside a here-document body is escaped for that
-> body too; the one case that cannot be made safe — a value containing a line
-> equal to the delimiter — is left unsubstituted rather than injected. See
+> body too. Where no escaping is safe (a value containing a line equal to the
+> delimiter, arithmetic, `"${name:-…}"`), the placeholder stays as text. See
 > [docs/security.md](docs/security.md#placeholder-handling) for the exact rules.
 
 `[env]` values are expanded with the same placeholders as `command` and injected

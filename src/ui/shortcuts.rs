@@ -55,6 +55,8 @@ pub(crate) enum ShortcutAction {
     MoveDashboard,
     ActivateDashboard,
     PlayPause,
+    /// Switch the selected extension entry on or off.
+    ToggleEntry,
     SnapWindow,
 }
 
@@ -107,6 +109,7 @@ impl ShortcutAction {
         Self::MoveDashboard,
         Self::ActivateDashboard,
         Self::PlayPause,
+        Self::ToggleEntry,
         Self::SnapWindow,
     ];
 }
@@ -340,6 +343,12 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     ),
     view(
         LauncherView::Extensions,
+        "Space",
+        "On / off",
+        ShortcutAction::ToggleEntry,
+    ),
+    view(
+        LauncherView::Extensions,
         "Esc",
         "Back",
         ShortcutAction::Back,
@@ -460,6 +469,7 @@ fn acts_on_selection(action: ShortcutAction) -> bool {
             | ShortcutAction::SwitchAudioLists
             | ShortcutAction::ActivateAudio
             | ShortcutAction::PlayPause
+            | ShortcutAction::ToggleEntry
     )
 }
 

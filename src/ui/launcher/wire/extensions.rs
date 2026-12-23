@@ -58,6 +58,13 @@ fn wire_switches(ctx: &LauncherContext) {
                 }
             }
             if let Some(toggles) = toggles.upgrade() {
+                // Entries that share a name share the setting.
+                let now = launcher.borrow().is_entry_enabled(&key);
+                for (_, twin) in toggles.iter().filter(|(other, _)| *other == key) {
+                    if twin.is_sensitive() {
+                        twin.set_active(now);
+                    }
+                }
                 crate::ui::update_active_summary(&summary, &toggles);
             }
         });

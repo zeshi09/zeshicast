@@ -9,10 +9,56 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-24
+
 ### Changed
 
 - System monitor: pressure, GPU and disk I/O are cards like the other metrics,
   not a text table under them.
+- **Extensions:** a command that uses `{{clipboard}}` needs `clipboard_read` in
+  its `permissions` and in the manifest; without it the command is shown as
+  blocked. `{{pref:name}}` reads only the keys the command declares under
+  `[preferences]`, not all of `preferences.toml`. Your own commands are not
+  affected.
+- The switches in the Extensions view work (they only dimmed the row before): a
+  switched-off command, script or binary leaves the search and `--cmd`, and
+  stays off after a restart. Space flips the selected row.
+- Placeholders inside arithmetic, `"${name:-…}"` and other shell constructs
+  where no quoting is safe are left as text. Assign the value first
+  (`v={{clipboard}}; echo "${v:-none}"`).
+- "Run in terminal" is offered only for real commands, and passes their
+  environment.
+
+### Fixed
+
+- A clipboard or typed value could run as shell code from some command
+  templates: two here-documents on one line, a partly quoted delimiter, a
+  backslash before the placeholder in a here-document, nested quotes in
+  `"${…}"`, `case` inside `$(…)`, nested arithmetic.
+- A wrong database key could be accepted after a usage write, or an old one kept
+  after `--reset-encrypted-data` while the daemon runs, and new history
+  rows were then encrypted with it.
+- The permission log stores a command's template, not the clipboard text or
+  tokens filled into it.
+- Importing a small archive that unpacks to a huge one stops at the limit;
+  imported and exported files are readable by you only; your history is kept
+  when the daemon is running during an import.
+- The export without secrets leaves out `env` however it is written in a command
+  file, and copies such as `preferences.toml.bad-…` that still hold keys.
+- A malformed D-Bus reply (media player, network, Bluetooth, power, keyring)
+  no longer crashes the daemon.
+- One notification can no longer take unlimited memory with its text, actions
+  or icon; a transient one hidden by Do Not Disturb is closed.
+- File search watches the remaining folders when one of them (such as Desktop)
+  does not exist.
+- An alias finds apps, files, snippets and other entries even when the typed
+  word does not match their name. `--cmd run` runs exactly the entry it names.
+- Theme, font and GPU settings apply when saved, without a restart.
+- The selected audio device stays selected while the view updates; Page Up and
+  Page Down move by a page instead of jumping to an end.
+- `zeshicast --dmenu --password` no longer waits for input on stdin.
+- A slow JSON command no longer replaces the results of a newer one, and a
+  blocked script is refused instead of being logged as run.
 
 ## [0.7.1] — 2026-12-21
 

@@ -191,7 +191,15 @@ fn cipher_for_with(
     clock: &impl Clock,
 ) -> Result<Arc<Cipher>, KeyError> {
     if let Some(cipher) = cached_cipher(config_dir) {
-        return Ok(cipher);
+        if stored_check
+            .as_deref()
+            .is_some_and(|check| opens_check(&cipher, check))
+        {
+            return Ok(cipher);
+        }
+        // Another process reset or replaced the encrypted data: this key is
+        // not the database's any more.
+        forget(config_dir);
     }
     let found = match read_key_file(config_dir)? {
         Some(key) => Some((key, KeyStore::File)),
@@ -764,6 +772,31 @@ mod tests {
         assert!(matches!(open(), Err(KeyError::Lost(_))));
         assert!(existing_cipher(dir.path(), check.clone()).is_none());
         assert!(matches!(open(), Err(KeyError::Lost(_))));
+        forget(dir.path());
+    }
+
+    /// `--reset-encrypted-data` in another process removes the check value and
+    /// the key; a daemon that kept its cached key sealed rows nobody could open.
+    #[test]
+    fn a_cached_key_is_dropped_when_the_database_was_reset() {
+        let dir = temp("reset-elsewhere");
+        let saved = std::cell::RefCell::new(None);
+        let open = |check: Option<Vec<u8>>| {
+            cipher_for(dir.path(), check, Some(KeyStore::File), |check, _| {
+                *saved.borrow_mut() = Some(check.to_vec());
+                Ok(())
+            })
+            .unwrap()
+        };
+        let first = open(None);
+        let check = saved.borrow_mut().take();
+        assert!(Arc::ptr_eq(&first, &open(check)), "still cached");
+
+        std::fs::remove_file(dir.path().join(KEY_FILE)).unwrap();
+        let second = open(None);
+        let check = saved.borrow_mut().take().expect("a new check is saved");
+        assert!(opens_check(&second, &check));
+        assert!(!opens_check(&first, &check));
         forget(dir.path());
     }
 

@@ -236,7 +236,9 @@ fn copy_config_file(
         // An unreadable or unparseable command fails the export: archived as
         // it is it could carry tokens, left out it would be lost on import.
         // The parser's message quotes the line, so it is not repeated here.
-        let content = fs::read_to_string(path)?;
+        let content = fs::read_to_string(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
         let stripped = strip_env_table(&content).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -247,7 +249,8 @@ fn copy_config_file(
                 ),
             )
         })?;
-        return fs::write(dest_path, stripped);
+        fs::write(dest_path, stripped)?;
+        return fs::set_permissions(dest_path, fs::metadata(path)?.permissions());
     }
     fs::copy(path, dest_path)?;
     if name == KEY_FILE {
@@ -296,7 +299,8 @@ fn snapshot_database(source: &Path, dest: &Path) -> io::Result<()> {
 /// from a corrupt file, a temporary one, an editor's `deploy.toml.bak`. It holds
 /// the secrets of the original and nothing loads it.
 fn is_stray_toml_copy(name: &str) -> bool {
-    name.contains(".toml") && !name.ends_with(".toml")
+    let extra_preferences = name.starts_with("preferences") && name != "preferences.toml";
+    extra_preferences || (name.contains(".toml") && !name.ends_with(".toml"))
 }
 
 /// `commands/*.toml` (custom commands) and `extensions/*/extension.toml`.
@@ -319,15 +323,31 @@ fn is_command_toml(relative: &Path) -> bool {
 /// `env` keeps its text (and comments) as it is.
 fn strip_env_table(content: &str) -> Result<String, toml::de::Error> {
     let mut table = content.parse::<toml::Table>()?;
-    if !remove_env(&mut table) {
+    let mut changed = table.remove("env").is_some();
+    changed |= remove_env(&mut table);
+    // Emptied, not removed: the command still declares that it reads the key.
+    if let Some(toml::Value::Table(preferences)) = table.get_mut("preferences") {
+        for (key, value) in preferences.iter_mut() {
+            if is_secret_preference_key(key) && value.as_str() != Some("") {
+                *value = toml::Value::String(String::new());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
         return Ok(content.to_string());
     }
     Ok(table.to_string())
 }
 
-/// Drop every `env` key, nested ones too: a token is a token wherever it sits.
+/// Drop every nested `env` table: a token is a token wherever it sits. A plain
+/// `env = "prod"` below the top level is some other setting.
 fn remove_env(table: &mut toml::Table) -> bool {
-    let mut removed = table.remove("env").is_some();
+    let is_table = |value: &toml::Value| value.is_table() || value.is_array();
+    let mut removed = table.get("env").is_some_and(is_table);
+    if removed {
+        table.remove("env");
+    }
     for (_, value) in table.iter_mut() {
         removed |= remove_env_in(value);
     }
@@ -781,6 +801,7 @@ mod tests {
             ".preferences.toml.tmp-1",
             "commands/deploy.toml.bak",
             "commands/deploy.toml~",
+            "preferences-old.toml",
         ];
         for copy in copies {
             fs::write(config.join(copy), "ai_api_key = \"sk-secret\"\n").unwrap();
@@ -866,6 +887,14 @@ mod tests {
     fn a_command_without_env_keeps_its_text() {
         let content = "# my note\nname = 'x'   # env = secret?\n\n[[arguments]]\nname = \"env\"\n";
         assert_eq!(strip_env_table(content).unwrap(), content);
+    }
+
+    #[test]
+    fn a_command_keeps_its_preferences_without_their_secrets() {
+        let content = "[preferences]\nenv = \"prod\"\ndeploy_token = \"SECRET\"\n";
+        let table: toml::Table = strip_env_table(content).unwrap().parse().unwrap();
+        assert_eq!(table["preferences"]["env"].as_str(), Some("prod"));
+        assert_eq!(table["preferences"]["deploy_token"].as_str(), Some(""));
     }
 
     #[test]

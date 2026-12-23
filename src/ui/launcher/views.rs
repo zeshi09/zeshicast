@@ -531,9 +531,8 @@ pub(crate) fn show_extension_view(
     extension_list: &ListBox,
 ) {
     navigation.push(crate::ui::LauncherView::Extensions);
-    if let Some(row) = extension_list.row_at_index(0) {
-        extension_list.select_row(Some(&row));
-    }
+    // The first row is a group header, which cannot be selected.
+    super::select_first_action_row(extension_list);
     extension_list.grab_focus();
 }
 

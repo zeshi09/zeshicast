@@ -219,7 +219,10 @@ The same happens wherever shells disagree on the quoting or the scanner does not
 follow it: inside `"${name:-…}"`, `case` inside `$( … )`, `$'…'` with a
 backslash, an expansion in a here-document body. From such a construct on, the
 placeholders that cannot be placed safely stay literal. To use a value there,
-assign it first: `v={{clipboard}}; echo "${v:-none}"`.
+assign it first: `v={{clipboard}}; echo "${v:-none}"`. Do not do that for
+arithmetic: bash runs a `$(…)` in what `$(( v ))`, `${a[$v]}`, `test -v "$v"`,
+`printf -v` or `read` is given, however it was quoted, and Zeshicast cannot
+prevent it. Check that the value is a number first.
 <!-- test: values_do_not_execute_in_any_shell_construct -->
 <!-- test: values_still_reach_ordinary_shell_constructs -->
 

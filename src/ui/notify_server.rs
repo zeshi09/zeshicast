@@ -289,10 +289,12 @@ fn handle_method_call(
                         critical,
                     },
                 );
-            } else if transient {
-                // Do Not Disturb: it is never shown, so it is over now, and
-                // so is an earlier card it was replacing.
-                crate::services::notifications::expire_transient(id);
+            } else {
+                // Do Not Disturb: a transient one is never shown, so it is
+                // over now. An earlier card this one replaced is out of date.
+                if transient {
+                    crate::services::notifications::expire_transient(id);
+                }
                 super::osd::hide_notification_toast(id);
             }
         }
