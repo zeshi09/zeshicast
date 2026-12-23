@@ -246,7 +246,9 @@ Dashboard:
 
 System Monitor:
 
-- Metric cards for load, memory, disk, temp.
+- Every metric is a card, on one four-column grid: CPU, Memory, Disk, Network;
+  under them Pressure, GPU and Disk I/O (two columns, a row per disk). No
+  bare text rows between the cards and the process list.
 - Scrollable process list.
 - Per-process memory bars.
 - Terminate selected process action.

@@ -9,6 +9,11 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Changed
+
+- System monitor: pressure, GPU and disk I/O are cards like the other metrics,
+  not a text table under them.
+
 ## [0.7.1] — 2026-12-21
 
 ### Fixed

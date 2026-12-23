@@ -1285,7 +1285,7 @@ dropdown.clipboard-filter arrow {
   font-size: 20px;
 }
 
-/* PSI, IO and GPU: a compact table of 22px rows. */
+/* Pressure, disk I/O and GPU cards: a compact table of 22px rows. */
 .metric-table-name {
   min-height: 22px;
   font-size: 12px;
@@ -1296,7 +1296,8 @@ dropdown.clipboard-filter arrow {
 .metric-table-cell {
   min-height: 22px;
   font-size: 12px;
-  color: @fg_secondary;
+  font-feature-settings: "tnum" 1;
+  color: @window_fg_color;
 }
 
 /* ════════════════════════════════════════════════════════════

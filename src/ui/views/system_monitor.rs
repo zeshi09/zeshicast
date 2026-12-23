@@ -80,8 +80,10 @@ pub struct SystemMonitorView {
     pub memory_detail: Label,
     /// "255 of 468 GiB".
     pub disk_detail: Label,
-    /// PSI, disk and GPU lines (Q7.3), rebuilt on each refresh.
+    /// The second row of cards: pressure, GPU and disk I/O (Q7.3).
     pub metrics: GtkBox,
+    /// Its labels and bars, updated in place on each refresh.
+    pub detail_cards: Rc<RefCell<DetailCards>>,
     pub list: ListBox,
     pub kill: Button,
     pub sort: Button,
@@ -164,7 +166,7 @@ pub fn system_monitor_view(
     let disk_graph = metric_graph();
 
     let metrics = GtkBox::new(Orientation::Vertical, 0);
-    metrics.set_margin_top(14);
+    metrics.set_margin_top(10);
     overview.append(&metrics);
 
     let sep_line = gtk::Separator::new(Orientation::Horizontal);
@@ -214,6 +216,7 @@ pub fn system_monitor_view(
         memory_detail,
         disk_detail,
         metrics,
+        detail_cards: Rc::default(),
         list,
         displayed_processes: Rc::new(RefCell::new(Vec::new())),
         kill,
@@ -440,9 +443,10 @@ pub fn set_system_monitor_snapshot(
     view.net_rx.set_text(&rx);
     view.net_tx.set_text(&tx);
     view.net_unit.set_text(unit);
-    set_metric_lines(
+    set_detail_cards(
         &view.metrics,
-        &crate::services::poll_cache::cached_metrics(),
+        &view.detail_cards,
+        &detail_cards(&crate::services::poll_cache::cached_metrics()),
     );
     view.disk.set_text(
         &snapshot
@@ -486,98 +490,225 @@ pub fn set_system_monitor_snapshot(
     );
 }
 
-/// One row of the metrics grid: its name, then one cell per column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MetricRow {
-    name: &'static str,
-    cells: Vec<String>,
+/// One card of the second row: a heading, then a figure with a level bar
+/// (the GPU), a small table, or both.
+#[derive(Debug, Clone, PartialEq)]
+struct DetailCard {
+    title: &'static str,
+    /// The end of the heading: the driver, the averaging window.
+    detail: String,
+    /// Columns it takes of [`CARD_COLUMNS`].
+    span: i32,
+    figure: Option<String>,
+    /// 0 to 1, a bar under the figure.
+    level: Option<f64>,
+    /// Each row: a name, then its values.
+    rows: Vec<Vec<String>>,
 }
 
-/// PSI, disk and GPU data as grid rows, one cell per column instead of text
-/// joined with separators; a part without data has no row (Q7.3).
-fn metric_rows(metrics: &crate::services::system_metrics::MetricsSnapshot) -> Vec<MetricRow> {
-    let mut rows = Vec::new();
-    let pressure: Vec<String> = [
+/// The second row keeps the columns of the four stat cards above it.
+const CARD_COLUMNS: i32 = 4;
+
+/// What a refresh cannot change in place: title, span, figure, bar, and the
+/// cells of each table row.
+type CardShape = (&'static str, i32, bool, bool, Vec<usize>);
+
+impl DetailCard {
+    fn shape(&self) -> CardShape {
+        (
+            self.title,
+            self.span,
+            self.figure.is_some(),
+            self.level.is_some(),
+            self.rows.iter().map(Vec::len).collect(),
+        )
+    }
+
+    /// Every text that changes, in the order the labels are built.
+    fn texts(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.detail)
+            .chain(&self.figure)
+            .chain(self.rows.iter().flatten())
+    }
+}
+
+/// The built second row. A refresh sets these texts and bars; the cards are
+/// rebuilt only when their shape changes (a disk appears), since a new card
+/// plays its entrance again.
+#[derive(Default)]
+pub struct DetailCards {
+    shape: Vec<CardShape>,
+    labels: Vec<Label>,
+    bars: Vec<ProgressBar>,
+}
+
+/// Pressure, GPU and disk data as cards; a part without data has no card
+/// (Q7.3).
+fn detail_cards(metrics: &crate::services::system_metrics::MetricsSnapshot) -> Vec<DetailCard> {
+    use crate::services::system_metrics::rate;
+    let mut cards = Vec::new();
+    let pressure: Vec<Vec<String>> = [
         ("CPU", metrics.pressure.cpu),
-        ("Mem", metrics.pressure.memory),
+        ("Memory", metrics.pressure.memory),
         ("IO", metrics.pressure.io),
     ]
     .iter()
-    .filter_map(|(name, pressure)| pressure.map(|p| format!("{name} {:.1}%", p.some_avg10)))
+    .filter_map(|(name, pressure)| {
+        pressure.map(|p| vec![name.to_string(), format!("{:.1}%", p.some_avg10)])
+    })
     .collect();
     if !pressure.is_empty() {
-        rows.push(MetricRow {
-            name: "PSI",
-            cells: pressure,
-        });
-    }
-    for disk in &metrics.disks {
-        rows.push(MetricRow {
-            name: "IO",
-            cells: vec![
-                disk.name.clone(),
-                format!(
-                    "R {}",
-                    crate::services::system_metrics::rate(disk.read_bytes_per_sec)
-                ),
-                format!(
-                    "W {}",
-                    crate::services::system_metrics::rate(disk.write_bytes_per_sec)
-                ),
-                format!("{:.0}% busy", disk.busy_percent),
-            ],
+        cards.push(DetailCard {
+            title: "Pressure",
+            detail: "last 10 s".to_string(),
+            span: 1,
+            figure: None,
+            level: None,
+            rows: pressure,
         });
     }
     for gpu in &metrics.gpus {
-        let mut cells = vec![gpu.driver.clone()];
-        if let Some(busy) = gpu.busy_percent {
-            cells.push(format!("{busy}%"));
-        }
-        if let (Some(used), Some(total)) = (gpu.vram_used_mib, gpu.vram_total_mib) {
-            cells.push(format!("VRAM {used} / {total} MiB"));
+        let vram = gpu.vram_used_mib.zip(gpu.vram_total_mib);
+        let mut rows = Vec::new();
+        if let Some((used, total)) = vram {
+            rows.push(vec![
+                "VRAM".to_string(),
+                of_total(used * 1024, total * 1024),
+            ]);
         }
         if let Some((current, max)) = gpu.clock_mhz {
-            cells.push(format!("{current} / {max} MHz"));
+            rows.push(vec!["Clock".to_string(), format!("{current} / {max} MHz")]);
         }
-        if cells.len() > 1 {
-            rows.push(MetricRow { name: "GPU", cells });
+        if gpu.busy_percent.is_none() && rows.is_empty() {
+            continue;
         }
+        cards.push(DetailCard {
+            title: "GPU",
+            detail: gpu.driver.clone(),
+            span: 1,
+            figure: gpu.busy_percent.map(|busy| format!("{busy}%")),
+            level: vram
+                .filter(|(_, total)| *total > 0)
+                .map(|(used, total)| (used as f64 / total as f64).clamp(0.0, 1.0)),
+            rows,
+        });
     }
-    rows
+    // Last: disk rates need two samples, so this card can come later than the
+    // others and must not move them.
+    if !metrics.disks.is_empty() {
+        cards.push(DetailCard {
+            title: "Disk I/O",
+            detail: String::new(),
+            span: 2,
+            figure: None,
+            level: None,
+            rows: metrics
+                .disks
+                .iter()
+                .map(|disk| {
+                    vec![
+                        disk.name.clone(),
+                        format!("R {}", rate(disk.read_bytes_per_sec)),
+                        format!("W {}", rate(disk.write_bytes_per_sec)),
+                        format!("{:.0}% busy", disk.busy_percent),
+                    ]
+                })
+                .collect(),
+        });
+    }
+    cards
 }
 
-/// The PSI, disk and GPU rows as one grid, rebuilt on each refresh.
-fn set_metric_lines(
-    container: &GtkBox,
-    metrics: &crate::services::system_metrics::MetricsSnapshot,
-) {
+/// Show `cards` in `container`, reusing the built ones when only their
+/// values changed.
+fn set_detail_cards(container: &GtkBox, built: &RefCell<DetailCards>, cards: &[DetailCard]) {
+    let mut built = built.borrow_mut();
+    let shape: Vec<CardShape> = cards.iter().map(DetailCard::shape).collect();
+    if shape != built.shape {
+        *built = build_detail_cards(container, cards);
+        built.shape = shape;
+    }
+    for (label, text) in built
+        .labels
+        .iter()
+        .zip(cards.iter().flat_map(DetailCard::texts))
+    {
+        label.set_text(text);
+    }
+    for (bar, level) in built.bars.iter().zip(cards.iter().filter_map(|c| c.level)) {
+        bar.set_fraction(level);
+    }
+}
+
+/// Build the widgets of `cards`; [`set_detail_cards`] fills in the values.
+fn build_detail_cards(container: &GtkBox, cards: &[DetailCard]) -> DetailCards {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
-    let rows = metric_rows(metrics);
-    if rows.is_empty() {
-        return;
+    let mut built = DetailCards::default();
+    if cards.is_empty() {
+        return built;
     }
-    // A compact table: 22px rows, fixed columns (direction C).
     let grid = gtk::Grid::new();
-    grid.set_column_spacing(12);
-    for (row, line) in rows.iter().enumerate() {
-        let name = Label::new(Some(line.name));
-        name.add_css_class("metric-table-name");
-        name.set_width_chars(5);
-        name.set_xalign(0.0);
-        grid.attach(&name, 0, row as i32, 1, 1);
-        for (col, text) in line.cells.iter().enumerate() {
-            let cell = Label::new(Some(text));
-            cell.add_css_class("metric-table-cell");
-            cell.set_width_chars(16);
-            cell.set_max_width_chars(22);
-            cell.set_xalign(0.0);
-            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            grid.attach(&cell, col as i32 + 1, row as i32, 1, 1);
+    grid.set_column_homogeneous(true);
+    grid.set_column_spacing(10);
+    grid.set_row_spacing(10);
+    let (mut column, mut line) = (0, 0);
+    for card in cards {
+        if column + card.span > CARD_COLUMNS {
+            (column, line) = (0, line + 1);
         }
+        let (widget, detail, figure) = stat_card(card.title);
+        built.labels.push(detail);
+        figure.set_visible(card.figure.is_some());
+        if card.figure.is_some() {
+            built.labels.push(figure);
+        }
+        if card.level.is_some() {
+            let bar = ProgressBar::new();
+            bar.add_css_class("dashboard-metric-bar");
+            bar.set_hexpand(true);
+            widget.append(&bar);
+            built.bars.push(bar);
+        }
+        widget.append(&card_table(&card.rows, &mut built.labels));
+        grid.attach(&widget, column, line, card.span, 1);
+        column += card.span;
+    }
+    // Without disk or GPU data the others keep their column width.
+    if line == 0 && column < CARD_COLUMNS {
+        let rest = GtkBox::new(Orientation::Horizontal, 0);
+        grid.attach(&rest, column, 0, CARD_COLUMNS - column, 1);
     }
     container.append(&grid);
+    built
+}
+
+/// A card's rows: names on the left, values right-aligned in columns.
+fn card_table(rows: &[Vec<String>], labels: &mut Vec<Label>) -> gtk::Grid {
+    let table = gtk::Grid::new();
+    table.set_column_spacing(12);
+    for (line, cells) in rows.iter().enumerate() {
+        for column in 0..cells.len() {
+            let cell = Label::new(None);
+            if column == 0 {
+                cell.add_css_class("metric-table-name");
+                cell.set_xalign(0.0);
+                cell.set_hexpand(true);
+                cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            } else {
+                cell.add_css_class("metric-table-cell");
+                cell.set_xalign(1.0);
+                // Wide enough for "R 999 KB/s": the columns do not jump.
+                if cells.len() > 2 {
+                    cell.set_width_chars(11);
+                }
+            }
+            table.attach(&cell, column as i32, line as i32, 1, 1);
+            labels.push(cell);
+        }
+    }
+    table
 }
 
 /// "25.6 of 62.7 GiB": used and total in the total's unit, the unit once.
@@ -1044,9 +1175,10 @@ mod tests {
     }
 
     #[test]
-    fn metric_rows_use_one_cell_per_column() {
-        use crate::services::system_metrics::{DiskRate, MetricsSnapshot, Pressure};
+    fn detail_cards_group_pressure_disks_and_gpu() {
+        use crate::services::system_metrics::{DiskRate, GpuSnapshot, MetricsSnapshot, Pressure};
         let mut metrics = MetricsSnapshot::default();
+        assert!(detail_cards(&metrics).is_empty());
         metrics.pressure.cpu = Some(Pressure {
             some_avg10: 1.5,
             full_avg10: None,
@@ -1057,15 +1189,35 @@ mod tests {
             write_bytes_per_sec: 10.0,
             busy_percent: 3.2,
         });
-        let rows = metric_rows(&metrics);
-        assert_eq!(rows[0].name, "PSI");
-        assert_eq!(rows[0].cells, vec!["CPU 1.5%"]);
-        assert_eq!(rows[1].name, "IO");
+        metrics.gpus.push(GpuSnapshot {
+            driver: "amdgpu".into(),
+            busy_percent: Some(4),
+            vram_used_mib: Some(4096),
+            vram_total_mib: Some(16384),
+            clock_mhz: None,
+        });
+        let cards = detail_cards(&metrics);
+        let titles: Vec<_> = cards.iter().map(|card| card.title).collect();
+        assert_eq!(titles, ["Pressure", "GPU", "Disk I/O"]);
+        assert_eq!(cards.iter().map(|c| c.span).sum::<i32>(), CARD_COLUMNS);
+        assert_eq!(cards[0].rows, [["CPU", "1.5%"]]);
         assert_eq!(
-            rows[1].cells,
-            vec!["nvme0n1", "R 2 KB/s", "W 10 B/s", "3% busy"]
+            cards[2].rows,
+            [["nvme0n1", "R 2 KB/s", "W 10 B/s", "3% busy"]]
         );
-        assert!(metric_rows(&MetricsSnapshot::default()).is_empty());
+        assert_eq!(cards[1].figure.as_deref(), Some("4%"));
+        assert_eq!(cards[1].level, Some(0.25));
+        assert_eq!(cards[1].rows, [["VRAM", "4.0 of 16.0 GiB"]]);
+
+        // New values keep the built cards; a new disk rebuilds them.
+        let shape = |m: &MetricsSnapshot| -> Vec<CardShape> {
+            detail_cards(m).iter().map(DetailCard::shape).collect()
+        };
+        let before = shape(&metrics);
+        metrics.disks[0].busy_percent = 80.0;
+        assert_eq!(shape(&metrics), before);
+        metrics.disks.push(metrics.disks[0].clone());
+        assert_ne!(shape(&metrics), before);
     }
 
     #[test]
