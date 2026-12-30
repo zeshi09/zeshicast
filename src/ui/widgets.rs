@@ -104,8 +104,8 @@ pub fn scrollable_list(list: &ListBox) -> ScrolledWindow {
     scroller
 }
 
-/// Whether the focus sits in an open popover (a drop-down's list). The
-/// window's capture controller sees keys before the popover does.
+/// Whether the focus sits in an open popover. A drop-down's list takes its keys
+/// before the window's capture controller; a popover without autohide does not.
 pub(crate) fn focus_in_popover(window: &impl IsA<gtk::Root>) -> bool {
     window
         .focus()
@@ -731,8 +731,8 @@ pub fn section_header(title: &str) -> ListBoxRow {
     row.set_selectable(false);
     row.set_activatable(false);
     // Also used outside a ListBox (Audio), where a Tab landing on such a row
-    // trips an assertion in GTK.
-    row.set_focusable(false);
+    // trips an assertion in GTK (it asks `can-focus`, not `focusable`).
+    row.set_can_focus(false);
 
     let label = Label::new(Some(title));
     label.add_css_class("section-header");

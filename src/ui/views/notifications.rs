@@ -303,7 +303,8 @@ fn full_text(summary: &str, body: Option<&str>) -> String {
     let text = match body {
         Some(body) if !body.is_empty() => format!("{summary}\n{body}"),
         _ => summary.to_string(),
-    };
+    }
+    .replace("\r\n", "\n");
     let lines = text
         .lines()
         .take(TOOLTIP_LINES)

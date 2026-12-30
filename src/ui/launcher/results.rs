@@ -491,7 +491,12 @@ pub(crate) fn render_results(
                 ctr.set_text(&text);
                 ctr.set_visible(true);
             }
-            None => ctr.set_visible(false),
+            None => {
+                // Not shown (the list says it), but read out by a11y.
+                let searched = !query.trim().is_empty();
+                ctr.set_text(if searched { "No results" } else { "" });
+                ctr.set_visible(false);
+            }
         }
     }
 }
@@ -554,13 +559,15 @@ pub(crate) fn set_raw_result_actions(
     actions: Vec<Action>,
     query: &str,
     empty_message: &str,
+    launcher: &Rc<RefCell<Zeshicast>>,
 ) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
 
     for action in &actions {
-        list.append(&crate::ui::result_row(action, false));
+        let pastes = launcher.borrow().enter_pastes(action);
+        list.append(&crate::ui::result_row(action, pastes));
     }
 
     if actions.is_empty() {

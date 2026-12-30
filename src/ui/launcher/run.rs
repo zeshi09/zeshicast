@@ -73,10 +73,11 @@ pub(crate) fn run_json_command_action_or_confirm(
     entry: &Entry,
     list: &ListBox,
     results: &Rc<RefCell<Results>>,
+    launcher: &Rc<RefCell<Zeshicast>>,
     action: Action,
 ) {
     if !action.risk.requires_confirmation() {
-        run_json_command_action_async(entry, list, results, action);
+        run_json_command_action_async(entry, list, results, launcher, action);
         return;
     }
 
@@ -86,6 +87,7 @@ pub(crate) fn run_json_command_action_or_confirm(
     let entry = entry.clone();
     let list = list.clone();
     let results = Rc::clone(results);
+    let launcher = Rc::clone(launcher);
     let audited = action.clone();
     crate::ui::confirm_action_panel(
         window,
@@ -94,7 +96,7 @@ pub(crate) fn run_json_command_action_or_confirm(
         &detail,
         &words.button,
         move || {
-            run_json_command_action_async(&entry, &list, &results, action.clone());
+            run_json_command_action_async(&entry, &list, &results, &launcher, action.clone());
         },
     );
 }
@@ -109,6 +111,7 @@ fn run_json_command_action_async(
     entry: &Entry,
     list: &ListBox,
     results: &Rc<RefCell<Results>>,
+    launcher: &Rc<RefCell<Zeshicast>>,
     action: Action,
 ) {
     let Some(command) = action.json_command_data().cloned() else {
@@ -131,18 +134,27 @@ fn run_json_command_action_async(
         ],
         &query,
         "No JSON results",
+        launcher,
     );
 
     let entry = entry.clone();
     let list = list.clone();
     let results = Rc::clone(results);
+    let launcher = Rc::clone(launcher);
     let run = JSON_RUNS.with(crate::ui::worker::Generation::begin);
     crate::ui::worker::spawn_blocking_then(
         move || crate::search::commands::run_json_command_actions(&command),
         move |actions| {
             let latest = JSON_RUNS.with(|runs| runs.is_current(run));
             if latest && entry.text().as_str() == query {
-                set_raw_result_actions(&results, &list, actions, &query, "No JSON results");
+                set_raw_result_actions(
+                    &results,
+                    &list,
+                    actions,
+                    &query,
+                    "No JSON results",
+                    &launcher,
+                );
             }
         },
     );

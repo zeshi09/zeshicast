@@ -28,6 +28,7 @@ pub(crate) fn latin_keyval(keycode: u32) -> Option<gdk::Key> {
 pub(crate) fn handle_key(
     ctx: &LauncherContext,
     enter_gate: &Rc<EnterGate>,
+    controller: &gtk::EventControllerKey,
     key: gdk::Key,
     state: gdk::ModifierType,
 ) -> glib::Propagation {
@@ -158,11 +159,17 @@ pub(crate) fn handle_key(
             if let Some(action) = crate::ui::shortcuts::global_shortcut(key, state) {
                 return run_global_shortcut(ctx, action);
             }
-            // R2.6: a printable key typed while the focus sits on a row (after a
-            // click) goes back to the search entry and reaches it: the event
-            // proceeds to whichever widget now holds the focus.
-            if should_refocus_search(entry.has_focus(), key, state) {
+            // R2.6: a printable key typed while the focus sits on a row or a
+            // button goes back to the search entry and reaches it. The event
+            // is on its way to the old widget, so it is handed over here.
+            let search_has_focus = crate::ui::widgets::holds_focus(entry);
+            if should_refocus_search(search_has_focus, key, state) {
                 entry.grab_focus_without_selecting();
+                if let Some(text) = entry.delegate()
+                    && controller.forward(&text)
+                {
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         }
@@ -468,7 +475,13 @@ fn handle_view_key(
             if navigation.current() == crate::ui::LauncherView::Clipboard
                 && crate::ui::widgets::holds_focus(&views.clipboard_view.list) =>
         {
-            views.clipboard_view.filter.grab_focus();
+            let backward =
+                key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+            if backward {
+                ctx.chrome.back_btn.grab_focus();
+            } else {
+                views.clipboard_view.filter.grab_focus();
+            }
             // The key is ours, so GTK does not turn the focus ring on itself.
             gtk::prelude::GtkWindowExt::set_focus_visible(window, true);
             glib::Propagation::Stop

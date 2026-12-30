@@ -125,8 +125,8 @@ the section under a version heading and tags it `vX.Y.Z`.
   shipped: a circle or an empty box.
 - Wi-Fi: a new password replaces the one in the saved network instead of adding
   a second profile, and an attempt that times out is cancelled.
-- Rows in Snippets, Network and Notifications follow the density setting: every
-  list is 52px tall, 44px in compact.
+- Rows in Snippets, Network and Notifications follow the density setting: at
+  least 52px tall, 44px in compact.
 - Headers, footer, cards and previews share one 20px edge on both sides, and the
   footer keys no longer jump when Actions opens.
 - Figures in the Dashboard and System monitor cards sit on one line, and
@@ -153,6 +153,12 @@ the section under a version heading and tags it `vX.Y.Z`.
   the field.
 - Dashboard: Tab returns from the back button to the cards.
 - Clipboard: a filter with no matches says so instead of "Nothing copied yet".
+- A very long command in a confirmation scrolls instead of pushing the buttons
+  off the screen, and a line break in a command's title is shown as a space.
+- The first letter typed while a result row or a button has the focus is no
+  longer lost.
+- Enter or Space right after opening Media no longer goes back.
+- Preferences: the arrow keys in the section list change the page.
 
 ## [0.7.2] — 2026-12-24
 

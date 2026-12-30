@@ -323,6 +323,12 @@ pub(crate) fn wire_chrome(ctx: &LauncherContext) {
                 crate::ui::LauncherView::Network => Some(Some("network")),
                 _ => Some(None),
             });
+            if !shows_search {
+                // Hiding a focused search moves the focus to the next control,
+                // the back button, and Space or Enter would then leave the
+                // view just opened. The view takes the focus if it wants it.
+                gtk::prelude::GtkWindowExt::set_focus(&hints_ctx.window, None::<&gtk::Widget>);
+            }
             entry_cb.set_visible(shows_search);
             action_bar_cb.set_visible(is_root);
             back_btn_cb.set_visible(!shows_search);
@@ -363,12 +369,12 @@ pub(crate) fn wire_keys(ctx: &LauncherContext, enter_gate: &Rc<EnterGate>) {
     let key_ctx = ctx.clone();
     let enter_gate = Rc::clone(enter_gate);
     let key_controller = EventControllerKey::new();
-    key_controller.connect_key_pressed(move |_, key, keycode, state| {
+    key_controller.connect_key_pressed(move |controller, key, keycode, state| {
         // Match shortcuts against the Latin-layout keyval so Ctrl+O etc. work
         // when the active keyboard layout is non-Latin (e.g. Cyrillic). The
         // real event still reaches the entry unchanged, so typing is intact.
         let key = latin_keyval(keycode).unwrap_or(key);
-        handle_key(&key_ctx, &enter_gate, key, state)
+        handle_key(&key_ctx, &enter_gate, controller, key, state)
     });
     // Capture phase: intercept navigation keys (Return, Up/Down, Ctrl-shortcuts)
     // before the focused search Entry consumes them. Otherwise GtkText eats

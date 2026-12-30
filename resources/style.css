@@ -1060,7 +1060,7 @@ dropdown > button:hover,
   background: alpha(@window_fg, 0.060);
   border: 1px solid transparent;
   font-size: __SUBTITLE_SIZE__px;
-  color: alpha(@window_fg, 0.760);
+  color: alpha(@window_fg, 0.850);
   transition: background 100ms ease;
 }
 
@@ -1402,7 +1402,7 @@ button.media-btn-skip {
 
 button.media-btn-skip:hover {
   background: alpha(@window_fg, 0.080);
-  color: alpha(@window_fg, 0.760);
+  color: alpha(@window_fg, 0.850);
 }
 
 /* Inner seek buttons: bare glyphs like the skips (direction C); a circle
@@ -1674,7 +1674,7 @@ scrollbar slider:hover {
 
 .network-disconnect-btn:hover {
   background: alpha(@window_fg, 0.110);
-  color: alpha(@window_fg, 0.800);
+  color: alpha(@window_fg, 0.850);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1827,7 +1827,7 @@ window.osd-window,
 
 .osd-notification-body {
   font-size: __SUBTITLE_SIZE__px;
-  color: alpha(@window_fg, 0.72);
+  color: @fg_secondary;
   margin-top: 2px;
 }
 

@@ -177,6 +177,8 @@ pub(super) fn show_media_view(
         &crate::services::poll_cache::cached_media_snapshot(),
     );
     navigation.push(crate::ui::LauncherView::Media);
+    // Without a player the button is insensitive and nothing takes the focus.
+    media_view.play_pause.grab_focus();
 }
 
 /// Open the script result view and claim it for the run that is about to

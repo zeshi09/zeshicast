@@ -231,7 +231,7 @@ system suspend            Suspend machine
 system settings           Open desktop settings
 system restart            Reboot
 system power              Power off
-proc firefox              Search processes and build kill actions
+proc firefox              Search processes and terminate them
 audio vol                 Volume up/down, mute, mic mute
 audio brightness          Brightness up/down
 media next                MPRIS playback controls over D-Bus
@@ -906,7 +906,7 @@ Action UX          primary action, secondary actions, action panel (Ctrl+K)
 Clipboard history  GTK daemon records text + images; thumbnails, copy-back
 Placeholders       {{query}} {{arg:}} {{pref:}} {{clipboard}} {{date}} {{calc:}}
 System actions     lock, suspend, settings, restart, power off
-Process actions    search running processes, build kill actions
+Process actions    search running processes, terminate them
 Audio actions      volume up/down, mute, mic mute, brightness
 Network actions    Wi-Fi toggle, network settings
 Niri actions       screenshot, workspaces, window control (niri msg)

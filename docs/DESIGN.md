@@ -55,8 +55,8 @@ the order of their best match, and the selected row shows what Enter does ("Open
 ## Words
 
 One word per thing, wherever it is named. The verb of a row is the same in the
-row, the first row of Actions, its footer and the confirmation
-(`src/action/verb.rs`).
+row, the first row of Actions and its footer (`src/action/verb.rs`); a
+confirmation is more exact ("Run" on the "Power off" row, then "Power off").
 
 | Thing | Word | Not |
 | --- | --- | --- |

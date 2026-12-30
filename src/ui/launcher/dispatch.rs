@@ -82,6 +82,7 @@ pub(crate) fn dispatch_action(ctx: &LauncherContext, action: Action) {
                 &ctx.entry,
                 &ctx.list,
                 &ctx.results,
+                &ctx.launcher,
                 action,
             );
         }

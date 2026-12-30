@@ -82,8 +82,15 @@ fn show_confirmation_panel_inner<F, C>(
     detail.set_wrap(true);
     detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     detail.set_xalign(0.0);
-    detail.set_margin_bottom(8);
-    root.append(&detail);
+    // A very long command scrolls: the buttons stay on the screen.
+    let detail_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .child(&detail)
+        .build();
+    detail_scroll.set_margin_bottom(8);
+    root.append(&detail_scroll);
 
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);

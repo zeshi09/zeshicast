@@ -894,12 +894,12 @@ pub fn name_conflict_message(owner: Option<&str>) -> String {
     match owner {
         Some(owner) => format!(
             "{owner} already handles notifications, so zeshicast's history and \
-             Do not disturb are off. Stop {owner}, or turn off Notification \
-             features in Preferences → Extensions."
+             Do not disturb are off. Stop {owner}, or turn off Notifications \
+             in Preferences → Features."
         ),
         None => "Another notification daemon is running, so zeshicast's history and \
-                 Do not disturb are off. Stop it, or turn off Notification features \
-                 in Preferences → Extensions."
+                 Do not disturb are off. Stop it, or turn off Notifications \
+                 in Preferences → Features."
             .to_string(),
     }
 }

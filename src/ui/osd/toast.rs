@@ -98,6 +98,8 @@ pub fn show_toast_for(
     message: &str,
     duration_ms: Option<u64>,
 ) {
+    // The reader says all of it, without the mark.
+    let spoken = message.trim();
     let mut message = toast_text(message);
     if message.is_empty() {
         return;
@@ -135,7 +137,7 @@ pub fn show_toast_for(
         ToastKind::Error => Urgency::Important,
         ToastKind::Neutral | ToastKind::Success => Urgency::Polite,
     };
-    announce(&message, urgency);
+    announce(spoken, urgency);
 }
 
 /// How long a toast stays once the pointer left it with `left` of its own

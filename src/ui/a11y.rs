@@ -48,7 +48,7 @@ pub(crate) fn labelled_by<W: IsA<gtk::Accessible>>(widget: &W, label: &gtk::Labe
 pub(crate) enum Urgency {
     /// After the current sentence.
     Polite,
-    /// Before anything else that waits: errors.
+    /// At once: errors.
     Important,
 }
 
@@ -71,9 +71,10 @@ pub(crate) fn announce(message: &str, urgency: Urgency) {
     else {
         return;
     };
+    // `Low` "might be read only on the user's request" (GTK docs).
     let priority = match urgency {
-        Urgency::Polite => gtk::AccessibleAnnouncementPriority::Low,
-        Urgency::Important => gtk::AccessibleAnnouncementPriority::Medium,
+        Urgency::Polite => gtk::AccessibleAnnouncementPriority::Medium,
+        Urgency::Important => gtk::AccessibleAnnouncementPriority::High,
     };
     speaker.announce(message, priority);
 }
@@ -136,7 +137,6 @@ pub(crate) fn announce_results(
             };
             let count = counter
                 .upgrade()
-                .filter(|counter| counter.is_visible())
                 .map(|counter| counter.text().to_string())
                 .unwrap_or_default();
             let said = last.replace(Some((title.clone(), kind.clone(), count.clone())));

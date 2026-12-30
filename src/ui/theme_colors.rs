@@ -36,6 +36,9 @@ impl Rgba {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ThemeSource {
     pub(super) window: Rgb,
+    /// A theme may make the window see-through; the measuring takes it as
+    /// opaque, because what is behind it is unknown.
+    pub(super) window_alpha: f64,
     pub(super) fg: Rgba,
     pub(super) accent: Rgb,
     pub(super) accent_fill: Rgb,
@@ -56,6 +59,7 @@ impl ThemeSource {
         };
         Self {
             window: parse(window),
+            window_alpha: 1.0,
             fg,
             accent: parse(accent),
             accent_fill: parse("#3584e4"),
@@ -66,23 +70,30 @@ impl ThemeSource {
     /// The first defined name counts: libadwaita's, which adw-gtk3 and Stylix
     /// use too, then the ones in GTK's own theme.
     pub(super) fn from_lookup(lookup: impl Fn(&str) -> Option<Rgba>) -> Self {
-        let first = |names: [&str; 2]| names.into_iter().find_map(&lookup);
-        let window = first(["window_bg_color", "theme_bg_color"]).map(|color| color.rgb);
-        let stock = Self::stock(window.is_none_or(|window| luminance(window) < 0.18));
-        let window = window.unwrap_or(stock.window);
+        let first = |names: &[&str]| names.iter().find_map(|name| lookup(name));
+        let own_window = first(&["window_bg_color", "theme_bg_color"]);
+        // "transparent" is black with no opacity: it says nothing about the hue.
+        let seen = own_window.filter(|color| color.alpha > 0.0);
+        let stock = Self::stock(seen.is_none_or(|color| luminance(color.rgb) < 0.18));
+        let window = seen.map_or(stock.window, |color| color.rgb);
         // An accent with opacity is seen over the window.
-        let solid =
-            |names, fallback: Rgb| first(names).map_or(fallback, |color| color.over(window, 1.0));
+        let solid = |names: &[&str], fallback: Rgb| {
+            first(names).map_or(fallback, |color| color.over(window, 1.0))
+        };
         Self {
             window,
-            fg: first(["window_fg_color", "theme_fg_color"]).unwrap_or(stock.fg),
-            accent: solid(["accent_color", "theme_selected_bg_color"], stock.accent),
+            window_alpha: own_window.map_or(1.0, |color| color.alpha),
+            fg: first(&["window_fg_color", "theme_fg_color"]).unwrap_or(stock.fg),
+            accent: solid(
+                &["accent_color", "accent_bg_color", "theme_selected_bg_color"],
+                stock.accent,
+            ),
             accent_fill: solid(
-                ["accent_bg_color", "theme_selected_bg_color"],
+                &["accent_bg_color", "theme_selected_bg_color"],
                 stock.accent_fill,
             ),
             on_accent: solid(
-                ["accent_fg_color", "theme_selected_fg_color"],
+                &["accent_fg_color", "theme_selected_fg_color"],
                 stock.on_accent,
             ),
         }
@@ -95,6 +106,39 @@ impl ThemeSource {
 
     fn solid_fg(&self) -> Rgb {
         self.fg.over(self.window, 1.0)
+    }
+
+    /// White on a dark window, black on a light one: where a colour moves to
+    /// gain contrast and keep its hue.
+    fn pole(&self) -> Rgb {
+        if self.is_dark() { [1.0; 3] } else { [0.0; 3] }
+    }
+
+    /// The window colour as the stylesheet writes it.
+    pub(super) fn window_css(&self) -> String {
+        if self.window_alpha < 1.0 {
+            Rgba {
+                rgb: self.window,
+                alpha: self.window_alpha,
+            }
+            .css()
+        } else {
+            hex(self.window)
+        }
+    }
+
+    /// The theme with its foreground strengthened until text at `opacity`
+    /// reads on a row tinted by `tint`. The fainter tiers then fit below it,
+    /// so a title never ends up weaker than its subtitle.
+    pub(super) fn with_readable_fg(mut self, opacity: f64, tint: f64) -> Self {
+        let own = self.fg;
+        let at = |rgb| Rgba { rgb, ..own };
+        let rgb = moved_until(own.rgb, self.pole(), 100, |rgb| {
+            let row = at(rgb).over(self.window, tint);
+            contrast(at(rgb).over(row, opacity), row) >= TEXT_CONTRAST
+        });
+        self.fg = at(rgb.unwrap_or(self.pole()));
+        self
     }
 }
 
@@ -138,15 +182,16 @@ fn moved_until(from: Rgb, to: Rgb, limit: u32, enough: impl Fn(Rgb) -> bool) -> 
 }
 
 /// `color` as text on every one of `surfaces`: itself when it is readable
-/// there, else with as little of the theme's foreground mixed in as needed.
+/// there, else with as little black or white mixed in as needed. (Towards the
+/// theme's foreground a dim theme would lose the hue and still not read.)
 pub(super) fn readable(color: Rgb, source: &ThemeSource, surfaces: &[Rgb]) -> Rgb {
-    let fg = source.solid_fg();
-    moved_until(color, fg, 100, |color| {
+    let pole = source.pole();
+    moved_until(color, pole, 100, |color| {
         surfaces
             .iter()
             .all(|surface| contrast(color, *surface) >= TEXT_CONTRAST)
     })
-    .unwrap_or(fg)
+    .unwrap_or(pole)
 }
 
 /// The accent fill and the text on it. The theme's pair, with the fill moved a
@@ -189,6 +234,7 @@ mod tests {
     fn source(window: &str, fg: &str, accent: &str) -> ThemeSource {
         ThemeSource {
             window: parse(window),
+            window_alpha: 1.0,
             fg: Rgba::opaque(parse(fg)),
             accent: parse(accent),
             accent_fill: parse(accent),
@@ -212,6 +258,55 @@ mod tests {
             assert!(contrast(text, row) >= TEXT_CONTRAST, "{accent}");
             assert_ne!(text, theme.accent);
         }
+    }
+
+    #[test]
+    fn a_dim_theme_keeps_the_hue_of_its_accent() {
+        // Solarized Light: its own foreground is 4.48:1 on a card.
+        let theme = source("#fdf6e3", "#586e75", "#268bd2");
+        let card = theme.fg.over(theme.window, 0.085);
+        let [r, g, b] = readable(theme.accent, &theme, &[theme.window, card]);
+        assert!(contrast([r, g, b], card) >= TEXT_CONTRAST);
+        assert!(b > g && g > r && b - r > 0.4, "still blue: {r} {g} {b}");
+    }
+
+    #[test]
+    fn a_dim_foreground_is_strengthened_and_a_strong_one_left_alone() {
+        for (window, fg) in [("#fdf6e3", "#586e75"), ("#002b36", "#839496")] {
+            let theme = source(window, fg, "#268bd2").with_readable_fg(0.85, 0.07);
+            let row = theme.fg.over(theme.window, 0.07);
+            assert!(contrast(theme.fg.over(row, 0.85), row) >= TEXT_CONTRAST);
+            assert_ne!(theme.fg.rgb, parse(fg));
+        }
+        for dark in [true, false] {
+            let stock = ThemeSource::stock(dark);
+            assert_eq!(stock.with_readable_fg(0.85, 0.07), stock);
+        }
+    }
+
+    #[test]
+    fn a_see_through_window_stays_see_through() {
+        let with = |color| ThemeSource::from_lookup(|n| (n == "window_bg_color").then_some(color));
+        let cream = with(Rgba {
+            rgb: parse("#fdf6e3"),
+            alpha: 0.55,
+        });
+        assert_eq!(cream.window_css(), "rgba(253, 246, 227, 0.550)");
+        assert!(!cream.is_dark());
+        let nothing = with(Rgba {
+            rgb: [0.0; 3],
+            alpha: 0.0,
+        });
+        assert_eq!(nothing.window, ThemeSource::stock(true).window);
+        assert!(nothing.window_css().ends_with("0.000)"));
+    }
+
+    #[test]
+    fn a_theme_with_only_an_accent_fill_lends_it_to_the_text() {
+        let theme = ThemeSource::from_lookup(|name| {
+            (name == "accent_bg_color").then(|| Rgba::opaque(parse("#e63333")))
+        });
+        assert_eq!(hex(theme.accent), "#e63333");
     }
 
     #[test]

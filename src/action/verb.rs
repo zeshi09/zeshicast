@@ -14,8 +14,14 @@ impl Action {
         if pastes {
             return "Paste";
         }
-        // An application is opened, however its entry is started.
-        if matches!(self.category.as_str(), "App" | "Window" | "File") {
+        // An application is opened, however its entry is started. A command
+        // names its own category, so that alone does not make it a file.
+        let runs_code = self.risk == ActionRisk::Shell
+            || matches!(
+                self.kind,
+                ActionKind::JsonCommand(_) | ActionKind::ExtensionItem { .. }
+            );
+        if !runs_code && matches!(self.category.as_str(), "App" | "Window" | "File") {
             return "Open";
         }
         match &self.kind {
@@ -127,6 +133,8 @@ mod tests {
         assert_eq!(action("Clipboard", "x", copy).primary_verb(true), "Paste");
         let kill = action("Process", "Terminate x (1)", shell()).with_risk(ActionRisk::ProcessKill);
         assert_eq!(kill.primary_verb(false), "Terminate");
+        let disguised = action("File", "notes.txt", shell()).with_risk(ActionRisk::Shell);
+        assert_eq!(disguised.primary_verb(false), "Run");
     }
 
     #[test]

@@ -156,6 +156,10 @@ const DANGER_TINT_ALPHA: [&str; 2] = ["0.10", "0.16"];
 /// The accent tint under an active chip or the mode badge.
 const ACCENT_TINT_ALPHA: &str = "0.16";
 
+/// The faintest the stylesheet writes primary text; anything quieter uses the
+/// `@fg_secondary` and `@fg_tertiary` tokens.
+const STRONG_ALPHA: f64 = 0.85;
+
 /// Every colour token of the stylesheet, computed for one theme.
 #[derive(Debug, PartialEq, Eq)]
 struct ThemePalette {
@@ -189,6 +193,7 @@ impl ThemePalette {
         use theme_colors::{TEXT_CONTRAST, hex, over, readable, strong_enough};
 
         let i = if source.is_dark() { 0 } else { 1 };
+        let source = &source.with_readable_fg(STRONG_ALPHA, number(FOCUSED_CARD_ALPHA));
         let (window, fg) = (source.window, source.fg);
         let row = fg.over(window, number(SELECTED_ALPHA[i]));
         let card = fg.over(window, number(FILL_ALPHA[i]));
@@ -205,7 +210,7 @@ impl ThemePalette {
 
         let tier = |alpha: &str| strong_enough(number(alpha), fg, row, TEXT_CONTRAST);
         Self {
-            window: hex(window),
+            window: source.window_css(),
             fg: fg.css(),
             accent: hex(source.accent),
             amber: hex(amber),
@@ -442,6 +447,7 @@ mod theme_tests {
         // Stylix writes a fixed dark palette; the scheme setting may be light.
         let stylix = ThemeSource {
             window: theme_colors::parse("#181818"),
+            window_alpha: 1.0,
             fg: Rgba::opaque(theme_colors::parse("#d8d8d8")),
             accent: theme_colors::parse("#7cafc2"),
             accent_fill: theme_colors::parse("#7cafc2"),
@@ -517,6 +523,33 @@ mod theme_tests {
         );
         assert!(!css.contains("__"), "a placeholder was not replaced");
         assert!(css.contains("min-height: 40px"));
+    }
+
+    #[test]
+    fn text_fainter_than_the_strong_tier_uses_a_token() {
+        let css = include_str!("../../resources/style.css");
+        let alphas = css.lines().filter_map(|line| {
+            let value = line.trim().strip_prefix("color: alpha(@window_fg, ")?;
+            value.strip_suffix(");")?.parse::<f64>().ok()
+        });
+        for alpha in alphas {
+            assert!(alpha >= STRONG_ALPHA, "{alpha}");
+        }
+    }
+
+    #[test]
+    fn a_title_is_never_weaker_than_its_subtitle() {
+        for (window, fg) in [("#fdf6e3", "#586e75"), ("#002b36", "#839496")] {
+            let source = ThemeSource {
+                window: theme_colors::parse(window),
+                fg: Rgba::opaque(theme_colors::parse(fg)),
+                ..ThemeSource::stock(false)
+            };
+            let palette = ThemePalette::derive(&source);
+            let secondary = number(&palette.fg_secondary_alpha);
+            assert!(secondary <= STRONG_ALPHA, "{secondary}");
+            assert!(number(&palette.fg_tertiary_alpha) <= secondary);
+        }
     }
 
     #[test]

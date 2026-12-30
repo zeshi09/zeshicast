@@ -687,7 +687,9 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     sidebar_scroller.set_vexpand(true);
 
     let stack_clone = content_stack.clone();
-    sidebar.connect_row_activated(move |_, row| {
+    // Selected, not only activated: the arrows change the page as well.
+    sidebar.connect_row_selected(move |_, row| {
+        let Some(row) = row else { return };
         let index = row.index() as usize;
         if let Some(section) = PREFERENCE_SECTIONS.get(index) {
             stack_clone.set_visible_child_name(section.name);
@@ -769,6 +771,21 @@ mod tests {
         for key in ["ai_endpoint", "ai_model", "ollama_model", "ai_provider"] {
             assert!(ai.keys.iter().any(|(listed, _)| *listed == key), "{key}");
         }
+    }
+
+    /// `services::notifications` sends people to Preferences → Features.
+    #[test]
+    fn the_features_section_holds_the_notifications_switch() {
+        let features = PREFERENCE_SECTIONS
+            .iter()
+            .find(|section| section.name == "Features")
+            .expect("Preferences → Features");
+        assert!(
+            features
+                .keys
+                .iter()
+                .any(|(_, label)| *label == "Notifications")
+        );
     }
 
     #[test]
