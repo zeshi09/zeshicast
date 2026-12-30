@@ -49,8 +49,30 @@ something says so instead of the chip (`set_footer_context`: "3 entries",
 "503 processes", "Workspace 1"). Plain lists (Clipboard, Notifications) do not
 offer "Move ↑ ↓". The search bar ends with the result count ("33
 results"); typing groups the results (Applications, Commands, Windows, …) in
-the order of their best match, and the selected row shows "Open ↵" instead of
-its kind.
+the order of their best match, and the selected row shows what Enter does ("Open ↵",
+"Run ↵", "Paste ↵") instead of its kind.
+
+## Words
+
+One word per thing, wherever it is named. The verb of a row is the same in the
+row, the first row of Actions, its footer and the confirmation
+(`src/action/verb.rs`).
+
+| Thing | Word | Not |
+| --- | --- | --- |
+| The settings view | Preferences (General, Appearance, Keyboard, Features, AI, Privacy, About) | Settings |
+| One item of the clipboard history | clipboard entry | item |
+| Ending a process (SIGTERM) | Terminate | Kill |
+| Enter on an application, file, link, view or window | Open | Run |
+| Enter on a command or script | Run | Open |
+| Enter on a value | Copy, or Paste when it pastes | |
+
+A confirmation asks about the action and its object ("Power off?"), its button
+repeats the verb, its body says what is lost. A shell command keeps the generic
+"Run shell command?": its title may come from a manifest. A single delete asks
+first while Ctrl+Z cannot bring back all of it. A success toast gets its "✓" in
+`show_toast_for`, never in the message. The key lists of `--help` and the
+README come from the shortcut table.
 
 ## Tokens
 
@@ -280,10 +302,10 @@ AI Chat:
 - Bottom composer stays visible.
 - Use clipboard, copy answer, save snippet.
 
-Settings:
+Preferences:
 
-- Future two-pane layout with sections:
-  General, Appearance, Features, AI, Integrations, Extensions.
+- Two panes, a search and the sections General, Appearance, Keyboard,
+  Features, AI, Privacy, About.
 
 ## Renderer Decision (Q2.3, 2026-11-02)
 
@@ -316,4 +338,4 @@ glyph tops on some drivers. GL remains available as Preferences → Appearance
 4. Rebuild Dashboard on cards.
 5. Rebuild Action Panel with sections.
 6. Move AI Chat input into bottom composer.
-7. Redesign Settings into searchable/two-pane view.
+7. Redesign Preferences into searchable/two-pane view.

@@ -900,7 +900,7 @@ fn delete_clipboard_item(ctx: &LauncherContext, state: gdk::ModifierType) {
                     crate::ui::show_toast_for(
                         None,
                         crate::ui::ToastKind::Success,
-                        &format!("✓ {toast} — Ctrl+Z to undo"),
+                        &format!("{toast} — Ctrl+Z to undo"),
                         Some(5000),
                     );
                 }
@@ -931,9 +931,9 @@ fn delete_selected_snippet(ctx: &LauncherContext) {
         let tags = item.tags.clone();
         crate::ui::show_confirmation_panel(
             window,
-            &format!("Delete snippet '{name}'?"),
-            "This action can be undone with Ctrl+Z for 5 seconds.",
-            "Delete",
+            &format!("Delete snippet “{name}”?"),
+            "Its text, keyword and tags are removed. Ctrl+Z brings it back for 5 seconds.",
+            "Delete snippet",
             move || {
                 if let Err(error) = launcher_for_del.borrow_mut().delete_snippet(&name, &value) {
                     crate::ui::show_toast_osd(
@@ -954,7 +954,7 @@ fn delete_selected_snippet(ctx: &LauncherContext) {
                     crate::ui::show_toast_for(
                         None,
                         crate::ui::ToastKind::Success,
-                        &format!("✓ {toast} — Ctrl+Z to undo"),
+                        &format!("{toast} — Ctrl+Z to undo"),
                         Some(5000),
                     );
                 }

@@ -114,9 +114,8 @@ impl PreferenceFieldCommit {
                 let state = Rc::clone(self);
                 crate::ui::show_confirmation_panel(
                     &self.window,
-                    "Lower clipboard retention",
                     &format!(
-                        "Delete {} oldest clipboard {}? {retention} of {entries} will be kept.",
+                        "Delete {} oldest clipboard {}?",
                         entries - retention,
                         if entries - retention == 1 {
                             "entry"
@@ -124,7 +123,10 @@ impl PreferenceFieldCommit {
                             "entries"
                         }
                     ),
-                    "Delete",
+                    &format!(
+                        "Lowering the retention keeps {retention} of {entries}; the rest cannot be restored."
+                    ),
+                    "Delete entries",
                     move || {
                         let outcome = launcher
                             .borrow_mut()

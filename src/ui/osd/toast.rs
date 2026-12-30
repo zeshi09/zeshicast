@@ -72,6 +72,15 @@ pub(crate) fn toast_text(message: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// The text with its kind's mark: success is told by "✓", added here so
+/// that no caller writes it (UI3-17).
+fn marked(kind: ToastKind, message: &str) -> String {
+    match kind {
+        ToastKind::Success => format!("✓ {message}"),
+        ToastKind::Neutral | ToastKind::Error => message.to_string(),
+    }
+}
+
 thread_local! {
     pub(super) static TOAST_OSD: RefCell<Option<ToastOsd>> = const { RefCell::new(None) };
 }
@@ -89,10 +98,11 @@ pub fn show_toast_for(
     message: &str,
     duration_ms: Option<u64>,
 ) {
-    let message = toast_text(message);
+    let mut message = toast_text(message);
     if message.is_empty() {
         return;
     }
+    message = toast_text(&marked(kind, &message));
     let Some(app) = app
         .cloned()
         .or_else(|| gio::Application::default().and_then(|a| a.downcast::<Application>().ok()))
@@ -229,6 +239,8 @@ mod tests {
 
     #[test]
     fn a_toast_stays_longer_for_longer_text() {
+        assert_eq!(marked(ToastKind::Success, "Copied"), "✓ Copied");
+        assert_eq!(marked(ToastKind::Error, "No"), "No");
         let success = |text: &str| toast_duration_ms(ToastKind::Success, text);
         assert_eq!(success("short"), 1450);
         assert_eq!(success(&"x".repeat(10)), 1700);

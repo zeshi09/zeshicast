@@ -416,13 +416,18 @@ pub(crate) fn render_results(
     // aligned with the row the user highlighted.
     let calc = calc_row_action(query);
     if let Some(action) = &calc {
-        list.append(&crate::ui::result_row(action));
+        list.append(&crate::ui::result_row(
+            action,
+            launcher.enter_pastes(action),
+        ));
     }
 
+    // The fallbacks under "No results" are offers, not matches (UI3-14).
+    let matched = !actions.is_empty();
     let displayed_actions = if query.trim().is_empty() {
         append_grouped_root_actions(launcher, list, actions)
     } else if !actions.is_empty() {
-        append_typed_groups(list, actions)
+        append_typed_groups(launcher, list, actions)
     } else if !query.starts_with('=') {
         let header_row = gtk::ListBoxRow::new();
         header_row.set_selectable(false);
@@ -451,16 +456,20 @@ pub(crate) fn render_results(
 
         let fallbacks = empty_state_fallback_actions(query);
         for action in &fallbacks {
-            list.append(&crate::ui::result_row(action));
+            list.append(&crate::ui::result_row(
+                action,
+                launcher.enter_pastes(action),
+            ));
         }
         fallbacks
     } else {
         Vec::new()
     };
 
+    let calc_shown = calc.is_some();
     let displayed_actions = with_calc_row_first(calc, displayed_actions);
 
-    let total = displayed_actions.len();
+    let total = counted_results(calc_shown, matched, displayed_actions.len());
     results.borrow_mut().replace(displayed_actions, query);
     tag_action_rows(list, results);
     let same_query = previous_query == query;
@@ -485,6 +494,11 @@ pub(crate) fn render_results(
             None => ctr.set_visible(false),
         }
     }
+}
+
+/// How many of the shown rows answer the query.
+fn counted_results(calc: bool, matched: bool, shown: usize) -> usize {
+    if calc || matched { shown } else { 0 }
 }
 
 /// "1 result", "33 results"; nothing for an empty query or no results.
@@ -546,7 +560,7 @@ pub(crate) fn set_raw_result_actions(
     }
 
     for action in &actions {
-        list.append(&crate::ui::result_row(action));
+        list.append(&crate::ui::result_row(action, false));
     }
 
     if actions.is_empty() {
@@ -623,7 +637,10 @@ fn append_grouped_root_actions(
         }
         list.append(&crate::ui::section_header(section));
         for action in actions {
-            list.append(&crate::ui::result_row(&action));
+            list.append(&crate::ui::result_row(
+                &action,
+                launcher.enter_pastes(&action),
+            ));
             displayed_actions.push(action);
         }
     }
@@ -633,7 +650,7 @@ fn append_grouped_root_actions(
 /// A query's results under one header per kind (Applications, Commands, …),
 /// the kinds in the order their best result ranked, each kind's results in
 /// rank order: the first row is still the best match (direction C).
-fn append_typed_groups(list: &ListBox, actions: Vec<Action>) -> Vec<Action> {
+fn append_typed_groups(launcher: &Zeshicast, list: &ListBox, actions: Vec<Action>) -> Vec<Action> {
     let mut groups: Vec<(&'static str, Vec<Action>)> = Vec::new();
     for action in actions {
         let section = typed_section(&action.category);
@@ -646,7 +663,10 @@ fn append_typed_groups(list: &ListBox, actions: Vec<Action>) -> Vec<Action> {
     for (section, members) in groups {
         list.append(&crate::ui::section_header(section));
         for action in members {
-            list.append(&crate::ui::result_row(&action));
+            list.append(&crate::ui::result_row(
+                &action,
+                launcher.enter_pastes(&action),
+            ));
             displayed.push(action);
         }
     }
@@ -751,7 +771,10 @@ pub(crate) fn action_index_from_tag(tag: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingEnter, Results, result_count_text, starts_from_the_top, typed_section};
+    use super::{
+        PendingEnter, Results, counted_results, result_count_text, starts_from_the_top,
+        typed_section,
+    };
 
     #[test]
     fn a_late_best_match_is_highlighted_unless_the_user_chose_a_row() {
@@ -781,6 +804,13 @@ mod tests {
             None,
             "no count without a query"
         );
+    }
+
+    #[test]
+    fn fallbacks_are_not_counted_as_results() {
+        assert_eq!(counted_results(false, false, 3), 0);
+        assert_eq!(counted_results(false, true, 3), 3);
+        assert_eq!(counted_results(true, false, 1), 1);
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub(crate) fn toggle_pin_selected(
                 crate::ui::show_toast_for(
                     None,
                     crate::ui::ToastKind::Success,
-                    &format!("✓ {toast} — Ctrl+Z to undo"),
+                    &format!("{toast} — Ctrl+Z to undo"),
                     Some(5000),
                 );
             }

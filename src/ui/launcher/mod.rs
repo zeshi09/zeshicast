@@ -1,11 +1,14 @@
 use super::action_panel_controller::*;
 use super::clipboard_capture::*;
 use super::keybindings::*;
+#[cfg(test)]
+use crate::action::ActionRisk;
+use crate::action::verb::{confirm_words, panel_verb};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::action::{
-    Action, ActionFormCommand, ActionKind, ActionRisk, SecondaryActionKind, secondary_action_risk,
+    Action, ActionFormCommand, ActionKind, SecondaryActionKind, secondary_action_risk,
 };
 use crate::app::{SnippetSummary, Zeshicast};
 use crate::services::clipboard_store::{ClipboardKind, ClipboardSummary};

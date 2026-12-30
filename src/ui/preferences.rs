@@ -52,12 +52,15 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
     PrefSection {
         name: "General",
         keys: &[
-            ("show_status_strip", "Show status strip"),
+            ("show_status_strip", "Status strip"),
             ("ui_hints", "Tips under the search"),
             ("status_items", "Status items"),
-            ("dashboard_enabled", "Dashboard enabled"),
+            ("dashboard_enabled", "Dashboard"),
             ("dashboard_poll_interval_ms", "Refresh interval"),
-            ("clipboard_enter_action", "Enter on clipboard and snippets"),
+            (
+                "clipboard_enter_action",
+                "Enter on clipboard, snippet and emoji results",
+            ),
         ],
     },
     PrefSection {
@@ -75,13 +78,22 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
         keys: &[],
     },
     PrefSection {
-        name: "Extensions",
+        name: "Features",
         keys: &[
-            ("network_enabled", "Network features"),
-            ("media_enabled", "Media features"),
-            ("bluetooth_enabled", "Bluetooth features"),
+            ("network_enabled", "Network"),
+            ("media_enabled", "Media"),
+            ("bluetooth_enabled", "Bluetooth"),
             ("gpu_nvidia_smi", "NVIDIA GPU load (runs nvidia-smi)"),
-            ("notifications_enabled", "Notification features"),
+            ("notifications_enabled", "Notifications"),
+            ("script_dirs", "Script directories"),
+            ("translate_endpoint", "Translate endpoint"),
+            ("translate_api_key", "Translate API key"),
+            ("translate_target", "Translate target language"),
+        ],
+    },
+    PrefSection {
+        name: "AI",
+        keys: &[
             ("ai_enabled", "AI features"),
             ("ai_provider", "AI provider"),
             ("ollama_endpoint", "Ollama endpoint"),
@@ -89,10 +101,6 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
             ("ai_endpoint", "AI/OpenAI endpoint"),
             ("ai_model", "AI model"),
             ("ai_api_key", "AI API key"),
-            ("script_dirs", "Script directories"),
-            ("translate_endpoint", "Translate endpoint"),
-            ("translate_api_key", "Translate API key"),
-            ("translate_target", "Translate target language"),
         ],
     },
     PrefSection {
@@ -464,7 +472,7 @@ fn filter_settings(
         }
         None => {
             no_match.set_text(&format!(
-                "No setting matches “{}”. Try a shorter word, or a key such as clipboard_retention.",
+                "No preference matches “{}”. Try a shorter word, or a key such as clipboard_retention.",
                 query.trim()
             ));
             stack.set_visible_child_name(NO_MATCH_PAGE);
@@ -520,13 +528,29 @@ fn append_keyboard_cheat_sheet(fields_box: &GtkBox, rows: &mut SearchRows) {
     }
 }
 
+/// The Privacy note on how much clipboard history is kept.
+fn retention_note(retention: &str) -> String {
+    let preferences = HashMap::from([("clipboard_retention".to_string(), retention.to_string())]);
+    let kept = crate::services::clipboard_store::clipboard_retention_value(&preferences);
+    let noun = if kept == 1 { "entry" } else { "entries" };
+    format!("Keeps up to {kept} clipboard {noun} on this computer")
+}
+
 /// The Privacy section's fixed notes; its keys follow as ordinary fields.
-fn append_privacy_notes(fields_box: &GtkBox, rows: &mut SearchRows) {
+/// Returns the retention note, which follows its field.
+fn append_privacy_notes(
+    fields_box: &GtkBox,
+    rows: &mut SearchRows,
+    current: &HashMap<String, String>,
+) -> Option<Label> {
+    let retention = retention_note(
+        current
+            .get("clipboard_retention")
+            .map_or("", String::as_str),
+    );
+    let mut retention_label = None;
     let privacy_rows = [
-        (
-            "Clipboard history",
-            "Stores last 100 clipboard entries locally (configurable)",
-        ),
+        ("Clipboard history", retention.as_str()),
         (
             "Usage frequency",
             "Tracks launch frequency for frecency scoring",
@@ -545,12 +569,16 @@ fn append_privacy_notes(fields_box: &GtkBox, rows: &mut SearchRows) {
         let detail_lbl = Label::new(Some(detail));
         detail_lbl.add_css_class("meta-text");
         detail_lbl.set_xalign(0.0);
+        if name == "Clipboard history" {
+            retention_label = Some(detail_lbl.clone());
+        }
         text.append(&name_lbl);
         text.append(&detail_lbl);
         row.append(&text);
         fields_box.append(&row);
         rows.push((row.upcast(), format!("{name} {detail}")));
     }
+    retention_label
 }
 
 pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
@@ -576,6 +604,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     content_stack.set_hexpand(true);
 
     let mut fields = Vec::new();
+    let mut retention_label = None;
     let mut searchable: Vec<SearchableSection> = Vec::new();
 
     for section in PREFERENCE_SECTIONS {
@@ -604,7 +633,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
             "About" => append_about(&fields_box, &mut rows),
             "Keyboard" => append_keyboard_cheat_sheet(&fields_box, &mut rows),
             "Privacy" => {
-                append_privacy_notes(&fields_box, &mut rows);
+                retention_label = append_privacy_notes(&fields_box, &mut rows, current);
                 // Dynamic keys of this section (e.g. export_include_secrets)
                 // render through the same auto-saving field mechanism as the
                 // generic sections so the toggle actually exists in the UI.
@@ -635,6 +664,12 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
             sidebar_row,
             rows,
         });
+    }
+
+    if let Some(label) = retention_label
+        && let Some((_, entry)) = fields.iter().find(|(key, _)| key == "clipboard_retention")
+    {
+        entry.connect_changed(move |entry| label.set_text(&retention_note(&entry.text())));
     }
 
     let no_match = Label::new(None);
@@ -669,8 +704,8 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     // Bare text after the drawn magnifier, like the main search (the theme's
     // search icon drew as "O-" in some icon themes).
     let search = Entry::new();
-    search.set_placeholder_text(Some("Search settings"));
-    crate::ui::a11y::name(&search, "Search settings", None);
+    search.set_placeholder_text(Some("Search preferences"));
+    crate::ui::a11y::name(&search, "Search preferences", None);
     search.set_hexpand(true);
     let search_row = GtkBox::new(Orientation::Horizontal, 0);
     search_row.add_css_class("pref-search");
@@ -678,7 +713,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     search_row.append(&search);
     search.set_width_chars(1);
     let start_pane = GtkBox::new(Orientation::Vertical, 6);
-    // R7.8: wide enough for "Search settings" and every section name. It
+    // R7.8: wide enough for "Search preferences" and every section name. It
     // keeps that width: the search's hexpand used to spread to it, and the
     // sidebar took half the window.
     start_pane.set_size_request(SIDEBAR_WIDTH, -1);
@@ -715,6 +750,26 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_retention_note_names_the_real_number() {
+        assert_eq!(
+            retention_note("250"),
+            "Keeps up to 250 clipboard entries on this computer"
+        );
+        assert!(retention_note("1").contains(" 1 clipboard entry "));
+    }
+
+    #[test]
+    fn ai_errors_point_at_a_section_that_holds_the_ai_keys() {
+        let ai = PREFERENCE_SECTIONS
+            .iter()
+            .find(|section| section.name == "AI")
+            .expect("Preferences → AI");
+        for key in ["ai_endpoint", "ai_model", "ollama_model", "ai_provider"] {
+            assert!(ai.keys.iter().any(|(listed, _)| *listed == key), "{key}");
+        }
+    }
 
     #[test]
     fn a_step_stays_within_bounds() {

@@ -178,7 +178,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
         "First / last result",
         ShortcutAction::JumpFirst,
     ),
-    root("Enter", "Run selected", ShortcutAction::RunSelected),
+    root("Enter", "Open or run selected", ShortcutAction::RunSelected),
     root("Ctrl+Enter", "Copy selected", ShortcutAction::CopySelected),
     root("Ctrl+P", "Pin / Unpin", ShortcutAction::PinSelected),
     root("Ctrl+Shift+F", "Show in files", ShortcutAction::OpenParent),
@@ -211,13 +211,13 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Clipboard,
         "Enter",
-        "Copy and close",
+        "Copy",
         ShortcutAction::RunSelected,
     ),
     view(
         LauncherView::Clipboard,
         "Delete",
-        "Delete",
+        "Delete entry",
         ShortcutAction::DeleteItem,
     ),
     view(
@@ -236,7 +236,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Snippets,
         "Enter",
-        "Copy and close",
+        "Copy",
         ShortcutAction::RunSelected,
     ),
     view(
@@ -437,6 +437,39 @@ pub(crate) fn cheat_sheet() -> Vec<(&'static str, &'static str)> {
         rows.push((shortcut.keys, shortcut.label));
     }
     rows
+}
+
+/// The keyboard block of `zeshicast-gtk --help`; README.md carries the same
+/// lines, which a test compares.
+pub fn keyboard_help() -> String {
+    cheat_sheet()
+        .into_iter()
+        .map(|(keys, label)| {
+            let views = views_of(keys, label);
+            format!("  {keys:<22}  {label}{views}\n")
+        })
+        .collect()
+}
+
+/// " (Clipboard, Snippets)" for a row that works only in those views: a flat
+/// list cannot tell "Enter Copy" from "Enter Connect" without it. Empty for
+/// keys of the search, global chords and rows most views share.
+fn views_of(keys: &str, label: &str) -> String {
+    let mut names = Vec::new();
+    for shortcut in SHORTCUTS {
+        if shortcut.keys != keys || shortcut.label != label {
+            continue;
+        }
+        match shortcut.scope {
+            ShortcutScope::View(view) => names.push(view.back_label()),
+            ShortcutScope::Global | ShortcutScope::Root => return String::new(),
+        }
+    }
+    if names.is_empty() || names.len() > 3 {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    }
 }
 
 /// One footer hint: the key(s), drawn on a keycap, and what they do.
@@ -642,6 +675,16 @@ mod tests {
         assert!(rows.len() <= SHORTCUTS.len());
     }
 
+    #[test]
+    fn the_readme_lists_the_keys_of_the_table() {
+        let readme = include_str!("../../README.md");
+        let block = format!("```text\n{}```", keyboard_help());
+        assert!(
+            readme.contains(&block),
+            "README.md \"GTK shortcuts\" must be:\n{block}"
+        );
+    }
+
     fn footer_hints(view: LauncherView) -> Vec<Hint> {
         footer_hints_in(view, HintContext::default())
     }
@@ -655,11 +698,11 @@ mod tests {
     #[test]
     fn footer_hints_follow_the_view() {
         let root = footer_hints(LauncherView::Root);
-        assert!(has(&root, "Enter", "Run selected"));
+        assert!(has(&root, "Enter", "Open or run selected"));
         assert!(!root.iter().any(|hint| hint.keys == "Delete"));
         let clipboard = footer_hints(LauncherView::Clipboard);
         assert!(has(&clipboard, "Esc", "Back"));
-        assert!(has(&clipboard, "Delete", "Delete"));
+        assert!(has(&clipboard, "Delete", "Delete entry"));
         // Moving in a plain list goes without saying (the mock has no Move).
         assert!(!clipboard.iter().any(|hint| hint.label == "Move"));
         let emoji = footer_hints(LauncherView::Emoji);

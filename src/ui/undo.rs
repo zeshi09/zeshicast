@@ -91,7 +91,7 @@ pub(crate) fn offer_notification_restore(
     crate::ui::show_toast_for(
         None,
         crate::ui::ToastKind::Success,
-        &format!("✓ {toast} — Ctrl+Z to undo"),
+        &format!("{toast} — Ctrl+Z to undo"),
         Some(UNDO_TTL.as_millis() as u64),
     );
     // Without a daemon the closed palette is the only thing keeping the
@@ -217,5 +217,46 @@ mod tests {
             clipboard_undo("x").toast_label(),
             "Deleted from clipboard history"
         );
+    }
+
+    /// UI3-11: why deleting a clipboard entry still asks first. Undo brings
+    /// back the text only, not the format it was copied in (nor, for an
+    /// image, the cached file).
+    #[test]
+    fn a_restored_clipboard_entry_loses_its_original_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::test_app(dir.path().into(), Default::default());
+        app.add_clipboard_entry("bold", Some(("text/html", b"<b>bold</b>")))
+            .unwrap();
+        assert!(app.clipboard_format("bold").is_some());
+
+        app.delete_clipboard_value("bold").unwrap();
+        apply(clipboard_undo("bold"), &mut app).unwrap();
+
+        assert_eq!(app.list_clipboard_history()[0].value, "bold");
+        assert!(app.clipboard_format("bold").is_none());
+    }
+
+    /// UI3-11: why deleting a snippet still asks first. Undo saves a new
+    /// snippet, at the end of the list, and only one of two identical ones.
+    #[test]
+    fn a_restored_snippet_is_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::test_app(dir.path().into(), Default::default());
+        for (name, value) in [("A", "one"), ("A", "one"), ("B", "two")] {
+            app.save_snippet(None, name, ":a", value, &[]).unwrap();
+        }
+
+        app.delete_snippet("A", "one").unwrap();
+        let undo = UndoAction::RestoreSnippet {
+            title: "A".to_string(),
+            prefix: ":a".to_string(),
+            content: "one".to_string(),
+            tags: Vec::new(),
+        };
+        apply(undo, &mut app).unwrap();
+
+        let names: Vec<_> = app.list_snippets().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["B", "A"]);
     }
 }

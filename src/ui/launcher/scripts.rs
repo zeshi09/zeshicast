@@ -203,16 +203,16 @@ pub(crate) fn execute_script_action_gated(ctx: &LauncherContext, action: Action)
         .script_mode()
         .unwrap_or(crate::action::ScriptMode::FullOutput);
     let risk = action.risk;
-    let title = format!("{}?", risk.label());
+    let words = confirm_words(&action, risk);
     let detail = action_confirmation_detail(&action);
     let run_ctx = ctx.clone();
     let audited = action.clone();
     crate::ui::confirm_action_panel(
         &ctx.window,
         &audited,
-        &title,
+        &words.title,
         &detail,
-        risk.confirm_label(),
+        &words.button,
         move || {
             dispatch_script_run(&run_ctx, &action, &[], mode);
         },

@@ -83,7 +83,7 @@ fn wire_context_and_history(
             if let Err(error) = launcher.borrow_mut().add_snippet(&name, answer.as_str()) {
                 ai_chat_view
                     .output
-                    .set_text(&format!("Failed to save snippet: {error}"));
+                    .set_text(&format!("Could not save the snippet: {error}"));
             }
         });
     }

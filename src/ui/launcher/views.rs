@@ -219,12 +219,12 @@ pub(crate) fn confirm_and_kill_process<F>(
 ) where
     F: Fn() + 'static,
 {
-    let detail = format!("Kill process {} ({})", process.name, process.pid);
+    let title = format!("Terminate {} ({})?", process.name, process.pid);
     crate::ui::show_confirmation_panel(
         window,
-        &format!("{}?", ActionRisk::ProcessKill.label()),
-        &detail,
-        ActionRisk::ProcessKill.confirm_label(),
+        &title,
+        "Work that it has not saved is lost.",
+        "Terminate",
         move || {
             match process.start_time {
                 Some(start_time) => {
@@ -289,7 +289,7 @@ pub(crate) fn copy_selected_network_value(list: &ListBox, value: NetworkCopyValu
 
     if let Some(value) = value {
         if crate::action::copy_text(&value) {
-            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "✓ Copied to clipboard");
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "Copied to clipboard");
         } else {
             crate::ui::show_toast_osd(
                 None,
@@ -399,7 +399,7 @@ pub(crate) fn run_selected_network_command(
                             Ok(()) => crate::ui::show_toast_osd(
                                 None,
                                 crate::ui::ToastKind::Success,
-                                &format!("✓ Disconnected {name}"),
+                                &format!("Disconnected {name}"),
                             ),
                             Err(reason) => crate::ui::show_toast_osd(
                                 None,
@@ -445,7 +445,7 @@ pub(crate) fn copy_clipboard_row(
             crate::action::copy_text(&item.value)
         };
         if copied {
-            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "✓ Copied to clipboard");
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "Copied to clipboard");
         } else {
             crate::ui::show_toast_osd(
                 None,
@@ -507,7 +507,7 @@ pub(crate) fn refresh_snippet_view(
 pub(crate) fn copy_snippet_row(index: usize, snippet_items: &Rc<RefCell<Vec<SnippetSummary>>>) {
     if let Some(item) = snippet_items.borrow().get(index) {
         if crate::action::copy_text(&item.value) {
-            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "✓ Copied to clipboard");
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "Copied to clipboard");
         } else {
             crate::ui::show_toast_osd(
                 None,

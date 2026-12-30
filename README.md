@@ -267,31 +267,65 @@ the executable name finds the app.
 
 ## GTK shortcuts
 
+The same list as in Preferences → Keyboard and `zeshicast-gtk --help`
+(generated from `src/ui/shortcuts.rs`, and checked by a test):
+
 ```text
-Enter        Run selected result (opens form panel for commands with missing args);
-             on a clipboard or snippet row: paste it into the previous window
-             (Preferences → General → "Enter on clipboard & snippets": Paste/Copy)
-Ctrl+Enter   Copy selected value
-Ctrl+P       Pin / unpin the selected result
-Ctrl+Shift+F Show the selected file in the file manager
-Ctrl+Z       Undo
-Ctrl+S       Snippet manager — add, edit (Ctrl+E), delete
-Ctrl+K       Action panel — pin, unpin, set alias, secondary actions
-Ctrl+B       Extension browser — list custom commands, switch them on or off (Space)
-Ctrl+,       Preferences editor — UI, privacy, AI, translate, integration settings
-Ctrl+D       Dashboard — clock, system, network, audio, media, notifications
-Ctrl+T       System Monitor — load, memory, disk, temperatures, top processes
-Ctrl+N       Network view — Ethernet + Wi-Fi, connect/disconnect
-Ctrl+M       Media view — MPRIS over D-Bus, album art, scrubber, controls
-Ctrl+O       Audio mixer — output/input devices and volumes
-Ctrl+U       Notifications view — history, DND, clear all, per-item dismiss
-Ctrl+I       AI Chat — local prompt/answer view
-Ctrl+H       Clipboard history — text + images, copy, delete, clear (Ctrl+Delete)
-Ctrl+E       Emoji picker
-Ctrl+F       Fonts
-Esc          Hide (daemon mode) or quit
-Up/Down      Move selection
+  your launcher shortcut  Open launcher
+  Ctrl+K                  Open action panel
+  Ctrl+S                  Snippets
+  Ctrl+D                  Dashboard
+  Ctrl+T                  System monitor
+  Ctrl+I                  AI chat
+  Ctrl+M                  Media
+  Ctrl+O                  Audio
+  Ctrl+N                  Network
+  Ctrl+U                  Notifications
+  Ctrl+H                  Clipboard
+  Ctrl+B                  Extensions
+  Ctrl+E                  Emoji
+  Ctrl+F                  Fonts
+  Ctrl+,                  Preferences
+  Ctrl+Z                  Undo
+  ↑ / ↓                   Navigate results
+  PgUp / PgDn             Move by a page
+  Home / End              First / last result
+  Enter                   Open or run selected
+  Ctrl+Enter              Copy selected
+  Ctrl+P                  Pin / Unpin
+  Ctrl+Shift+F            Show in files
+  Tab                     Cycle focus
+  Esc                     Clear query, then close
+  =                       Calculator mode
+  ↑ / ↓                   Move
+  Enter                   Run (Actions)
+  Ctrl+K                  Close (Actions)
+  Esc                     Back
+  Enter                   Copy (Clipboard, Snippets)
+  Delete                  Delete entry (Clipboard)
+  Ctrl+Delete             Clear history (Clipboard)
+  Delete                  Delete snippet (Snippets)
+  Ctrl+E                  Edit snippet (Snippets)
+  Enter                   Open (Notifications, Dashboard)
+  Delete                  Dismiss (Notifications)
+  Enter                   Pick first result (Emoji)
+  ↓ / arrows              Enter and move in grid (Emoji)
+  Tab                     Outputs / inputs (Audio)
+  Enter                   Activate (Audio)
+  ← / →                   Move (Dashboard)
+  Space                   Play / pause (Media)
+  Enter                   Connect (Network)
+  Enter                   Details (Extensions)
+  Space                   On / off (Extensions)
+  Delete                  Terminate (System monitor)
+  hjkl, arrows            Snap window (Window grid)
 ```
+
+Enter opens an application, file, link or view, runs a command or script
+(with a form first when it needs arguments), and copies a value. On a
+clipboard, snippet or emoji result it pastes into the previous window
+(Preferences → General → "Enter on clipboard, snippet and emoji results":
+Paste/Copy).
 
 ## Open a view directly
 

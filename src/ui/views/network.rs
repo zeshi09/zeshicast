@@ -137,7 +137,7 @@ pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
                     crate::ui::show_toast_osd(
                         None,
                         crate::ui::ToastKind::Success,
-                        &format!("✓ Connected to {ssid}"),
+                        &format!("Connected to {ssid}"),
                     );
                     crate::services::poll_cache::mark_dirty(
                         crate::services::poll_cache::Dirty::Network,
@@ -199,7 +199,7 @@ pub fn start_wifi_disconnect(ssid: &str) {
                     crate::ui::show_toast_osd(
                         None,
                         crate::ui::ToastKind::Success,
-                        &format!("✓ Disconnected from {ssid}"),
+                        &format!("Disconnected from {ssid}"),
                     );
                     crate::services::poll_cache::mark_dirty(
                         crate::services::poll_cache::Dirty::Network,

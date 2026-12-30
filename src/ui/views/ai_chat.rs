@@ -98,7 +98,7 @@ pub fn ai_chat_view() -> AiChatView {
     let empty = crate::ui::empty_state::empty_state(
         "dialog-information-symbolic",
         "Ask the selected model",
-        "Answers from the selected Ollama model appear here",
+        "Answers from the selected model appear here",
     );
     root.append(&empty);
 

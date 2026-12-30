@@ -6,10 +6,14 @@ use super::*;
 
 pub(crate) fn action_confirmation_detail(action: &Action) -> String {
     let value = action.value();
-    if value == action.title {
+    let what = if value == action.title {
         format!("{}: {}", action.category, action.title)
     } else {
         format!("{}: {}\n{}", action.category, action.title, value)
+    };
+    match crate::action::verb::confirm_words(action, action.risk).consequence {
+        Some(consequence) => format!("{what}\n\n{consequence}"),
+        None => what,
     }
 }
 

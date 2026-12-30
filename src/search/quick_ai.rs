@@ -24,8 +24,8 @@ pub(crate) fn request_template(
     };
     let provider = get("ai_provider").unwrap_or_else(|| "ollama".to_string());
     if provider.eq_ignore_ascii_case("openai") {
-        let endpoint = get("ai_endpoint").ok_or("set ai_endpoint in Settings → AI")?;
-        let model = get("ai_model").ok_or("set ai_model in Settings → AI")?;
+        let endpoint = get("ai_endpoint").ok_or("set ai_endpoint in Preferences → AI")?;
+        let model = get("ai_model").ok_or("set ai_model in Preferences → AI")?;
         return Ok(HttpRequest::AiChat {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             model,
@@ -35,7 +35,7 @@ pub(crate) fn request_template(
     }
     let model = get("ollama_model")
         .or_else(|| get("local_ai_model"))
-        .ok_or("set ollama_model in Settings → AI (or ai_provider = openai)")?;
+        .ok_or("set ollama_model in Preferences → AI (or ai_provider = openai)")?;
     Ok(HttpRequest::LocalAiGenerate {
         endpoint: get("ollama_endpoint")
             .or_else(|| get("local_ai_endpoint"))

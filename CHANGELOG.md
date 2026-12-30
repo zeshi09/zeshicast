@@ -44,6 +44,15 @@ the section under a version heading and tags it `vX.Y.Z`.
   read as text, or a dim foreground, is strengthened to 4.5:1. The light or dark
   tones follow the actual window colour, not the scheme setting.
 - GTK 4.14 or newer is required.
+- One word per action everywhere: Open, Run, Copy, Paste, Terminate (no more
+  "Kill"), and "clipboard entry" instead of "item".
+- Confirmations name the action and what it acts on, the button repeats the
+  verb, and the text says what is lost.
+- Preferences has an "AI" section, "Extensions" is now "Features", and AI errors
+  point to "Preferences → AI".
+- The key list in `zeshicast-gtk --help` and the README comes from the shortcut
+  table.
+- The font size preference moves all text, not only the rows.
 
 ### Fixed
 
@@ -123,6 +132,10 @@ the section under a version heading and tags it `vX.Y.Z`.
   notification no longer widens the window.
 - Notifications in the history show two lines of the text, with all of it in a
   tooltip; many short lines no longer make a screen-tall row.
+- The footer no longer says "Copy and close" where the launcher stays open.
+- "No results" no longer comes with a result count.
+- Privacy shows the real clipboard retention instead of "100".
+- Every success message carries the ✓ mark.
 
 ## [0.7.2] — 2026-12-24
 

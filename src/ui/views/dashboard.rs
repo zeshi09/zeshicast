@@ -652,14 +652,7 @@ fn dashboard_nav(
             "Open system monitor",
             open_system,
         ),
-        (
-            2,
-            0,
-            network_card,
-            "Network",
-            "Open network settings",
-            open_network,
-        ),
+        (2, 0, network_card, "Network", "Open network", open_network),
         (
             2,
             1,

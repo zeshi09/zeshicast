@@ -116,7 +116,7 @@ fn process_action(process: &ProcessEntry, score: i32) -> Action {
     };
     Action::new(
         "Process",
-        format!("Kill {} ({})", process.name, process.pid),
+        format!("Terminate {} ({})", process.name, process.pid),
         kind,
         score,
     )

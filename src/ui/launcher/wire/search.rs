@@ -166,6 +166,7 @@ pub(crate) fn refresh_view_hints(ctx: &LauncherContext, view: crate::ui::Launche
                     .list
                     .selected_row()
                     .and_then(|row| network_enter_label(&row)),
+                LauncherView::Actions => actions_enter_label(ctx),
                 _ => None,
             },
             list_empty: match view {
@@ -179,6 +180,22 @@ pub(crate) fn refresh_view_hints(ctx: &LauncherContext, view: crate::ui::Launche
     };
     crate::ui::shortcuts::fill_view_hints(&ctx.chrome.view_hints, &hints);
     ctx.chrome.view_hints.set_visible(!hints.is_empty());
+}
+
+/// The Actions footer says what Enter does on the selected row (UI3-15).
+fn actions_enter_label(ctx: &LauncherContext) -> Option<&'static str> {
+    let action = ctx.current_action.borrow().clone()?;
+    let index = ctx.views.action_panel_view.list.selected_row()?.index();
+    let rows = ctx.displayed_action_panel_rows.borrow();
+    let DisplayedActionPanelRow::Action(item) = rows.get(usize::try_from(index).ok()?)? else {
+        return None;
+    };
+    let primary = action.primary_verb(ctx.launcher.borrow().enter_pastes(&action));
+    Some(match item.kind {
+        ActionPanelItemKind::Secondary(kind) => panel_verb(Some(kind), primary),
+        ActionPanelItemKind::SetAlias => "Set alias",
+        ActionPanelItemKind::EditSnippet => panel_verb(None, primary),
+    })
 }
 
 /// Audio and Media fill in after the view opens (the first device or player
@@ -260,6 +277,17 @@ fn header_tools_page(view: crate::ui::LauncherView) -> &'static str {
 /// key hints and the status strip's clock.
 pub(crate) fn wire_chrome(ctx: &LauncherContext) {
     refresh_hints_when_content_changes(ctx);
+    {
+        let hints_ctx = ctx.clone();
+        ctx.views
+            .action_panel_view
+            .list
+            .connect_row_selected(move |_, _| {
+                if hints_ctx.navigation.current() == crate::ui::LauncherView::Actions {
+                    refresh_view_hints(&hints_ctx, crate::ui::LauncherView::Actions);
+                }
+            });
+    }
     // Navigation view-change callback — single place managing search bar / back button
     {
         let entry_cb = ctx.entry.clone();

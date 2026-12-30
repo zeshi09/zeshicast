@@ -8,16 +8,16 @@ pub(crate) fn show_form_for_action(ctx: &LauncherContext, action: Action) {
     // arguments only to have the submission refused afterwards.
     if action.risk.requires_confirmation() {
         let risk = action.risk;
-        let title = format!("{}?", risk.label());
+        let words = confirm_words(&action, risk);
         let detail = action_confirmation_detail(&action);
         let form_ctx = ctx.clone();
         let audited = action.clone();
         crate::ui::confirm_action_panel(
             &ctx.window,
             &audited,
-            &title,
+            &words.title,
             &detail,
-            risk.confirm_label(),
+            &words.button,
             move || {
                 present_form_panel(&form_ctx, action.clone());
             },
@@ -81,7 +81,7 @@ pub(crate) fn run_json_command_action_or_confirm(
     }
 
     let risk = action.risk;
-    let title = format!("{}?", risk.label());
+    let words = confirm_words(&action, risk);
     let detail = action_confirmation_detail(&action);
     let entry = entry.clone();
     let list = list.clone();
@@ -90,9 +90,9 @@ pub(crate) fn run_json_command_action_or_confirm(
     crate::ui::confirm_action_panel(
         window,
         &audited,
-        &title,
+        &words.title,
         &detail,
-        risk.confirm_label(),
+        &words.button,
         move || {
             run_json_command_action_async(&entry, &list, &results, action.clone());
         },
@@ -180,7 +180,7 @@ pub(crate) fn run_action_or_confirm(
     }
 
     let risk = action.risk;
-    let title = format!("{}?", risk.label());
+    let words = confirm_words(&action, risk);
     let detail = action_confirmation_detail(&action);
     let launcher = Rc::clone(launcher);
     let hold = Rc::clone(hold);
@@ -189,9 +189,9 @@ pub(crate) fn run_action_or_confirm(
     crate::ui::confirm_action_panel(
         window,
         &audited,
-        &title,
+        &words.title,
         &detail,
-        risk.confirm_label(),
+        &words.button,
         move || {
             finish_interaction(&finish_window, &hold);
             if action.category == "Window" {
@@ -260,7 +260,7 @@ pub(crate) fn run_secondary_action_and_close(
         return;
     }
 
-    let title = format!("{}?", risk.label());
+    let words = confirm_words(&action, risk);
     let detail = secondary_action_confirmation_detail(&action, kind);
     let launcher = Rc::clone(launcher);
     let hold = Rc::clone(hold);
@@ -269,9 +269,9 @@ pub(crate) fn run_secondary_action_and_close(
     crate::ui::confirm_action_panel(
         window,
         &audited,
-        &title,
+        &words.title,
         &detail,
-        risk.confirm_label(),
+        &words.button,
         move || {
             finish_interaction(&finish_window, &hold);
             run_secondary_action_confirmed(&launcher, &action, kind);
@@ -295,16 +295,16 @@ pub(crate) fn run_secondary_action_or_confirm<F>(
         return;
     }
 
-    let title = format!("{}?", risk.label());
+    let words = confirm_words(&action, risk);
     let detail = secondary_action_confirmation_detail(&action, kind);
     let launcher = Rc::clone(launcher);
     let audited = action.clone();
     crate::ui::confirm_action_panel(
         window,
         &audited,
-        &title,
+        &words.title,
         &detail,
-        risk.confirm_label(),
+        &words.button,
         move || {
             run_secondary_action_confirmed(&launcher, &action, kind);
             on_done();
@@ -355,7 +355,7 @@ fn secondary_success_message(
             crate::action::Outcome::Ok(_)
         ))
     );
-    (ran && kind == SecondaryActionKind::CopyHotkeyBinding).then_some("✓ Hotkey binding copied")
+    (ran && kind == SecondaryActionKind::CopyHotkeyBinding).then_some("Hotkey binding copied")
 }
 
 fn run_secondary_action_confirmed(
@@ -372,7 +372,15 @@ fn run_secondary_action_confirmed(
 fn secondary_action_confirmation_detail(action: &Action, kind: SecondaryActionKind) -> String {
     match kind {
         SecondaryActionKind::DeleteClipboardItem => {
-            format!("Delete clipboard item:\n{}", action.value())
+            // A preview: an image entry's value is its cache path.
+            let value = action.value();
+            let preview =
+                if crate::services::clipboard_store::clipboard_image_path(&value).is_some() {
+                    "Image".to_string()
+                } else {
+                    crate::search::clipboard::clipboard_preview(&value)
+                };
+            format!("Removes this entry from the clipboard history:\n{preview}")
         }
         SecondaryActionKind::ClearClipboardHistory => {
             "This clears all local clipboard history stored by Zeshicast.".to_string()
@@ -439,7 +447,7 @@ pub(crate) fn paste_clipboard_row(
             crate::ui::show_toast_osd(
                 None,
                 crate::ui::ToastKind::Success,
-                "✓ Copied — install wtype to paste automatically",
+                "Copied — install wtype to paste automatically",
             );
         }
         crate::app::PasteOutcome::Failed(reason) => {
@@ -455,7 +463,7 @@ pub(crate) fn copy_selected(list: &ListBox, results: &Rc<RefCell<Results>>) {
                 crate::ui::show_toast_osd(
                     None,
                     crate::ui::ToastKind::Success,
-                    "✓ Copied to clipboard",
+                    "Copied to clipboard",
                 );
             }
             crate::action::Outcome::Failed(reason) | crate::action::Outcome::Denied(reason) => {
@@ -487,7 +495,7 @@ pub(crate) fn run_secondary_for_selected(
         if kind == SecondaryActionKind::CopyValue
             && let Ok(crate::app::SecondaryOutcome::Ran(crate::action::Outcome::Ok(_))) = outcome
         {
-            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "✓ Copied to clipboard");
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, "Copied to clipboard");
             return;
         }
         report_secondary_outcome(outcome);
@@ -506,7 +514,7 @@ mod tests {
         let ran = |outcome| Ok(SecondaryOutcome::Ran(outcome));
         assert_eq!(
             secondary_success_message(kind, &ran(Outcome::Ok(String::new()))),
-            Some("✓ Hotkey binding copied")
+            Some("Hotkey binding copied")
         );
         assert_eq!(
             secondary_success_message(kind, &ran(Outcome::Failed(String::new()))),

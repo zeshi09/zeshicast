@@ -78,7 +78,7 @@ fn wire_toggles(
             crate::ui::show_confirmation_panel(
                 &window,
                 "Suspend?",
-                "Suspend this system.",
+                "Running programs pause until the machine wakes up.",
                 "Suspend",
                 move || run_command_request("systemctl", ["suspend"]),
             );

@@ -469,8 +469,11 @@ fn parse_view(args: &[String]) -> Option<String> {
     None
 }
 
-fn help_text() -> &'static str {
-    "\
+fn help_text() -> String {
+    [HELP_COMMANDS, &zeshicast::ui::keyboard_help(), HELP_QUERIES].concat()
+}
+
+const HELP_COMMANDS: &str = "\
 Usage:
   zeshicast-gtk            Show the launcher window
   zeshicast-gtk --daemon   Start hidden, keep the index warm, record clipboard history
@@ -507,30 +510,9 @@ Open a specific view directly (works against a running --daemon too):
                            Convenience flags equivalent to --view <name>
 
 In the window:
-  Enter                   Run selected result (opens form panel for commands with missing args)
-  Ctrl+Enter              Copy selected result value
-  Ctrl+K                  Open searchable action panel (pin, alias, secondary actions)
-  Ctrl+H                  Open clipboard history view
-  Delete                  In clipboard history: delete selected item
-  Ctrl+Delete             In clipboard history: clear history
-  Ctrl+S                  Open snippet manager
-  Delete                  In snippet manager: delete selected snippet
-  Ctrl+D                  Open dashboard
-  Ctrl+T                  Open system monitor
-  Ctrl+U                  Open notifications
-  Ctrl+E                  Open emoji picker (in the snippet manager: edit)
-  Ctrl+F                  Open fonts
-  Ctrl+P                  Pin or unpin the selected result
-  Ctrl+Z                  Undo
-  Ctrl+I                  Open local AI chat
-  Ctrl+M                  Open media status
-  Ctrl+O                  Open audio mixer (output/input devices and volumes)
-  Ctrl+N                  Open network status
-  Ctrl+B                  Open extension browser (list all custom commands)
-  Ctrl+,                  Open preferences editor (AI endpoint, model, translate settings)
-  Esc                     Hide in daemon mode, otherwise quit
-  Up/Down                 Move selection
+";
 
+const HELP_QUERIES: &str = "
   ai <text>               Ask local AI through Ollama; response copied to clipboard
   trans <text> in <lang>  Translate via LibreTranslate — result copied to clipboard
   shell <cmd>             Run an arbitrary shell command
@@ -542,9 +524,8 @@ In the window:
   niri                    Niri compositor actions
   clip / clipboard        Search clipboard history
   file / find             Search indexed files
-  proc / process          Search and kill processes
-"
-}
+  proc / process          Search and terminate processes
+";
 
 #[cfg(test)]
 mod tests {

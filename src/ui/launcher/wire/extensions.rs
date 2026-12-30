@@ -53,7 +53,10 @@ fn wire_switches(ctx: &LauncherContext) {
                     crate::ui::show_toast_osd(
                         None,
                         crate::ui::ToastKind::Error,
-                        &format!("Could not save disabled.txt: {error}"),
+                        &format!(
+                            "Could not switch this entry {}: {error}",
+                            if wanted { "on" } else { "off" }
+                        ),
                     );
                 }
             }

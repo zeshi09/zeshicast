@@ -45,6 +45,7 @@ pub use osd::{
 };
 pub(crate) use panels::confirm_action_panel;
 pub use panels::{show_alias_panel, show_confirmation_panel, show_snippet_editor_panel};
+pub use shortcuts::keyboard_help;
 pub use status_strip::StatusStrip;
 pub use style::{install_css, preferred_renderer};
 
@@ -230,7 +231,7 @@ mod sentence_case_tests {
         "Spanish",
         "Japanese",
         "Chinese",
-        "Settings",
+        "Preferences",
         "German",
         "Python",
         "Nix",

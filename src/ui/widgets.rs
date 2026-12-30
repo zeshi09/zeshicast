@@ -508,7 +508,8 @@ pub fn row_text_column() -> GtkBox {
     text
 }
 
-pub fn result_row(action: &Action) -> ListBoxRow {
+/// A result row; `pastes` is whether Enter pastes it into the other window.
+pub fn result_row(action: &Action, pastes: bool) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
 
@@ -553,14 +554,14 @@ pub fn result_row(action: &Action) -> ListBoxRow {
     layout.append(&text);
     // Calculator mode already shows its own pill in the search bar.
     if action.category != "Calculator" {
-        // The kind, or on the selected row what Enter does: "Open ↵".
+        // The kind, or on the selected row what Enter does: "Open ↵", "Run ↵".
         let accessory = gtk::Stack::new();
         accessory.set_widget_name(ROW_ACCESSORY);
         accessory.set_hhomogeneous(false);
         accessory.set_valign(gtk::Align::Center);
         accessory.add_named(&category, Some("kind"));
         let open = GtkBox::new(Orientation::Horizontal, 8);
-        let open_label = Label::new(Some("Open"));
+        let open_label = Label::new(Some(action.primary_verb(pastes)));
         open_label.add_css_class("row-primary-label");
         open.append(&open_label);
         open.append(&keycaps("Enter", true));
@@ -572,10 +573,10 @@ pub fn result_row(action: &Action) -> ListBoxRow {
     row
 }
 
-/// The widget name of a result row's trailing kind / "Open ↵" switch.
+/// The widget name of a result row's trailing kind / Enter hint switch.
 const ROW_ACCESSORY: &str = "row-accessory";
 
-/// Show "Open ↵" on the selected result row and the kind on the others.
+/// Show what Enter does on the selected result row, the kind on the others.
 pub(crate) fn show_row_selected(row: &ListBoxRow, selected: bool) {
     let accessory = row
         .child()

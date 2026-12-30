@@ -108,7 +108,7 @@ impl Zeshicast {
         let mut actions = vec![
             SecondaryAction::new(
                 SecondaryActionKind::Run,
-                "Run",
+                action.primary_verb(self.enter_pastes(action)),
                 "media-playback-start-symbolic",
                 S::Primary,
             ),
@@ -181,7 +181,7 @@ impl Zeshicast {
         if action.category == "Clipboard" {
             actions.push(SecondaryAction::new(
                 SecondaryActionKind::DeleteClipboardItem,
-                "Delete clipboard item",
+                "Delete clipboard entry",
                 "edit-delete-symbolic",
                 S::Clipboard,
             ));

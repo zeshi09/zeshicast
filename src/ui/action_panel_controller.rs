@@ -46,10 +46,13 @@ pub(crate) fn show_action_panel_view(ctx: &LauncherContext) {
         return;
     };
 
+    // When Enter pastes, the first row already says so.
+    let pastes = launcher.borrow().enter_pastes(&action);
     let mut items = launcher
         .borrow()
         .available_secondary_actions(&action)
         .into_iter()
+        .filter(|secondary| !(pastes && secondary.kind == SecondaryActionKind::Paste))
         .map(|secondary| ActionPanelItem {
             display: ActionPanelDisplayItem {
                 title: secondary.title,
@@ -278,7 +281,7 @@ pub(crate) fn run_action_panel_row(ctx: &LauncherContext, index: usize) {
                     crate::ui::show_toast_for(
                         None,
                         crate::ui::ToastKind::Success,
-                        &format!("✓ {toast} — Ctrl+Z to undo"),
+                        &format!("{toast} — Ctrl+Z to undo"),
                         Some(5000),
                     );
                 }

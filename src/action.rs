@@ -7,6 +7,7 @@ pub use crate::services::http::HttpRequest;
 pub mod feedback;
 pub(crate) mod intent;
 pub(crate) mod quick_ai;
+pub(crate) mod verb;
 
 use crate::services::http::execute_http_request;
 
@@ -478,44 +479,19 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_labels_are_sentence_case_with_a_verb_button() {
-        let risks = [
+    fn confirmation_labels_are_sentence_case() {
+        for risk in [
             ActionRisk::Normal,
             ActionRisk::Shell,
             ActionRisk::Destructive,
             ActionRisk::SystemPower,
             ActionRisk::ProcessKill,
             ActionRisk::ClipboardClear,
-        ];
-        for risk in risks {
+        ] {
             let label = risk.label();
-            let title = format!("{label}?");
-            assert!(title.ends_with('?'), "{title}");
-            assert!(
-                !label.contains("Confirm"),
-                "the panel title asks, not announces: {label}"
-            );
-            let first = label.chars().next().expect("label");
-            assert!(first.is_uppercase(), "{label}");
-            assert!(
-                label.chars().skip(1).all(|c| !c.is_uppercase()),
-                "sentence case, not Title Case: {label}"
-            );
-            let button = risk.confirm_label();
-            assert!(!button.is_empty(), "{label}");
-            assert_ne!(button, "Confirm", "{label}");
-            assert_eq!(
-                button.chars().next(),
-                Some(
-                    button
-                        .chars()
-                        .next()
-                        .unwrap()
-                        .to_uppercase()
-                        .next()
-                        .unwrap()
-                )
-            );
+            assert!(!label.contains("Confirm"), "{label}");
+            assert!(label.starts_with(char::is_uppercase), "{label}");
+            assert!(!label[1..].contains(char::is_uppercase), "{label}");
         }
     }
 
@@ -944,20 +920,8 @@ impl ActionRisk {
             Self::Shell => "Run shell command",
             Self::Destructive => "Destructive action",
             Self::SystemPower => "System power action",
-            Self::ProcessKill => "Kill process",
+            Self::ProcessKill => "Terminate process",
             Self::ClipboardClear => "Clear clipboard history",
-        }
-    }
-
-    /// R3.6: the confirm button is a verb, not "OK" or "Confirm".
-    pub fn confirm_label(self) -> &'static str {
-        match self {
-            Self::Normal => "Run",
-            Self::Shell => "Run",
-            Self::Destructive => "Continue",
-            Self::SystemPower => "Continue",
-            Self::ProcessKill => "Kill process",
-            Self::ClipboardClear => "Clear",
         }
     }
 }
@@ -1529,7 +1493,7 @@ pub(crate) fn quick_ai_answer(
         .filter(|text| !text.trim().is_empty())
         .ok_or("Nothing is selected: select text in a window, then run it again")?;
     let request = crate::action::quick_ai::with_prompt(template, task.prompt(&selection));
-    let answer = ask(&request).ok_or("The AI endpoint did not answer: check Settings → AI")?;
+    let answer = ask(&request).ok_or("The AI endpoint did not answer: check Preferences → AI")?;
     let answer = answer.trim();
     if answer.is_empty() {
         return Err("The AI endpoint answered with nothing");
