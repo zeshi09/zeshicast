@@ -369,6 +369,10 @@ fn snap_niri(pos: WindowSnapPosition) -> Option<bool> {
 /// Run one snap command with the shared tool timeout; `None` when it could
 /// not run (missing, hung), `Some(false)` on a non-zero exit.
 fn snap_status(command: &mut Command) -> Option<bool> {
+    // Never the windows of whoever runs the tests.
+    if cfg!(test) {
+        return None;
+    }
     let run = crate::process::run_tool(command, crate::process::TOOL_TIMEOUT).ok()?;
     Some(run.status.success())
 }
@@ -475,8 +479,6 @@ mod tests {
             WindowSnapPosition::BottomRightQuarter,
         ];
         assert_eq!(positions.len(), 15);
-        // snap_window graceful fallback when no compositor CLI is active in test environment
-        let _ = snap_window(WindowSnapPosition::LeftHalf);
     }
 
     #[test]

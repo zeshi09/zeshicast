@@ -90,6 +90,11 @@ pub fn media_snapshot() -> MediaSnapshot {
 }
 
 pub fn media_control(control: MediaControl) {
+    // The gateway tests execute a media action: with a session bus that would
+    // pause the music of whoever runs them.
+    if cfg!(test) {
+        return;
+    }
     #[cfg(feature = "desktop")]
     {
         mpris::control(control);

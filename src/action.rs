@@ -465,8 +465,8 @@ mod tests {
         assert!(!CapabilitySet::new(vec![Capability::Filesystem]).covers(&required));
     }
 
-    /// A no-op request outside the GUI: media control does nothing without the
-    /// `gui` feature, so the counters below stay deterministic.
+    /// A no-op request: `media_control` does nothing in tests, so the counters
+    /// below stay deterministic and no real player is touched.
     fn media_action(risk: ActionRisk) -> Action {
         Action::new(
             "Media",

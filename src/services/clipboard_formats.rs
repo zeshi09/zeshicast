@@ -80,13 +80,28 @@ pub(crate) fn is_ignored_app(app_id: &str, ignored_apps: &[String]) -> bool {
 /// setting applies without a restart whichever path saved it.
 static IMAGE_CAPTURE_ALLOWED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
 static IGNORED_APPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+// Tests run in parallel and many of them publish: each sees its own list.
+#[cfg(test)]
+thread_local! {
+    static IGNORED_APPS: std::sync::Mutex<Vec<String>> = const { std::sync::Mutex::new(Vec::new()) };
+}
+
+fn with_ignored_apps<R>(use_list: impl FnOnce(&std::sync::Mutex<Vec<String>>) -> R) -> R {
+    #[cfg(not(test))]
+    return use_list(&IGNORED_APPS);
+    #[cfg(test)]
+    return IGNORED_APPS.with(use_list);
+}
 
 pub(crate) fn publish_capture_settings(images_allowed: bool, ignored: Vec<String>) {
     IMAGE_CAPTURE_ALLOWED.store(images_allowed, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut current) = IGNORED_APPS.lock() {
-        *current = ignored;
-    }
+    with_ignored_apps(|apps| {
+        if let Ok(mut current) = apps.lock() {
+            *current = ignored;
+        }
+    });
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -96,10 +111,7 @@ pub(crate) fn image_capture_allowed() -> bool {
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) fn published_ignored_apps() -> Vec<String> {
-    IGNORED_APPS
-        .lock()
-        .map(|apps| apps.clone())
-        .unwrap_or_default()
+    with_ignored_apps(|apps| apps.lock().map(|apps| apps.clone()).unwrap_or_default())
 }
 
 /// The comma separated `clipboard_ignore_apps` preference.

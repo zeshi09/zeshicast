@@ -1382,11 +1382,16 @@ mod tests {
         assert_eq!(events, vec![WatchEvent::Dirty(dir.clone())]);
 
         fs::remove_dir_all(&dir).unwrap();
-        let events = watcher.wait(Some(Duration::from_secs(2))).unwrap();
-        assert!(
-            events.contains(&WatchEvent::Dirty(home.path().to_path_buf())),
-            "{events:?}"
-        );
+        // The file goes first, then its folder: one read may see only that.
+        let mut events = Vec::new();
+        let gone = WatchEvent::Dirty(home.path().to_path_buf());
+        for _ in 0..10 {
+            if events.contains(&gone) {
+                break;
+            }
+            events.extend(watcher.wait(Some(Duration::from_secs(1))).unwrap());
+        }
+        assert!(events.contains(&gone), "{events:?}");
     }
 
     #[test]
