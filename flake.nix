@@ -272,8 +272,6 @@
               # programs. With an empty list the session's PATH applies; it has
               # extraRuntimePackages from systemPackages above.
               path = lib.mkForce [ ];
-              startLimitIntervalSec = 60;
-              startLimitBurst = 10;
               # Hardening (P4.1, вариант B). Зеркален
               # packaging/zeshicast-gtk.service -- держать в синхроне.
               #
@@ -287,6 +285,12 @@
                 ExecStart = "${lib.getExe cfg.package} --daemon";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # Retries slow down to one in 30 s: no display yet, or a
+                # palette opened without a daemon still in use (exit 75).
+                RestartSteps = 5;
+                RestartMaxDelaySec = 30;
+                # A daemon started some other way is running already.
+                RestartPreventExitStatus = 3;
                 # R1.2: keep applications launched from the palette alive across
                 # a daemon restart. R5.1 replaces this with a transient scope
                 # per application. Mirrored in packaging/zeshicast-gtk.service.
@@ -321,8 +325,6 @@
                 Documentation = [ "https://github.com/zeshi09/zeshicast" ];
                 PartOf = [ "graphical-session.target" ];
                 After = [ "graphical-session.target" ];
-                StartLimitIntervalSec = 60;
-                StartLimitBurst = 10;
               };
               # Hardening (P4.1, вариант B). Зеркален
               # packaging/zeshicast-gtk.service -- держать в синхроне.
@@ -331,6 +333,12 @@
                 ExecStart = "${lib.getExe cfg.package} --daemon";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # Retries slow down to one in 30 s: no display yet, or a
+                # palette opened without a daemon still in use (exit 75).
+                RestartSteps = 5;
+                RestartMaxDelaySec = 30;
+                # A daemon started some other way is running already.
+                RestartPreventExitStatus = 3;
                 # R1.2: keep applications launched from the palette alive across
                 # a daemon restart. R5.1 replaces this with a transient scope
                 # per application. Mirrored in packaging/zeshicast-gtk.service.

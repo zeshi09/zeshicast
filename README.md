@@ -502,8 +502,8 @@ bindsym $mod+space exec ~/.local/bin/zeshicast-gtk
 ```
 
 Start the daemon in one way only: either the systemd unit or
-`spawn-at-startup`. A second `--daemon` exits with a code other than 0 and the
-unit would keep restarting it.
+`spawn-at-startup`. A second `--daemon` exits with code 3, so the unit
+stays down as long as the first one runs, and nothing restarts that one.
 
 For GNOME/KDE, add the command through the desktop environment keyboard shortcuts
 settings.

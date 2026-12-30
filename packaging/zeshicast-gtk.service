@@ -2,14 +2,18 @@
 Description=Zeshicast GTK launcher daemon
 PartOf=graphical-session.target
 After=graphical-session.target
-StartLimitIntervalSec=60
-StartLimitBurst=10
 
 [Service]
 Type=simple
 ExecStart=@BIN@/zeshicast-gtk --daemon
 Restart=on-failure
 RestartSec=2
+# Retries slow down to one in 30 s: no display yet, or a palette opened without
+# a daemon still in use (exit 75).
+RestartSteps=5
+RestartMaxDelaySec=30
+# A daemon started some other way is running already.
+RestartPreventExitStatus=3
 
 # R1.2: applications launched from the palette are children of the daemon.
 # Without this, `systemctl --user restart zeshicast` or a daemon crash sends

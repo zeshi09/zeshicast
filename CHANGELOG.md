@@ -25,8 +25,13 @@ the section under a version heading and tags it `vX.Y.Z`.
   hangs is skipped for 2 seconds.
 - zeshicast is released under the MIT license. The bundled Outfit and JetBrains
   Mono fonts keep theirs (OFL 1.1, next to the font files).
-- The user services no longer run `--quit` on stop, and give up after 10 failed
-  starts in a minute.
+- The user services no longer run `--quit` on stop, retry a failed start less
+  and less often (up to 30 s apart), and stay down when a daemon started some
+  other way is already running.
+- `zeshicast`: a usage mistake (unknown option, missing value, extra argument)
+  is reported on stderr with exit code 2 instead of being searched for.
+  `--help` and the new `--version` count only as the first argument;
+  `zeshicast -- --foo` searches for text that starts with a dash.
 
 ### Fixed
 
@@ -78,6 +83,13 @@ the section under a version heading and tags it `vX.Y.Z`.
   palette: a failure or its output is announced instead.
 - Without a daemon the process stays until AI requests, translations, extension
   items, scripts, Wi-Fi and volume changes are finished and reported.
+- `--export` accepts the path after its flags, and `--include-secrets no` or `0`
+  no longer includes the secrets.
+- `zeshicast-gtk --daemon` no longer turns a launcher opened without a daemon
+  into one that systemd does not supervise: it exits with 75 and systemd tries
+  again, or with 3 when a daemon is already running.
+- A volume or brightness key pressed without a daemon could leave an invisible
+  process running.
 - Running the test suite with the GUI features no longer resizes the focused
   window or pauses the music of whoever runs it.
 
