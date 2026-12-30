@@ -53,6 +53,9 @@ the section under a version heading and tags it `vX.Y.Z`.
 - The key list in `zeshicast-gtk --help` and the README comes from the shortcut
   table.
 - The font size preference moves all text, not only the rows.
+- Audio: Tab walks every control (devices, mute, volume), and Up and Down cross
+  between the output and input lists.
+- Clipboard: Tab from the history goes to the kind filter.
 
 ### Fixed
 
@@ -138,6 +141,18 @@ the section under a version heading and tags it `vX.Y.Z`.
 - Every success message carries the ✓ mark.
 - Deleting an image from the clipboard history no longer offers an undo that
   could not bring it back, and an undo that private mode blocks says so.
+- Return and Space press the focused button, switch or slider instead of
+  running the view's own action.
+- An open drop-down (the Clipboard kind filter, choices in a form) gets the
+  arrows, Return and Esc before the view or the form does.
+- Tab in the root view goes round the search, the results and the Actions
+  button again.
+- The focus ring follows the selected row, and a focused Network, Audio or Media
+  card on the dashboard is visible.
+- Ctrl+Z with nothing to undo, and Home and End in a field with text, stay with
+  the field.
+- Dashboard: Tab returns from the back button to the cards.
+- Clipboard: a filter with no matches says so instead of "Nothing copied yet".
 
 ## [0.7.2] — 2026-12-24
 

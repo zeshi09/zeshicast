@@ -688,7 +688,9 @@ button:focus-visible,
 .footer-action:focus-visible,
 .action-bar-more:focus-visible,
 .widget-btn:focus-visible,
-.result-row:focus-visible {
+.result-row:focus-visible,
+scale:focus-visible,
+switch:focus-visible {
   outline: 2px solid @accent_text;
   outline-offset: 1px;
 }
@@ -965,7 +967,7 @@ button.mute-tile:hover {
 }
 
 .control-card.card-selected {
-  background-color: alpha(@window_fg, 0.085);
+  background-color: alpha(@window_fg, __FOCUSED_CARD_ALPHA__);
 }
 
 /* The card's glyph on a 36px tile, one step over the card. */
@@ -977,6 +979,20 @@ button.mute-tile:hover {
 .card-heading-icon {
   color: @fg_secondary;
   -gtk-icon-style: symbolic;
+}
+
+/* The focused control card has no label to colour, so its tile and its value
+   carry the accent: the fill step alone is too faint to find (WCAG 1.4.11). */
+.control-card.card-selected .control-card-tile {
+  background-color: @accent_tint;
+}
+
+.control-card.card-selected .card-heading-icon {
+  color: @accent_on_tint;
+}
+
+.control-card.card-selected .control-card-value {
+  color: @accent_text;
 }
 
 .control-card-icon {

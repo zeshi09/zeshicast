@@ -310,7 +310,7 @@ The same list as in Preferences → Keyboard and `zeshicast-gtk --help`
   Delete                  Dismiss (Notifications)
   Enter                   Pick first result (Emoji)
   ↓ / arrows              Enter and move in grid (Emoji)
-  Tab                     Outputs / inputs (Audio)
+  Tab                     Next control (Audio)
   Enter                   Activate (Audio)
   ← / →                   Move (Dashboard)
   Space                   Play / pause (Media)

@@ -49,8 +49,20 @@ pub(crate) fn wire(ctx: &LauncherContext) {
         let clipboard_view = clipboard_view.clone();
         let clipboard_filter = clipboard_view.filter.clone();
         let clipboard_items = Rc::clone(&ctx.clipboard_items);
-        clipboard_filter.connect_selected_notify(move |_| {
+        clipboard_filter.connect_selected_notify(move |filter| {
             refresh_clipboard_view(&launcher, &clipboard_view, &clipboard_items);
+            // Picked from the open list: hand the keys back to the history, or
+            // the next Enter would only reopen the drop-down.
+            let picked_in_list = filter
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focused| focused.is_ancestor(filter));
+            if picked_in_list {
+                let list = clipboard_view.list.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    list.grab_focus();
+                });
+            }
         });
     }
 }

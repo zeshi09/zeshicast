@@ -50,7 +50,7 @@ pub(crate) enum ShortcutAction {
     Choose,
     CloseActions,
     MoveInGrid,
-    SwitchAudioLists,
+    NextAudioControl,
     ActivateAudio,
     MoveDashboard,
     ActivateDashboard,
@@ -104,7 +104,7 @@ impl ShortcutAction {
         Self::Choose,
         Self::CloseActions,
         Self::MoveInGrid,
-        Self::SwitchAudioLists,
+        Self::NextAudioControl,
         Self::ActivateAudio,
         Self::MoveDashboard,
         Self::ActivateDashboard,
@@ -292,8 +292,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     view(
         LauncherView::Audio,
         "Tab",
-        "Outputs / inputs",
-        ShortcutAction::SwitchAudioLists,
+        "Next control",
+        ShortcutAction::NextAudioControl,
     ),
     view(
         LauncherView::Audio,
@@ -499,7 +499,7 @@ fn acts_on_selection(action: ShortcutAction) -> bool {
             | ShortcutAction::DeleteItem
             | ShortcutAction::DismissItem
             | ShortcutAction::EditSnippet
-            | ShortcutAction::SwitchAudioLists
+            | ShortcutAction::NextAudioControl
             | ShortcutAction::ActivateAudio
             | ShortcutAction::PlayPause
             | ShortcutAction::ToggleEntry

@@ -43,6 +43,16 @@ pub(crate) fn handle_key(
         ..
     } = ctx;
 
+    // UI3-4 / UI3-8: an open popover and a focused control come before the
+    // launcher's own bindings, in every view.
+    if key_belongs_to_focus(
+        focus_kind(window),
+        crate::ui::widgets::focus_in_popover(window),
+        key,
+    ) {
+        return glib::Propagation::Proceed;
+    }
+
     if navigation.current() != crate::ui::LauncherView::Root {
         return handle_view_key(ctx, key, state);
     }
@@ -68,11 +78,6 @@ pub(crate) fn handle_key(
             glib::Propagation::Stop
         }
         gdk::Key::Return | gdk::Key::KP_Enter => {
-            // R2.2 (T#4): a focused button, switch, dropdown, check button or
-            // scale should be pressed by Return, not bypassed by the launcher.
-            if return_target(focus_kind(window)) == ReturnTarget::FocusedControl {
-                return glib::Propagation::Proceed;
-            }
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
                 copy_selected(list, results);
             } else {
@@ -117,6 +122,7 @@ pub(crate) fn handle_key(
             let is_backward =
                 key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
             cycle_root_focus(window, entry, list, action_bar, is_backward);
+            gtk::prelude::GtkWindowExt::set_focus_visible(window, true);
             glib::Propagation::Stop
         }
         gdk::Key::Down => {
@@ -187,8 +193,10 @@ fn run_global_shortcut(
         // R3.1: Ctrl+Z takes back the last pin, delete or dismiss while the
         // 5 s undo window is open, and refreshes the view the action came from.
         ShortcutAction::Undo => {
+            // UI3-20: with nothing to take back, Ctrl+Z stays the text
+            // field's own undo.
             let Some(undo) = crate::ui::undo::take_if_fresh(std::time::Instant::now()) else {
-                return glib::Propagation::Stop;
+                return glib::Propagation::Proceed;
             };
             // Bound first: the refresh in the Ok arm reads the launcher, and a
             // match on the borrow would still hold it there (a panic).
@@ -336,6 +344,32 @@ fn return_target(focus: FocusKind) -> ReturnTarget {
     }
 }
 
+/// UI3-4 / UI3-8 / UI3-20: whether a key is the focused widget's and the
+/// launcher must not act on it. An open popover takes every key; a control
+/// takes Return and Space; a slider takes the movement keys; Home and End
+/// belong to a text field that has text in it.
+fn key_belongs_to_focus(focus: FocusKind, in_popover: bool, key: gdk::Key) -> bool {
+    if in_popover {
+        return true;
+    }
+    match key {
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+            return_target(focus) == ReturnTarget::FocusedControl
+        }
+        gdk::Key::Up
+        | gdk::Key::Down
+        | gdk::Key::Left
+        | gdk::Key::Right
+        | gdk::Key::Page_Up
+        | gdk::Key::Page_Down => focus == FocusKind::Scale,
+        gdk::Key::Home | gdk::Key::End => matches!(
+            focus,
+            FocusKind::Scale | FocusKind::TextView | FocusKind::TextField { empty: false }
+        ),
+        _ => false,
+    }
+}
+
 /// R2.14: Backspace on an empty query goes back unless the focused widget
 /// wants the key: a text field keeps it while it has text, a text view always.
 fn backspace_goes_back_for(focus: FocusKind) -> bool {
@@ -419,7 +453,6 @@ fn handle_view_key(
         ..
     } = ctx;
     let crate::ui::launcher::LauncherViews {
-        audio_view,
         dashboard_view,
         emoji_view,
         system_monitor_view,
@@ -429,10 +462,23 @@ fn handle_view_key(
     } = views;
 
     match key {
+        // UI3-4: GTK's Tab walks a list row by row, so the kind filter would be
+        // hundreds of presses away from a long history.
         gdk::Key::Tab | gdk::Key::ISO_Left_Tab
-            if navigation.current() == crate::ui::LauncherView::Audio =>
+            if navigation.current() == crate::ui::LauncherView::Clipboard
+                && crate::ui::widgets::holds_focus(&views.clipboard_view.list) =>
         {
-            crate::ui::toggle_audio_device_list_focus(window, audio_view);
+            views.clipboard_view.filter.grab_focus();
+            // The key is ours, so GTK does not turn the focus ring on itself.
+            gtk::prelude::GtkWindowExt::set_focus_visible(window, true);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab
+            if navigation.current() == crate::ui::LauncherView::Dashboard
+                && !crate::ui::widgets::holds_focus(&views.dashboard_view.root) =>
+        {
+            crate::ui::focus_dashboard_selection(&views.dashboard_view);
+            gtk::prelude::GtkWindowExt::set_focus_visible(window, true);
             glib::Propagation::Stop
         }
         gdk::Key::Escape => {
@@ -469,11 +515,6 @@ fn handle_view_key(
         {
             show_root_view(navigation, entry, action_bar);
             glib::Propagation::Stop
-        }
-        gdk::Key::Return | gdk::Key::KP_Enter
-            if return_target(focus_kind(window)) == ReturnTarget::FocusedControl =>
-        {
-            glib::Propagation::Proceed
         }
         gdk::Key::Return | gdk::Key::KP_Enter => view_return_key(ctx),
         gdk::Key::space
@@ -743,10 +784,7 @@ fn view_down_key(ctx: &LauncherContext) -> glib::Propagation {
             crate::ui::move_selection(&views.system_monitor_view.list, 1);
             glib::Propagation::Stop
         }
-        crate::ui::LauncherView::Audio => {
-            crate::ui::move_audio_device_selection(window, &views.audio_view, 1);
-            glib::Propagation::Stop
-        }
+        crate::ui::LauncherView::Audio => move_in_audio(window, &views.audio_view, 1),
         crate::ui::LauncherView::Media => {
             crate::ui::set_media_snapshot(
                 &views.media_view,
@@ -812,10 +850,7 @@ fn view_up_key(ctx: &LauncherContext) -> glib::Propagation {
             crate::ui::move_selection(&views.system_monitor_view.list, -1);
             glib::Propagation::Stop
         }
-        crate::ui::LauncherView::Audio => {
-            crate::ui::move_audio_device_selection(window, &views.audio_view, -1);
-            glib::Propagation::Stop
-        }
+        crate::ui::LauncherView::Audio => move_in_audio(window, &views.audio_view, -1),
         crate::ui::LauncherView::Media => {
             crate::ui::set_media_snapshot(
                 &views.media_view,
@@ -843,6 +878,68 @@ fn view_up_key(ctx: &LauncherContext) -> glib::Propagation {
             glib::Propagation::Stop
         }
         _ => glib::Propagation::Proceed,
+    }
+}
+
+/// Up and Down in the Audio view move through the device lists as if they
+/// were one; on any other control they are left to GTK's focus movement.
+fn move_in_audio(
+    window: &ApplicationWindow,
+    view: &crate::ui::AudioView,
+    delta: i32,
+) -> glib::Propagation {
+    let focused = gtk::prelude::RootExt::focus(window);
+    let holds_focus = |list: &ListBox| {
+        focused
+            .as_ref()
+            .is_some_and(|w| w == list || w.is_ancestor(list))
+    };
+    let lists = [&view.output_devices, &view.input_devices];
+    let Some(from) = lists.iter().position(|list| holds_focus(list)) else {
+        return glib::Propagation::Proceed;
+    };
+    let selected = lists[from].selected_row().map(|row| row.index());
+    let rows = |list: &ListBox| {
+        std::iter::successors(Some(0), |i| Some(i + 1))
+            .take_while(|i| list.row_at_index(*i).is_some())
+            .count() as i32
+    };
+    let other = lists[1 - from];
+    let target = audio_crossing(from == 1, selected, rows(lists[from]), rows(other), delta)
+        .and_then(|index| other.row_at_index(index));
+    match target {
+        // GTK hides the section of a list with no device, so a row found
+        // here can take the focus.
+        Some(row) => {
+            other.select_row(Some(&row));
+            row.grab_focus();
+            // Both lists keep a selected row; the ring says which one is live.
+            gtk::prelude::GtkWindowExt::set_focus_visible(window, true);
+        }
+        None => crate::ui::move_selection(lists[from], delta),
+    }
+    glib::Propagation::Stop
+}
+
+/// The row of the other device list an arrow lands on when it leaves the
+/// current one: Down past the last output goes to the first input, Up past
+/// the first input to the last output. `None` stays in the list.
+fn audio_crossing(
+    in_input: bool,
+    selected: Option<i32>,
+    rows: i32,
+    other_rows: i32,
+    delta: i32,
+) -> Option<i32> {
+    let selected = selected?;
+    if other_rows == 0 {
+        None
+    } else if !in_input && delta > 0 && selected + 1 >= rows {
+        Some(0)
+    } else if in_input && delta < 0 && selected == 0 {
+        Some(other_rows - 1)
+    } else {
+        None
     }
 }
 
@@ -1063,16 +1160,16 @@ fn cycle_root_focus(
     backward: bool,
 ) {
     let focused = gtk::prelude::RootExt::focus(window);
-    let is_entry = entry.has_focus() || focused.as_ref().is_some_and(|w| w == entry);
-    let is_list = list.has_focus()
-        || focused.as_ref().is_some_and(|w| {
-            w == list || w.ancestor(ListBox::static_type()).as_ref() == Some(list.upcast_ref())
-        });
-    let is_action_bar = action_bar.has_focus()
-        || focused.as_ref().is_some_and(|w| {
-            w == action_bar
-                || w.ancestor(GtkBox::static_type()).as_ref() == Some(action_bar.upcast_ref())
-        });
+    // The entry's focus sits on its inner GtkText, so `has_focus` is false for
+    // it: ask whether the focus is inside each of the three stops.
+    let within = |stop: &gtk::Widget| {
+        focused
+            .as_ref()
+            .is_some_and(|w| w == stop || w.is_ancestor(stop))
+    };
+    let is_entry = within(entry.upcast_ref());
+    let is_list = within(list.upcast_ref());
+    let is_action_bar = within(action_bar.upcast_ref());
 
     if !backward {
         // Forward: Entry -> List (selected row) -> Action Bar buttons -> Entry
@@ -1230,6 +1327,97 @@ mod tests {
         ];
         for (focus, expected) in cases {
             assert_eq!(return_target(focus), expected, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn a_focused_control_gets_return_and_space_but_not_the_arrows() {
+        use FocusKind::*;
+        for focus in [Button, Switch, DropDown, CheckButton, Scale] {
+            for key in [gdk::Key::Return, gdk::Key::KP_Enter, gdk::Key::space] {
+                assert!(key_belongs_to_focus(focus, false, key), "{focus:?} {key:?}");
+            }
+        }
+        for focus in [Nothing, Other, TextField { empty: false }] {
+            assert!(
+                !key_belongs_to_focus(focus, false, gdk::Key::space),
+                "{focus:?}"
+            );
+            assert!(!key_belongs_to_focus(focus, false, gdk::Key::Return));
+        }
+        assert!(!key_belongs_to_focus(Button, false, gdk::Key::Down));
+        assert!(!key_belongs_to_focus(Button, false, gdk::Key::Escape));
+    }
+
+    #[test]
+    fn a_slider_keeps_its_movement_keys() {
+        for key in [
+            gdk::Key::Left,
+            gdk::Key::Right,
+            gdk::Key::Up,
+            gdk::Key::Down,
+            gdk::Key::Home,
+            gdk::Key::End,
+            gdk::Key::Page_Up,
+            gdk::Key::Page_Down,
+        ] {
+            assert!(
+                key_belongs_to_focus(FocusKind::Scale, false, key),
+                "{key:?}"
+            );
+        }
+        assert!(!key_belongs_to_focus(
+            FocusKind::Scale,
+            false,
+            gdk::Key::Escape
+        ));
+    }
+
+    #[test]
+    fn home_and_end_belong_to_a_text_field_with_text() {
+        use FocusKind::*;
+        for key in [gdk::Key::Home, gdk::Key::End] {
+            assert!(key_belongs_to_focus(TextField { empty: false }, false, key));
+            assert!(key_belongs_to_focus(TextView, false, key));
+            assert!(!key_belongs_to_focus(TextField { empty: true }, false, key));
+            assert!(!key_belongs_to_focus(Other, false, key));
+        }
+    }
+
+    #[test]
+    fn an_open_popover_takes_every_key() {
+        for key in [
+            gdk::Key::Return,
+            gdk::Key::Escape,
+            gdk::Key::Down,
+            gdk::Key::Up,
+            gdk::Key::Home,
+            gdk::Key::Tab,
+            gdk::Key::BackSpace,
+        ] {
+            assert!(key_belongs_to_focus(FocusKind::Other, true, key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn arrows_cross_between_the_audio_lists_at_their_edges() {
+        // (in input list, selected, rows, other rows, delta) -> other row
+        let cases = [
+            (false, Some(1), 2, 3, 1, Some(0)),
+            (false, Some(0), 2, 3, 1, None),
+            (false, Some(0), 2, 3, -1, None),
+            (false, Some(1), 2, 0, 1, None),
+            (true, Some(0), 3, 2, -1, Some(1)),
+            (true, Some(1), 3, 2, -1, None),
+            (true, Some(2), 3, 2, 1, None),
+            (false, None, 2, 2, 1, None),
+        ];
+        for (in_input, selected, rows, other, delta, expected) in cases {
+            assert_eq!(
+                audio_crossing(in_input, selected, rows, other, delta),
+                expected,
+                "input={in_input} selected={selected:?} delta={delta}"
+            );
         }
     }
 

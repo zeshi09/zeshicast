@@ -473,8 +473,8 @@ fn focus_is_within(window: &gtk::ApplicationWindow, widget: &impl IsA<gtk::Widge
         .is_some_and(|focused| &focused == widget || widget.is_ancestor(&focused))
 }
 
-/// R2.10: the output device list is the default; focus moves to the input
-/// list with Tab, and Up/Down must move the list the user is actually in.
+/// R2.10: the output device list is the default; paging and Home/End must move
+/// the list the user is actually in.
 pub fn audio_device_list_has_focus(window: &gtk::ApplicationWindow, view: &AudioView) -> bool {
     focus_is_within(window, &view.input_devices)
 }
@@ -485,11 +485,6 @@ fn focused_device_list<'a>(window: &gtk::ApplicationWindow, view: &'a AudioView)
     } else {
         &view.output_devices
     }
-}
-
-/// R2.10: move the selection in whichever device list holds focus.
-pub fn move_audio_device_selection(window: &gtk::ApplicationWindow, view: &AudioView, delta: i32) {
-    super::move_selection(focused_device_list(window, view), delta);
 }
 
 /// R2.13: PageUp/PageDown move the focused device list by a screenful.
@@ -508,22 +503,6 @@ pub fn move_audio_device_selection_to_edge(
     last: bool,
 ) {
     super::move_selection_to_edge(focused_device_list(window, view), last);
-}
-
-/// R2.10: Tab swaps focus between the output and input device lists.
-pub fn toggle_audio_device_list_focus(window: &gtk::ApplicationWindow, view: &AudioView) -> bool {
-    let target = if focus_is_within(window, &view.output_devices) {
-        &view.input_devices
-    } else {
-        &view.output_devices
-    };
-    if target.selected_row().is_none() {
-        let first = target.row_at_index(0).filter(|row| row.is_selectable());
-        if let Some(row) = first {
-            target.select_row(Some(&row));
-        }
-    }
-    target.grab_focus()
 }
 
 pub fn activate_selected_audio_device(window: &gtk::ApplicationWindow, view: &AudioView) {
@@ -590,7 +569,7 @@ fn populate_audio_device_list(
     }
     *shown.borrow_mut() = Some(devices.to_vec());
     let previous = list.selected_row().and_then(|row| row_device_id(&row));
-    let had_focus = list.has_focus() || list.focus_child().is_some();
+    let had_focus = crate::ui::widgets::holds_focus(list);
 
     while let Some(child) = list.first_child() {
         list.remove(&child);

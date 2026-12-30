@@ -104,6 +104,30 @@ pub fn scrollable_list(list: &ListBox) -> ScrolledWindow {
     scroller
 }
 
+/// Whether the focus sits in an open popover (a drop-down's list). The
+/// window's capture controller sees keys before the popover does.
+pub(crate) fn focus_in_popover(window: &impl IsA<gtk::Root>) -> bool {
+    window
+        .focus()
+        .is_some_and(|focused| focused.ancestor(gtk::Popover::static_type()).is_some())
+}
+
+/// Whether the keyboard focus is on `widget` or inside it: a list just opened
+/// has the focus itself, before any of its rows does.
+pub(crate) fn holds_focus(widget: &impl IsA<gtk::Widget>) -> bool {
+    widget.has_focus() || widget.focus_child().is_some()
+}
+
+/// Selects a row and keeps it on screen. UI3-16: when the keyboard focus is in
+/// this list it moves along, so the focus ring never stays on the old row.
+fn select_and_follow(list: &ListBox, row: &ListBoxRow) {
+    list.select_row(Some(row));
+    if holds_focus(list) {
+        row.grab_focus();
+    }
+    scroll_row_into_view(list, row);
+}
+
 pub fn move_selection(list: &ListBox, delta: i32) {
     if delta == 0 {
         // `next` would never advance below (`delta.signum()` is 0), so a row that
@@ -117,8 +141,7 @@ pub fn move_selection(list: &ListBox, delta: i32) {
         // A hidden row (a dismissed notification until the list is rebuilt)
         // is skipped like a header.
         if row.is_selectable() && row.is_visible() {
-            list.select_row(Some(&row));
-            scroll_row_into_view(list, &row);
+            select_and_follow(list, &row);
             return;
         }
         if next == 0 && delta < 0 {
@@ -191,8 +214,7 @@ pub fn move_selection_by_page(list: &ListBox, direction: i32) {
         .unwrap_or(0);
     let target = page_target(current, rows.len(), page_rows(list), direction);
     if let Some(row) = list.row_at_index(rows[target]) {
-        list.select_row(Some(&row));
-        scroll_row_into_view(list, &row);
+        select_and_follow(list, &row);
     }
 }
 
@@ -211,8 +233,7 @@ pub fn move_selection_to_edge(list: &ListBox, last: bool) {
     }
     let target = if last { last_row } else { first };
     if let Some(row) = target {
-        list.select_row(Some(&row));
-        scroll_row_into_view(list, &row);
+        select_and_follow(list, &row);
     }
 }
 
@@ -258,8 +279,7 @@ pub fn select_row_clamped(list: &ListBox, index: usize) {
         return;
     };
     if let Some(row) = list.row_at_index(target as i32) {
-        list.select_row(Some(&row));
-        scroll_row_into_view(list, &row);
+        select_and_follow(list, &row);
     }
 }
 
@@ -710,6 +730,9 @@ pub fn section_header(title: &str) -> ListBoxRow {
     row.add_css_class("section-header-row");
     row.set_selectable(false);
     row.set_activatable(false);
+    // Also used outside a ListBox (Audio), where a Tab landing on such a row
+    // trips an assertion in GTK.
+    row.set_focusable(false);
 
     let label = Label::new(Some(title));
     label.add_css_class("section-header");

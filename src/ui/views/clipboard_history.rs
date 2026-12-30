@@ -17,6 +17,8 @@ pub struct ClipboardHistoryView {
     /// The kind filter, shown in the launcher header (direction C).
     pub header_tools: GtkBox,
     empty: GtkBox,
+    /// The history has entries, but none of the kind the filter shows.
+    nothing_of_kind: GtkBox,
 }
 
 pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryView {
@@ -130,6 +132,13 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     );
     empty.set_visible(false);
     content_box.append(&empty);
+    let nothing_of_kind = crate::ui::empty_state::empty_state(
+        "edit-paste-symbolic",
+        "Nothing of this kind",
+        "The filter hides the rest of the history.",
+    );
+    nothing_of_kind.set_visible(false);
+    content_box.append(&nothing_of_kind);
 
     content_scroll.set_child(Some(&content_box));
     right_panel.append(&content_scroll);
@@ -159,6 +168,7 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
         copy,
         header_tools,
         empty,
+        nothing_of_kind,
     };
     set_clipboard_detail(&view, items.first());
     view
@@ -196,7 +206,9 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
         // selectable text, no kind badge, nothing to copy.
         view.detail_preview.set_visible(false);
         view.detail_image.set_visible(false);
-        view.empty.set_visible(true);
+        let filtered = view.filter.selected() != 0;
+        view.empty.set_visible(!filtered);
+        view.nothing_of_kind.set_visible(filtered);
         view.detail_kind.set_visible(false);
         view.detail_size.set_text("");
         view.detail_mime.set_text("");
@@ -205,6 +217,7 @@ pub fn set_clipboard_detail(view: &ClipboardHistoryView, item: Option<&Clipboard
     };
 
     view.empty.set_visible(false);
+    view.nothing_of_kind.set_visible(false);
     view.detail_preview.set_selectable(true);
     view.detail_kind.set_visible(true);
     view.copy.set_sensitive(true);

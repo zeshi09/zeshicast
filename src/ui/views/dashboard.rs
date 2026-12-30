@@ -713,6 +713,11 @@ fn dashboard_nav(
             }
         });
         target.widget.add_controller(gesture);
+        // Tab moves the focus without the arrows: the highlight follows it.
+        let focus = gtk::EventControllerFocus::new();
+        let nav_c = Rc::clone(&nav);
+        focus.connect_enter(move |_| highlight_dashboard_target(&nav_c, index));
+        target.widget.add_controller(focus);
     }
     nav
 }
@@ -1021,7 +1026,17 @@ pub(crate) fn format_duration(seconds: u64) -> String {
     }
 }
 
+/// Highlights a target and moves the keyboard focus to it.
 fn select_dashboard_target(nav: &Rc<RefCell<DashboardNav>>, index: usize) {
+    highlight_dashboard_target(nav, index);
+    // The borrow is gone by now: taking the focus calls back into the nav.
+    let widget = nav.borrow().targets.get(index).map(|t| t.widget.clone());
+    if let Some(widget) = widget {
+        widget.grab_focus();
+    }
+}
+
+fn highlight_dashboard_target(nav: &Rc<RefCell<DashboardNav>>, index: usize) {
     let mut nav = nav.borrow_mut();
     if index >= nav.targets.len() {
         return;
@@ -1032,7 +1047,6 @@ fn select_dashboard_target(nav: &Rc<RefCell<DashboardNav>>, index: usize) {
         if i == selected {
             target.widget.add_css_class(target.selected_class);
             crate::ui::a11y::set_selected(&target.widget, true);
-            target.widget.grab_focus();
         } else {
             target.widget.remove_css_class(target.selected_class);
             crate::ui::a11y::set_selected(&target.widget, false);
@@ -1046,6 +1060,13 @@ pub fn reset_dashboard_focus(view: &DashboardView) {
     if let Some(first) = first {
         select_dashboard_target(&view.nav, first);
     }
+}
+
+/// Give the highlighted card the focus back. A card is a box, and GTK's Tab
+/// asks a box only for focusable children, so it never lands on one itself.
+pub fn focus_dashboard_selection(view: &DashboardView) {
+    let selected = view.nav.borrow().selected;
+    select_dashboard_target(&view.nav, selected);
 }
 
 /// R2.10: move the dashboard highlight one step in the 2-D grid.

@@ -114,27 +114,26 @@ where
         let submit = Rc::clone(&submit);
         let key_controller = EventControllerKey::new();
         key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-        key_controller.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                close();
-                glib::Propagation::Stop
-            }
-            gdk::Key::Return | gdk::Key::KP_Enter => {
-                // A focused toggle or drop-down should get Return itself, not
-                // submit the form out from under the user (R2.2).
-                if let Some(focused) = panel_keys
-                    .upgrade()
-                    .and_then(|panel| gtk::prelude::RootExt::focus(&panel))
-                    && (focused.is::<DropDown>()
-                        || focused.is::<CheckButton>()
-                        || focused.is::<Button>())
-                {
-                    return glib::Propagation::Proceed;
+        key_controller.connect_key_pressed(move |_, key, _, _| {
+            let panel = panel_keys.upgrade();
+            let focused = panel.as_ref().and_then(gtk::prelude::RootExt::focus);
+            let on_control = focused.is_some_and(|focused| {
+                focused.is::<DropDown>() || focused.is::<CheckButton>() || focused.is::<Button>()
+            });
+            let in_popover = panel
+                .as_ref()
+                .is_some_and(crate::ui::widgets::focus_in_popover);
+            match form_key(key, on_control, in_popover) {
+                FormKey::Close => {
+                    close();
+                    glib::Propagation::Stop
                 }
-                submit();
-                glib::Propagation::Stop
+                FormKey::Submit => {
+                    submit();
+                    glib::Propagation::Stop
+                }
+                FormKey::Pass => glib::Propagation::Proceed,
             }
-            _ => glib::Propagation::Proceed,
         });
         panel.add_controller(key_controller);
     }
@@ -151,6 +150,26 @@ fn field_label(field: &ActionFormField) -> String {
         format!("{} *", field.name)
     } else {
         field.name.clone()
+    }
+}
+
+/// What the form's own key handler does with a key.
+#[derive(Debug, PartialEq, Eq)]
+enum FormKey {
+    Close,
+    Submit,
+    /// Left to the focused widget.
+    Pass,
+}
+
+/// R2.2 / UI3-4: a focused toggle, drop-down or button gets Return itself, and
+/// an open drop-down list also gets Esc, so it closes before the form does.
+fn form_key(key: gdk::Key, on_control: bool, in_popover: bool) -> FormKey {
+    match key {
+        _ if in_popover => FormKey::Pass,
+        gdk::Key::Escape => FormKey::Close,
+        gdk::Key::Return | gdk::Key::KP_Enter if !on_control => FormKey::Submit,
+        _ => FormKey::Pass,
     }
 }
 
@@ -256,6 +275,16 @@ mod tests {
             current_value: String::new(),
             percent_encoded: false,
         }
+    }
+
+    #[test]
+    fn an_open_drop_down_list_gets_return_and_escape_before_the_form() {
+        for key in [gdk::Key::Return, gdk::Key::Escape] {
+            assert_eq!(form_key(key, false, true), FormKey::Pass, "{key:?}");
+        }
+        assert_eq!(form_key(gdk::Key::Return, false, false), FormKey::Submit);
+        assert_eq!(form_key(gdk::Key::Return, true, false), FormKey::Pass);
+        assert_eq!(form_key(gdk::Key::Escape, true, false), FormKey::Close);
     }
 
     #[test]

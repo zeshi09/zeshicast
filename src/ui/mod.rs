@@ -122,8 +122,8 @@ pub use views::{
     activate_notification_row, activate_selected_audio_device, ai_chat_view,
     audio_device_list_has_focus, audio_view, begin_script_output, clipboard_history_view,
     dashboard_nav_move, dashboard_view, dismiss_notification_row, emoji_picker_view,
-    extension_browser_view, fail_script_output, finish_script_output, font_browser_view,
-    media_view, move_audio_device_selection, move_audio_device_selection_by_page,
+    extension_browser_view, fail_script_output, finish_script_output, focus_dashboard_selection,
+    font_browser_view, media_view, move_audio_device_selection_by_page,
     move_audio_device_selection_to_edge, network_view, notifications_view, preferences_view,
     reset_dashboard_focus, script_output_run_is, script_output_view, set_action_panel_items,
     set_action_panel_list, set_audio_snapshot, set_clipboard_detail, set_clipboard_history_items,
@@ -132,8 +132,8 @@ pub use views::{
     set_dashboard_thermal, set_media_snapshot, set_network_snapshot, set_notification_snapshot,
     set_snippet_items, set_system_monitor_snapshot, set_system_monitor_thermal_snapshot,
     show_extension_detail_panel, show_wifi_password_panel, snippet_manager_view,
-    start_wifi_connect, start_wifi_disconnect, system_monitor_view, toggle_audio_device_list_focus,
-    toggle_default_mute, update_active_summary, wifi_intent, wifi_pending, window_grid_view,
+    start_wifi_connect, start_wifi_disconnect, system_monitor_view, toggle_default_mute,
+    update_active_summary, wifi_intent, wifi_pending, window_grid_view,
 };
 pub use widgets::{
     EDGE, GUTTER, ICON_SLOT, action_panel, icon_slot, keycaps, letter_icon, letter_icon_with,
