@@ -133,14 +133,15 @@ Typography (`Outfit, Inter, Noto Sans, sans-serif`, set once on `window` and
 inherited; monospace only for identifiers, paths and typed values, named in
 one rule):
 
-- Scale 11 / 13 / 15 / 17 px at the default 15px body: captions 11, section
-  headers 12, secondary text, footer and controls 13, row titles 15, search
-  17. Display sizes: dashboard clock 72 (weight 300), metric figures 26 / 52,
-  OSD layout code 52.
-- Floor 11px. Section headers are 12px/500 sentence case, no tracking.
+- Roles, at the default 15px body: caption 11 (keycaps, notes), label 12
+  (section headers, badges, table cells), secondary 13 (subtitles, footer,
+  controls), body 15 (row titles, view names, settings), search 20. Fixed
+  display sizes: dashboard clock 72 (weight 300), metric figures 26 / 52, OSD
+  layout code 52.
+- Floor 11px. Section headers are weight 500, sentence case, no tracking.
 - Weight 500 for titles and labels, 400 for body. Figures use tabular numerals.
-- The `ui_font_size` preference shifts the scale (secondary = body - 2, search
-  = body + 2).
+- The `ui_font_size` preference moves every role together (`Metrics` in
+  `src/ui/style.rs`); text in the stylesheet has no size of its own.
 
 Geometry:
 
@@ -168,8 +169,8 @@ Geometry:
 - Controls (`.widget-btn`, `dropdown > button`, `.linked > button`): 32px,
   13px/500, neutral surface.
 - Preferences sidebar: 216px on the window surface (no panel, no divider),
-  14px labels in `@fg_secondary` (primary when selected, on the row pill);
-  field labels 14px/500 in the primary colour, rows without dividers. Text
+  body-size labels in `@fg_secondary` (primary when selected, on the row pill);
+  field labels 500 in the primary colour, rows without dividers. Text
   fields are one 380px width; numbers are a "− 1000 +" stepper
   (`.pref-stepper`) on one surface.
 

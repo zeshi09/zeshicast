@@ -3,8 +3,9 @@
    src/ui/style.rs.
 
    Scales (R7.10):
-   - type: 11 / 13 / 15 / 17 px, plus display sizes (clock, metric figures,
-     OSD layout code). Nothing under 11px.
+   - type: roles that follow ui_font_size, at the default 15: caption 11,
+     label 12, secondary 13, body 15, search 20. Only display figures (clock,
+     metrics, OSD layout code) are fixed. Nothing under 11px.
    - radius: 5 chip and keycap, 8 control and tile, 10 card, 14-16 window
      and OSD. Thin bars round at half their height.
    - edge: one 20px left and right content edge. Rows are inset 8px (CSS
@@ -100,7 +101,7 @@ window { background-color: transparent; }
   padding: 0 5px;
   min-width: 10px;
   min-height: 20px;
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
   font-feature-settings: "tnum" 1;
   color: @fg_secondary;
@@ -122,12 +123,12 @@ window { background-color: transparent; }
   margin-bottom: 4px;
 }
 .empty-state-title {
-  font-size: 15px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: @fg_secondary;
 }
 .empty-state-hint {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: @fg_tertiary;
 }
 
@@ -274,7 +275,7 @@ entry selection {
   border-radius: 5px;
   padding: 2px 8px 2px 7px;
   color: @accent_on_tint;
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
 }
 
@@ -288,7 +289,7 @@ entry selection {
   border: none;
   box-shadow: none;
   color: alpha(@window_fg, 0.850);
-  font-size: 14px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -399,7 +400,7 @@ button.notif-dismiss:hover {
    as a row's. */
 .section-header {
   padding: 14px 0 6px;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
   color: @fg_tertiary;
 }
@@ -438,13 +439,13 @@ button.notif-dismiss:hover {
 /* The row's kind (Application, Command) as quiet trailing text. */
 .result-badge {
   padding: 0 2px;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_tertiary;
 }
 
 /* "Open" before the accent ↵ on the selected row. */
 .row-primary-label {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
   color: @window_fg;
 }
@@ -455,14 +456,14 @@ button.notif-dismiss:hover {
 
 /* ── No results ── */
 .no-results-label {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   color: @fg_secondary;
 }
 
 /* ── Font browser ── */
 .font-name-label {
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
   color: @fg_tertiary;
 }
@@ -536,13 +537,13 @@ scrolledwindow undershoot.left {
 }
 
 .action-panel-label {
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
   color: @fg_tertiary;
 }
 
 .action-panel-title {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_tertiary;
 }
 
@@ -555,7 +556,7 @@ scrolledwindow undershoot.left {
 /* The card's filter is bare text, like the main search. */
 .action-panel-filter,
 .action-panel-filter:focus-within {
-  font-size: __PANEL_TITLE_SIZE__px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.850);
   background: transparent;
   border: none;
@@ -576,7 +577,7 @@ scrolledwindow undershoot.left {
 
 .action-section-label {
   color: @fg_tertiary;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
   padding-top: 10px;
   padding-bottom: 4px;
@@ -634,7 +635,7 @@ button.footer-action:disabled {
 
 /* The label beside the notifications' Do not disturb switch. */
 .dnd-label {
-  font-size: 14px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
 }
 
@@ -663,7 +664,7 @@ button.action-bar-more:disabled {
 
 /* "8 of 24" at the end of the search bar. */
 .result-counter {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_tertiary;
 }
 
@@ -767,7 +768,7 @@ entry.search-entry:focus-visible {
 }
 
 .dashboard-date {
-  font-size: 15px;
+  font-size: __FONT_SIZE__px;
   color: @fg_tertiary;
   margin-top: 8px;
 }
@@ -782,7 +783,7 @@ entry.search-entry:focus-visible {
 
 /* The value under the key: 16/500. */
 .stat-chip label.stat-chip-value {
-  font-size: 16px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: @window_fg;
 }
@@ -791,7 +792,7 @@ entry.search-entry:focus-visible {
 .stat-chip.stat-chip-button label.metric-label {
   margin-bottom: 0;
   padding-left: 0;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 400;
   color: @fg_secondary;
 }
@@ -890,13 +891,13 @@ button.mute-tile:hover {
 
 /* "8 cores", "of 62.7 GiB" at the end of a card's heading. */
 .metric-detail {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_secondary;
 }
 
 /* 1px start padding: Outfit's "T" overhangs its origin ("1emp", R7.11). */
 .metric-label {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   color: @fg_secondary;
   margin-bottom: 6px;
@@ -916,7 +917,7 @@ button.mute-tile:hover {
 
 /* Units sit on the figure's baseline at body-small size. */
 .metric-unit {
-  font-size: 14px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 400;
   color: @fg_secondary;
 }
@@ -989,7 +990,7 @@ button.mute-tile:hover {
 }
 
 .control-card-value {
-  font-size: 15px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg, 0.880);
 }
@@ -1005,7 +1006,7 @@ dropdown > button,
   border: 1px solid transparent;
   border-radius: 8px;
   box-shadow: none;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg, 0.850);
   transition: background 100ms ease;
@@ -1064,7 +1065,7 @@ dropdown > button:hover,
   background: @surface_fill;
   border: 1px solid transparent;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   color: @fg_tertiary;
   transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
 }
@@ -1080,7 +1081,7 @@ dropdown > button:hover,
   border-radius: 10px;
   border-bottom-right-radius: 3px;
   padding: 8px 12px;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.930);
   margin-left: 40px;
 }
@@ -1090,7 +1091,7 @@ dropdown > button:hover,
   border-radius: 10px;
   border-bottom-left-radius: 3px;
   padding: 8px 12px;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.850);
   margin-right: 40px;
 }
@@ -1106,7 +1107,7 @@ dropdown > button:hover,
   border: none;
   background: alpha(@window_fg, 0.070);
   color: @fg_tertiary;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   transition: background 140ms ease, color 140ms ease;
 }
 
@@ -1147,16 +1148,16 @@ button.ai-send-btn:disabled {
    ════════════════════════════════════════════════════════════ */
 
 .clipboard-text {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.880);
 }
 
 .clipboard-text.code {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
 }
 
 .clipboard-time {
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   color: @fg_tertiary;
 }
 
@@ -1178,7 +1179,7 @@ button.ai-send-btn:disabled {
 
 /* The preview's kind ("Text") over its content, a label, not a chip. */
 .preview-kind {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
 }
 
@@ -1205,12 +1206,12 @@ dropdown.clipboard-filter arrow {
 
 .audio-volume-value {
   font-weight: 500;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   min-width: 42px;
 }
 
 .notif-time {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_secondary;
   font-feature-settings: "tnum" 1;
 }
@@ -1234,19 +1235,19 @@ dropdown.clipboard-filter arrow {
 }
 
 .process-pid {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_tertiary;
   font-feature-settings: "tnum" 1;
 }
 
 /* A process row: the name in mono at 13px, then PID, bar and size, quiet. */
 .result-row .process-name {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 400;
 }
 
 .process-memory {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_secondary;
   font-feature-settings: "tnum" 1;
 }
@@ -1260,7 +1261,7 @@ dropdown.clipboard-filter arrow {
   box-shadow: none;
   background: alpha(@ac_red, __DANGER_TINT__);
   color: @red_on_tint;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
 }
 
@@ -1279,7 +1280,7 @@ dropdown.clipboard-filter arrow {
 }
 
 .stat-card .metric-label {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   margin-bottom: 0;
 }
 
@@ -1296,14 +1297,14 @@ dropdown.clipboard-filter arrow {
 /* Pressure, disk I/O and GPU cards: a compact table of 22px rows. */
 .metric-table-name {
   min-height: 22px;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-weight: 500;
   color: @fg_secondary;
 }
 
 .metric-table-cell {
   min-height: 22px;
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   font-feature-settings: "tnum" 1;
   color: @window_fg;
 }
@@ -1319,12 +1320,12 @@ dropdown.clipboard-filter arrow {
 }
 
 .media-artist {
-  font-size: 15px;
+  font-size: __FONT_SIZE__px;
   color: @fg_secondary;
 }
 
 .media-meta {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: @fg_secondary;
 }
 
@@ -1408,7 +1409,7 @@ button.media-btn-seek:hover {
   margin: 8px 8px 4px 8px;
   padding: 0 12px;
   min-height: 32px;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
 }
 
 /* Bare text after the magnifier, as in the main search. */
@@ -1423,14 +1424,14 @@ button.media-btn-seek:hover {
 
 /* The section's name over its settings. */
 .pref-section-title {
-  font-size: 20px;
+  font-size: __SEARCH_SIZE__px;
   font-weight: 500;
   margin-bottom: 10px;
 }
 
 /* A unit or hint under a setting's name ("Milliseconds"). */
 .pref-field-note {
-  font-size: 12px;
+  font-size: __LABEL_SIZE__px;
   color: @fg_tertiary;
 }
 
@@ -1448,7 +1449,7 @@ button.media-btn-seek:hover {
 }
 
 .pref-sidebar-label {
-  font-size: 14px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: @fg_secondary;
 }
@@ -1467,7 +1468,7 @@ button.media-btn-seek:hover {
 }
 
 .pref-field-label {
-  font-size: 14px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg, 0.900);
 }
@@ -1478,7 +1479,7 @@ button.media-btn-seek:hover {
   border: 1px solid transparent;
   border-radius: 8px;
   padding: 5px 10px;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.850);
   min-height: 0;
 }
@@ -1504,7 +1505,7 @@ button.pref-stepper-button {
   border: none;
   box-shadow: none;
   border-radius: 8px;
-  font-size: 14px;
+  font-size: __SUBTITLE_SIZE__px;
   color: @fg_secondary;
 }
 
@@ -1513,7 +1514,7 @@ button.pref-stepper-button:hover {
 }
 
 .pref-stepper-value {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-feature-settings: "tnum" 1;
   color: alpha(@window_fg, 0.850);
 }
@@ -1634,7 +1635,7 @@ scrollbar slider:hover {
 .network-disconnect-btn {
   padding: 3px 10px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
@@ -1697,7 +1698,7 @@ window.osd-window,
 }
 
 .osd-toast-label {
-  font-size: 15px;
+  font-size: __FONT_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg, 0.95);
 }
@@ -1738,7 +1739,7 @@ window.osd-window,
   min-height: 8px;
 }
 .osd-level-value {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   font-feature-settings: "tnum" 1;
   color: alpha(@window_fg, 0.90);
@@ -1770,7 +1771,7 @@ window.osd-window,
 
 /* "+2 more": a count, not a danger — neutral. */
 .osd-notification-badge {
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
   padding: 1px 6px;
   border-radius: 5px;
@@ -1780,7 +1781,7 @@ window.osd-window,
 }
 
 .osd-notification-app {
-  font-size: 11px;
+  font-size: __CAPTION_SIZE__px;
   font-weight: 500;
   color: @fg_tertiary;
 }
@@ -1803,13 +1804,13 @@ window.osd-window,
 }
 
 .osd-notification-title {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
   color: alpha(@window_fg, 0.95);
 }
 
 .osd-notification-body {
-  font-size: 13px;
+  font-size: __SUBTITLE_SIZE__px;
   color: alpha(@window_fg, 0.72);
   margin-top: 2px;
 }
@@ -1832,7 +1833,7 @@ window.osd-window,
   padding: 4px 8px;
   min-height: 34px;
   background: transparent;
-  font-size: 14px;
+  font-size: __FONT_SIZE__px;
   color: alpha(@window_fg, 0.850);
 }
 

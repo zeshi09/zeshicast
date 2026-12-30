@@ -232,19 +232,26 @@ impl ThemePalette {
 }
 
 /// Type sizes and row geometry from the font-size and density preferences.
-/// The type scale is 11/13/15/17 at the default 15px body (docs/DESIGN.md):
-/// secondary text two steps below the body, never under the 11px floor.
+/// Every text size is a step below the body, so the preference moves them all
+/// and a header never outgrows a row's title.
 #[derive(Debug, PartialEq, Eq)]
 struct Metrics {
     font_size: u32,
+    /// Secondary text.
     subtitle_size: u32,
+    /// Section headers, badges and table cells.
+    label_size: u32,
+    /// Keycaps and the smallest notes.
+    caption_size: u32,
     search_size: u32,
-    panel_title_size: u32,
     /// R7.2: rows are 44px (compact) or 52px (comfortable) tall, labels carry
     /// no min-height of their own, and the vertical padding follows density.
     row_height: u32,
     row_padding: u32,
 }
+
+/// No text is smaller than this, whatever the preference.
+const MIN_FONT_SIZE: u32 = 11;
 
 impl Metrics {
     /// GTK's `min-height` excludes padding, so the CSS value is the row
@@ -255,12 +262,14 @@ impl Metrics {
 
     fn new(font_size: u32, density: &str) -> Self {
         let comfortable = density == "comfortable";
+        let step = |down: u32| font_size.saturating_sub(down).max(MIN_FONT_SIZE);
         Self {
             font_size,
-            subtitle_size: font_size.saturating_sub(2).max(11),
+            subtitle_size: step(2),
+            label_size: step(3),
+            caption_size: step(4),
             // Direction C: the query reads larger than the rows (20px at 15).
             search_size: font_size + 5,
-            panel_title_size: font_size.saturating_sub(2).max(11),
             row_height: if comfortable { 52 } else { 44 },
             row_padding: if comfortable { 5 } else { 2 },
         }
@@ -301,10 +310,8 @@ fn render_css(
         .replace("__FONT_SIZE__", &metrics.font_size.to_string())
         .replace("__SUBTITLE_SIZE__", &metrics.subtitle_size.to_string())
         .replace("__SEARCH_SIZE__", &metrics.search_size.to_string())
-        .replace(
-            "__PANEL_TITLE_SIZE__",
-            &metrics.panel_title_size.to_string(),
-        )
+        .replace("__LABEL_SIZE__", &metrics.label_size.to_string())
+        .replace("__CAPTION_SIZE__", &metrics.caption_size.to_string())
         .replace(
             "__DASHBOARD_CLOCK_SIZE__",
             &dashboard_clock_size.to_string(),
@@ -471,6 +478,19 @@ mod theme_tests {
         );
         // The smallest body size never pushes secondary text under 11px.
         assert_eq!(Metrics::new(12, "compact").subtitle_size, 11);
+        // The steps never cross, at either end of the preference.
+        for size in [12, 15, 22] {
+            let m = Metrics::new(size, "compact");
+            let scale = [
+                MIN_FONT_SIZE,
+                m.caption_size,
+                m.label_size,
+                m.subtitle_size,
+                m.font_size,
+                m.search_size,
+            ];
+            assert!(scale.is_sorted(), "{scale:?}");
+        }
         // An unknown density is compact.
         assert_eq!(Metrics::new(15, "roomy"), compact);
     }
@@ -500,6 +520,20 @@ mod theme_tests {
     }
 
     #[test]
+    fn only_display_figures_have_a_fixed_size() {
+        let css = include_str!("../../resources/style.css");
+        for line in css.lines() {
+            if let Some(value) = line.trim().strip_prefix("font-size: ")
+                && let Some(px) = value
+                    .strip_suffix("px;")
+                    .and_then(|px| px.parse::<u32>().ok())
+            {
+                assert!(px >= 20, "text size outside the scale: {line}");
+            }
+        }
+    }
+
+    #[test]
     fn stylesheet_has_no_unreplaced_placeholders() {
         // Every `__NAME__` token in style.css must be handled by install_css.
         let css = include_str!("../../resources/style.css");
@@ -524,7 +558,8 @@ mod theme_tests {
             "__FONT_SIZE__",
             "__SUBTITLE_SIZE__",
             "__SEARCH_SIZE__",
-            "__PANEL_TITLE_SIZE__",
+            "__LABEL_SIZE__",
+            "__CAPTION_SIZE__",
             "__DASHBOARD_CLOCK_SIZE__",
             "__ROW_HEIGHT__",
             "__ROW_PADDING__",
