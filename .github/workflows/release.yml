@@ -16,7 +16,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    # A release build takes about 2 minutes.
+    # Tests, clippy and the release build take a few minutes.
     timeout-minutes: 30
     permissions:
       contents: write # create the release and upload its assets
@@ -25,9 +25,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false # zizmor: artipacked
+          fetch-depth: 0 # the tag is compared with main
+
+      - name: Check the tag is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          }
 
       - name: Check the tag matches Cargo.toml
         run: scripts/release-notes.sh --check-version "$GITHUB_REF_NAME"
+
+      - name: Test and lint
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build the CLI
         run: cargo build --release --locked --bin zeshicast
@@ -37,7 +50,7 @@ jobs:
           set -euo pipefail
           name="zeshicast-${GITHUB_REF_NAME}-x86_64-linux"
           mkdir -p "dist/$name"
-          cp target/release/zeshicast README.md CHANGELOG.md "dist/$name/"
+          cp target/release/zeshicast README.md CHANGELOG.md LICENSE "dist/$name/"
           cp -r packaging "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           git archive --format=tar.gz --prefix="zeshicast-${GITHUB_REF_NAME}/" \

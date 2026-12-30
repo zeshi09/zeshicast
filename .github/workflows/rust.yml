@@ -112,7 +112,9 @@ jobs:
         uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
           name: zeshicast
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # Only the leg that writes gets the token: the others run build
+          # scripts and tests of every dependency outside the Nix sandbox.
+          authToken: ${{ (matrix.name == 'package-build' && github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.CACHIX_AUTH_TOKEN || '' }}
           skipPush: ${{ matrix.name != 'package-build' || github.event_name != 'push' || github.ref != 'refs/heads/main' }}
           pushFilter: "-source$"
       - name: Run ${{ matrix.name }}

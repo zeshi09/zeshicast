@@ -39,7 +39,7 @@
       zeshicastFor = pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "zeshicast";
-          version = "0.7.2";
+          version = (nixpkgs.lib.importTOML ./Cargo.toml).package.version;
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildFeatures = [ "gui" "layer-shell" ];
@@ -98,6 +98,7 @@
             description =
               "Raycast-like launcher + freedesktop notification daemon for Wayland/niri";
             mainProgram = "zeshicast-gtk";
+            license = pkgs.lib.licenses.mit;
           };
         };
 
@@ -196,6 +197,44 @@
             --allow .deslop-please.allow
           touch $out
         '';
+        # The modules evaluate, and the NixOS unit keeps the session's PATH.
+        modules =
+          let
+            pkgs = pkgsFor system;
+            nixos = nixpkgs.lib.nixosSystem {
+              modules = [
+                self.nixosModules.default
+                {
+                  nixpkgs.hostPlatform = system;
+                  system.stateVersion = "25.11";
+                  services.zeshicast = {
+                    enable = true;
+                    extraRuntimePackages = [ pkgs.grim ];
+                  };
+                }
+              ];
+            };
+            unit = nixos.config.systemd.user.services.zeshicast;
+            # Home Manager is not an input: its two options are enough here.
+            home = nixpkgs.lib.evalModules {
+              specialArgs = { inherit pkgs; };
+              modules = [
+                self.homeManagerModules.default
+                ({ lib, ... }: {
+                  options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
+                  options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; };
+                  config.services.zeshicast.enable = true;
+                })
+              ];
+            };
+            homeUnit = home.config.systemd.user.services.zeshicast;
+            exec = "${nixpkgs.lib.getExe self.packages.${system}.default} --daemon";
+          in
+          assert !(unit.environment ? PATH);
+          assert unit.serviceConfig.ExecStart == exec;
+          assert homeUnit.Service.ExecStart == exec;
+          assert builtins.elem pkgs.grim nixos.config.environment.systemPackages;
+          pkgs.runCommand "zeshicast-modules" { } "touch $out";
         extension-template = self.lib.${system}.mkZeshicastExtension {
           id = "example.template";
           src = ./packaging/examples/extension-template;
@@ -228,7 +267,13 @@
               partOf = [ "graphical-session.target" ];
               after = [ "graphical-session.target" ];
               wantedBy = [ "graphical-session.target" ];
-              path = cfg.extraRuntimePackages;
+              # NixOS gives every user unit a PATH of five basic packages, which
+              # replaces the session's: no `sh`, no `niri`, none of the user's
+              # programs. With an empty list the session's PATH applies; it has
+              # extraRuntimePackages from systemPackages above.
+              path = lib.mkForce [ ];
+              startLimitIntervalSec = 60;
+              startLimitBurst = 10;
               # Hardening (P4.1, вариант B). Зеркален
               # packaging/zeshicast-gtk.service -- держать в синхроне.
               #
@@ -240,7 +285,6 @@
               # docs/security.md вместе с тем, что именно ломалось.
               serviceConfig = {
                 ExecStart = "${lib.getExe cfg.package} --daemon";
-                ExecStop = "${lib.getExe cfg.package} --quit";
                 Restart = "on-failure";
                 RestartSec = 2;
                 # R1.2: keep applications launched from the palette alive across
@@ -277,13 +321,14 @@
                 Documentation = [ "https://github.com/zeshi09/zeshicast" ];
                 PartOf = [ "graphical-session.target" ];
                 After = [ "graphical-session.target" ];
+                StartLimitIntervalSec = 60;
+                StartLimitBurst = 10;
               };
               # Hardening (P4.1, вариант B). Зеркален
               # packaging/zeshicast-gtk.service -- держать в синхроне.
               # Почему здесь так мало, объяснено там же и в docs/security.md.
               Service = {
                 ExecStart = "${lib.getExe cfg.package} --daemon";
-                ExecStop = "${lib.getExe cfg.package} --quit";
                 Restart = "on-failure";
                 RestartSec = 2;
                 # R1.2: keep applications launched from the palette alive across

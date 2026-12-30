@@ -23,9 +23,16 @@ the section under a version heading and tags it `vX.Y.Z`.
   Bluetooth service: the other rows are shown after about 30 ms and theirs are
   added when they arrive. Extensions are asked at the same time, and one that
   hangs is skipped for 2 seconds.
+- zeshicast is released under the MIT license. The bundled Outfit and JetBrains
+  Mono fonts keep theirs (OFL 1.1, next to the font files).
+- The user services no longer run `--quit` on stop, and give up after 10 failed
+  starts in a minute.
 
 ### Fixed
 
+- The NixOS module replaced the session's `PATH` with five basic packages:
+  shell commands, compositor tools and apps started by name were not found.
+  The Home Manager module was not affected.
 - A clipboard or typed value could run as shell code from more command
   templates: `for((…))` and `if((…))` without a space, `#` in a `[[ … ]]` or
   extglob pattern, `[ -v … ]`, `printf -v`, `read`, `declare`, and `let` after

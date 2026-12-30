@@ -4,3 +4,5 @@ graphify-out/
 .agent/
 .agents/
 .impeccable/
+result
+__pycache__/
