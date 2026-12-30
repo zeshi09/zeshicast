@@ -10,8 +10,9 @@ use crate::action::{
     SecondaryActionKind, ShellCommand, execute,
 };
 use crate::config::{
-    EntryKey, home_dir, load_aliases, load_disabled, load_frequencies, load_lines,
-    load_preferences_with_backup, normalize_alias, save_aliases, write_lines, write_preferences,
+    EntryKey, home_dir, load_aliases, load_disabled, load_frequencies, load_lines, load_pins,
+    load_preferences, load_preferences_with_backup, normalize_alias, read_aliases, read_disabled,
+    read_pins, save_aliases, save_disabled, save_pins, update_stored, write_preferences,
 };
 use crate::extensions::{ExtensionManifest, load_extension_manifests};
 use crate::placeholders::{PlaceholderContext, expand_placeholders, expand_placeholders_shell};
@@ -471,10 +472,7 @@ impl Zeshicast {
             preferences: Arc::new(preferences),
             preferences_writable,
             aliases: load_aliases(&config_dir.join("aliases.txt")),
-            pins: load_lines(&config_dir.join("pins.txt"))
-                .into_iter()
-                .map(|line| line.to_lowercase())
-                .collect(),
+            pins: load_pins(&config_dir.join("pins.txt")),
             disabled: load_disabled(&config_dir.join("disabled.txt")),
             recent: storage_data.recent,
             frequencies: Arc::new(storage_data.frequencies),
@@ -1173,7 +1171,10 @@ pub(crate) mod tests {
     fn set_preference_refuses_when_load_failed() {
         // M-10: after a corrupt preferences.toml the UI must not write, or it
         // would replace the file it could not read.
-        let mut app = test_app(test_cache_dir("prefs-readonly"), HashMap::new());
+        let dir = test_cache_dir("prefs-readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("preferences.toml"), "broken = = 1").unwrap();
+        let mut app = test_app(dir.clone(), HashMap::new());
         app.preferences_writable = false;
 
         let error = app
@@ -1186,6 +1187,12 @@ pub(crate) mod tests {
             "the in-memory map must not change either"
         );
         assert!(app.get_preferences().is_empty());
+
+        // Repaired by hand: writing works again without a restart.
+        std::fs::write(dir.join("preferences.toml"), "ui_theme = \"dark\"\n").unwrap();
+        app.set_preference("ai_model".to_string(), "llama".to_string())
+            .unwrap();
+        assert_eq!(app.preferences.get("ui_theme").unwrap(), "dark");
     }
 
     #[test]

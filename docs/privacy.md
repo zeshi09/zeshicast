@@ -52,15 +52,20 @@ delay, and on the first show of the palette) until the key store answers,
 then loads the history and snippets. While the history is locked, neither
 rows nor cached images are pruned against it.
 
-`--export --include-history` puts the key into the archive next to the
+`--export --include-history` puts the key file into the archive next to the
 database, so the history restores on another machine; such an archive is as
-sensitive as the history itself. A safe export carries neither.
+sensitive as the history itself. When the key is in the keyring, it goes in
+only with `--include-secrets`; without it the export warns that the history
+opens only next to this keyring. A safe export carries neither, nor the
+legacy files listed below.
+
+A build without the `gui` feature (the binary on the releases page) cannot
+read the keyring: it shows no history or snippets then and says why.
 
 The archive is written with `0600`, the database is snapshotted with
 `VACUUM INTO` (a consistent copy, not the live file), and `--include-secrets`
 does not change what the history filter exports: history still requires
-`--include-history`. A key kept in the keyring is pulled into the archive
-only with `--include-secrets`.
+`--include-history`.
 
 Not encrypted: the image files under `~/.cache/zeshicast/clipboard/`, usage
 history, the file index, the extension permission log, and legacy files
@@ -71,9 +76,9 @@ deleting every snippet does not bring the old contents back. Remove the
 `*.migrated` files by hand when you no longer need them.
 
 Usage history stores a keyed HMAC (the database key) instead of the value
-for clipboard, snippet and calculator entries, so no clipboard text, snippet
-content or calculator result is kept there in plaintext; without a key it
-keeps only the category. Deleting a clipboard entry or clearing the history
+for clipboard, snippet and calculator entries and for what you type: shell
+commands, AI questions, texts to translate or to search the web for. None of
+that is kept there in plaintext; without a key only the category is. Deleting a clipboard entry or clearing the history
 removes its usage rows, and private mode records no clipboard usage. The
 table is capped at 5000 rows (oldest dropped first).
 

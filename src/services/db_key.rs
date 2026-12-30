@@ -32,6 +32,9 @@ pub(crate) enum KeyError {
     /// The key store is there but cannot answer now (keyring locked, I/O).
     /// Remembered for [`UNAVAILABLE_TTL`], then the next call tries again.
     Unavailable(String),
+    /// The key is in the keyring and this build cannot read one (P2-5).
+    #[cfg_attr(any(feature = "gui", test), allow(dead_code))]
+    NoKeyringSupport,
 }
 
 impl std::error::Error for KeyError {}
@@ -49,6 +52,13 @@ impl std::fmt::Display for KeyError {
             Self::Unavailable(reason) => write!(
                 f,
                 "the database key is unavailable: {reason}. Unlock or start the keyring and try again; nothing has been deleted"
+            ),
+            Self::NoKeyringSupport => write!(
+                f,
+                "clipboard history and snippets are encrypted, and their key is not in \
+                 ~/.config/zeshicast/{KEY_FILE}: it is probably in the keyring, which this \
+                 build of zeshicast cannot read. Use a build with the `gui` feature (the \
+                 Nix package has it); nothing is lost or deleted"
             ),
         }
     }
@@ -612,13 +622,19 @@ mod secret_service {
 }
 
 /// Builds without gio (the headless CLI) and tests use the key file only.
+/// A database without its key file then most likely has the key in the keyring:
+/// saying it is lost would talk the user into deleting good data (P2-5).
 #[cfg(not(all(feature = "gui", not(test))))]
 mod secret_service {
     use super::{KEY_LEN, KeyError};
     use std::path::Path;
 
     pub(super) fn find(_config_dir: &Path) -> Result<Option<[u8; KEY_LEN]>, KeyError> {
-        Ok(None)
+        if cfg!(test) {
+            Ok(None)
+        } else {
+            Err(KeyError::NoKeyringSupport)
+        }
     }
 
     pub(super) fn store(_config_dir: &Path, _key: &[u8; KEY_LEN]) -> bool {

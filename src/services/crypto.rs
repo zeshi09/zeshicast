@@ -131,9 +131,18 @@ impl std::fmt::Debug for Cipher {
 }
 
 /// The categories whose `usage` identity is derived from the value instead of
-/// `category:title` (R1.7, T#14): the title is clipboard text, a snippet
-/// content or a calculator result.
-const PRIVATE_USAGE_CATEGORIES: [&str; 3] = ["Clipboard", "Snippet", "Calculator"];
+/// `category:title` (R1.7, T#14, P2-2): the title is clipboard text, a snippet
+/// content, a calculator result, or what the user typed (a shell command, a
+/// question, a text to translate or search for).
+pub(crate) const PRIVATE_USAGE_CATEGORIES: [&str; 7] = [
+    "Clipboard",
+    "Snippet",
+    "Calculator",
+    "Shell",
+    "AI",
+    "Translate",
+    "Web search",
+];
 
 /// The `usage` identity of a private category: a keyed HMAC of the value, or
 /// the bare category when no key is available (nothing of the value is kept).

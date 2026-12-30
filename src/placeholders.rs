@@ -329,6 +329,152 @@ fn keeps_command_position(word: &str) -> bool {
     )
 }
 
+/// The simple command being scanned, as far as bash evaluates its arguments:
+/// some builtins take a variable name, and a value of `a[$(id)]` there runs
+/// however it was quoted (P1-4).
+#[derive(Debug, Default)]
+struct SimpleCommand {
+    /// The command's own word; `None` until it is known.
+    name: Option<String>,
+    previous: String,
+    current: String,
+    /// Where the current word starts.
+    start: usize,
+}
+
+impl SimpleCommand {
+    /// A word starts at `index`; `plain` is its leading unquoted text.
+    fn start_word(&mut self, chars: &[char], index: usize, plain: String) {
+        self.previous = std::mem::replace(&mut self.current, plain);
+        self.start = index;
+        let word = self.current.as_str();
+        // Another command starts here, whatever came before (`for x do`,
+        // `function f {`).
+        if matches!(word, "{" | "do" | "then" | "else" | "elif") {
+            self.name = None;
+            return;
+        }
+        let after = chars.get(index + word.chars().count());
+        let descriptor = word.chars().all(|ch| ch.is_ascii_digit());
+        if self.name.is_some()
+            || follows_redirect(chars, index)
+            || (descriptor && !word.is_empty() && matches!(after, Some('<' | '>')))
+        {
+            return;
+        }
+        if !is_assignment(word)
+            && !word.starts_with('-')
+            && !keeps_command_position(word)
+            && !matches!(word, "command" | "builtin")
+        {
+            self.name = Some(unquoted_word(chars, index));
+        }
+    }
+
+    fn is(&self, names: &[&str]) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|name| names.contains(&name))
+    }
+
+    /// Whether the rest of the command is arithmetic, or (`declare -n`) names.
+    fn evaluates(&self) -> bool {
+        self.is(&["let"])
+            || self.is(&DECLARATIONS)
+                && self.current.starts_with('-')
+                && self.current.contains(['i', 'n'])
+    }
+
+    /// Whether a value at the end of `chars` would be (part of) a variable
+    /// name. `starts_word`: it is a word of its own there.
+    fn takes_name(&self, chars: &[char], starts_word: bool) -> bool {
+        let start = if starts_word { chars.len() } else { self.start };
+        if follows_redirect(chars, start) {
+            return false;
+        }
+        let before = if starts_word {
+            &self.current
+        } else {
+            &self.previous
+        };
+        let word: String = chars[start..].iter().collect();
+        if self.is(&DECLARATIONS) || self.is(&["unset"]) {
+            // `a[1` may have a `=` of its own.
+            return word
+                .split_once('=')
+                .is_none_or(|(name, _)| name.contains('[') && !name.contains(']'));
+        }
+        if self.is(&["read"]) {
+            // The operand of an option (`read -rp "text"`) is not a name.
+            let operand = matches!(read_option_operand(before), Some(""))
+                || !starts_word && read_option_operand(&self.current).is_some();
+            return !operand;
+        }
+        let option = if self.is(&["printf", "test", "["]) {
+            "-v"
+        } else if self.is(&["wait"]) {
+            "-p"
+        } else {
+            return false;
+        };
+        before.as_str() == option || word.starts_with(option)
+    }
+}
+
+/// `name=…`, `name+=…` or `name[…]=…`, which may come before the command.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.split('[').next().unwrap_or_default();
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| matches!(ch, '_' | '+') || ch.is_ascii_alphanumeric())
+    })
+}
+
+/// The word at `index` as the shell reads it (`\\let`, `'let'`), as far as it
+/// has no expansions.
+fn unquoted_word(chars: &[char], index: usize) -> String {
+    chars[index..]
+        .iter()
+        .take_while(|ch| !is_word_boundary(**ch) && !matches!(ch, '`' | '$'))
+        .filter(|ch| !matches!(ch, '\\' | '\'' | '"'))
+        .collect()
+}
+
+/// What follows the first option of `read` in `word` that takes an operand
+/// other than a name: `-rp` gives `""` (the next word), `-ptext` gives `text`.
+fn read_option_operand(word: &str) -> Option<&str> {
+    let options = word.strip_prefix('-')?;
+    let at = options.find(['a', 'd', 'i', 'n', 'N', 'p', 't', 'u'])?;
+    (!options[at..].starts_with('a')).then(|| &options[at + 1..])
+}
+
+/// Builtins whose arguments are `name` or `name=value`.
+const DECLARATIONS: [&str; 5] = ["declare", "typeset", "local", "export", "readonly"];
+
+/// Whether the word at `index` is the target of a redirection, not a command.
+fn follows_redirect(chars: &[char], index: usize) -> bool {
+    let blanks = chars[..index]
+        .iter()
+        .rev()
+        .take_while(|ch| matches!(ch, ' ' | '\t'))
+        .count();
+    let end = index - blanks;
+    // `>&2`, and `>|`, which writes over a file whatever `noclobber` says.
+    let operator_end = end - usize::from(end > 0 && matches!(chars[end - 1], '&' | '|'));
+    ends_in_redirect(chars, end) || ends_in_redirect(chars, operator_end)
+}
+
+/// Whether the text before `end` ends in a `<` or `>` that is not escaped.
+fn ends_in_redirect(chars: &[char], end: usize) -> bool {
+    let Some(at) = end.checked_sub(1) else {
+        return false;
+    };
+    let escapes = chars[..at].iter().rev().take_while(|ch| **ch == '\\');
+    matches!(chars[at], '<' | '>') && escapes.count() % 2 == 0
+}
+
 /// Commands with fresh quoting rules, from `index`. `body_pending`: a
 /// here-document was announced outside this construct and its body starts
 /// at a newline the shells do not agree on when it comes from in here.
@@ -342,12 +488,25 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
     let mut depth = 0usize;
     // `name=( … )`: the depth its elements are at.
     let mut array_depth = None;
+    // The depth of an open `[[` and of an open extglob `@(`: `#` can be part
+    // of a pattern there, where a word would start elsewhere (P1-3).
+    let mut test_depth = None;
+    let mut glob_depth = None;
+    // A word that lets a keyword follow later on, as in `function f case …`.
+    let mut keyword_may_follow = false;
+    let mut command = SimpleCommand::default();
 
     while let Some(&ch) = chars.get(index) {
         let next = chars.get(index + 1).copied();
         let waiting = body_pending || !pending.is_empty();
         let started_word = at_word_start;
         at_word_start = is_word_boundary(ch);
+        if started_word && !at_word_start && !(ch == '\\' && next == Some('\n')) {
+            command.start_word(chars, index, plain_word(chars, index));
+            if command.evaluates() {
+                return Err(ShellContext::Arithmetic.into());
+            }
+        }
         match ch {
             '\\' if next == Some('\n') => {
                 if continuation_joins(chars, index) {
@@ -362,11 +521,25 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             }
             '\'' => {
                 at_command = false;
-                index = scan_single(chars, index + 1)?;
+                index = scan_single(chars, index + 1).map_err(|scan| {
+                    let name = command.takes_name(chars, false);
+                    if name {
+                        ShellContext::Arithmetic.into()
+                    } else {
+                        scan
+                    }
+                })?;
             }
             '"' => {
                 at_command = false;
-                index = scan_double(chars, index + 1, waiting)?;
+                index = scan_double(chars, index + 1, waiting).map_err(|scan| {
+                    let name = command.takes_name(chars, false);
+                    if name {
+                        ShellContext::Arithmetic.into()
+                    } else {
+                        scan
+                    }
+                })?;
             }
             '`' => {
                 at_command = false;
@@ -374,7 +547,20 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             }
             '$' => {
                 at_command = false;
-                index = scan_dollar(chars, index, waiting)?;
+                // The command in `$( … )` has arguments of its own, but `read`
+                // takes nothing but names from it.
+                let name = (next == Some('{') || command.is(&["read"]))
+                    && command.takes_name(chars, false);
+                index = scan_dollar(chars, index, waiting).map_err(|scan| {
+                    if name {
+                        ShellContext::Arithmetic.into()
+                    } else {
+                        scan
+                    }
+                })?;
+            }
+            '#' if started_word && (test_depth.is_some() || glob_depth.is_some()) => {
+                return Err(ShellContext::Unsafe.into());
             }
             '#' if started_word => {
                 // The newline is left for the arm below: it may start a body.
@@ -387,6 +573,8 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             }
             '\n' => {
                 at_command = true;
+                keyword_may_follow = false;
+                command = SimpleCommand::default();
                 index += 1;
                 if body_pending {
                     return Err(ShellContext::Unsafe.into());
@@ -419,17 +607,24 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
                 });
                 index = after;
             }
-            '(' if next == Some('(') && started_word => {
+            // Also right after a keyword: `for((`, `if((`. `x=((` is an array.
+            '(' if next == Some('(') && (index == 0 || chars[index - 1] != '=') => {
                 at_command = true;
+                command = SimpleCommand::default();
                 at_word_start = true;
                 index = scan_arithmetic(chars, index + 2, waiting)?;
             }
             '(' => {
                 at_command = true;
                 depth += 1;
-                if index > 0 && chars[index - 1] == '=' {
-                    array_depth = Some(depth);
+                match index.checked_sub(1).map(|before| chars[before]) {
+                    Some('=') => array_depth = Some(depth),
+                    Some('?' | '*' | '+' | '@' | '!') => {
+                        glob_depth = glob_depth.or(Some(depth));
+                    }
+                    _ => {}
                 }
+                command = SimpleCommand::default();
                 index += 1;
             }
             ')' if end == CodeEnd::Paren && depth == 0 => {
@@ -444,10 +639,20 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
                 if array_depth == Some(depth) {
                     array_depth = None;
                 }
+                if glob_depth == Some(depth) {
+                    glob_depth = None;
+                }
                 depth = depth.saturating_sub(1);
+                command = SimpleCommand::default();
                 index += 1;
             }
             ';' | '|' | '&' => {
+                // The `&` of `2>&1` does not end the command.
+                let redirect = ch == '&' && ends_in_redirect(chars, index);
+                if !redirect {
+                    keyword_may_follow = false;
+                    command = SimpleCommand::default();
+                }
                 at_command = true;
                 index += 1;
             }
@@ -457,24 +662,24 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
                 return Err(ShellContext::Unsafe.into());
             }
             _ if started_word => {
-                let word: String = chars[index..]
-                    .iter()
-                    .take_while(|ch| {
-                        !is_word_boundary(**ch) && !matches!(ch, '\\' | '\'' | '"' | '`' | '$')
-                    })
-                    .collect();
+                let word = plain_word(chars, index);
                 if let Some(name) = subscripted_name(&word) {
                     at_command = false;
                     index = scan_subscript(chars, index + name + 1, waiting)?;
                     continue;
                 }
-                // `let` evaluates its arguments as arithmetic.
-                if word == "let" && at_command {
-                    return Err(ShellContext::Arithmetic.into());
-                }
-                // The `)` of a `case` pattern does not close `$( … )`.
-                if word == "case" && at_command && end == CodeEnd::Paren {
-                    return Err(ShellContext::Unsafe.into());
+                match word.as_str() {
+                    "[[" => test_depth = test_depth.or(Some(depth)),
+                    // Deeper, `]]` is part of a regular expression.
+                    "]]" if test_depth == Some(depth) => test_depth = None,
+                    "function" | "for" | "select" | "coproc" | "time" if at_command => {
+                        keyword_may_follow = true;
+                    }
+                    // The `)` of a `case` pattern does not close `$( … )`.
+                    "case" if (at_command || keyword_may_follow) && end == CodeEnd::Paren => {
+                        return Err(ShellContext::Unsafe.into());
+                    }
+                    _ => {}
                 }
                 at_command = at_command && keeps_command_position(&word);
                 index += word.chars().count();
@@ -482,7 +687,18 @@ fn scan_code(chars: &[char], mut index: usize, end: CodeEnd, body_pending: bool)
             _ => index += 1,
         }
     }
+    if command.takes_name(chars, at_word_start) {
+        return Err(ShellContext::Arithmetic.into());
+    }
     Err(ShellContext::Unquoted.into())
+}
+
+/// The leading part of the word at `index` that has no quotes or expansions.
+fn plain_word(chars: &[char], index: usize) -> String {
+    chars[index..]
+        .iter()
+        .take_while(|ch| !is_word_boundary(**ch) && !matches!(ch, '\\' | '\'' | '"' | '`' | '$'))
+        .collect()
 }
 
 /// Whether the line continuation at `index` glues its neighbours into one
@@ -1107,718 +1323,5 @@ pub(crate) fn format_local_time(time: SystemTime, format: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_invalid_date_format_does_not_panic() {
-        let context = PlaceholderContext::new("", None);
-        let expanded = expand_placeholders("{{date:%d.%m %H:%i}}", &context);
-        assert_eq!(expanded, "%d.%m %H:%i");
-        // The shell path wraps the literal in quotes so it stays one argument.
-        let expanded = expand_placeholders_shell("echo {{time:%i}}", &context);
-        assert_eq!(expanded, "echo '%i'");
-        assert!(invalid_date_format("%d.%m %H:%i"));
-        assert!(!invalid_date_format("%d.%m %H:%M"));
-        assert_eq!(invalid_date_formats_in("{{date:%H:%i}}"), ["%H:%i"]);
-        assert!(invalid_date_formats_in("{{date:%Y-%m-%d}}").is_empty());
-    }
-
-    #[test]
-    fn test_redundant_single_quotes_in_shell_placeholders() {
-        let context = PlaceholderContext::new("foo bar", None);
-        let result = expand_placeholders_shell("echo '{{query}}'", &context);
-        assert_eq!(result, "echo 'foo bar'");
-    }
-
-    #[test]
-    fn single_quote_wrapper_still_collapses() {
-        let context = PlaceholderContext::new("foo bar", None);
-        let result = expand_placeholders_shell("echo '{{query}}'", &context);
-        assert_eq!(result, "echo 'foo bar'");
-    }
-
-    /// B-2: a placeholder inside an *already open* single-quoted run must be
-    /// inserted literally (only an apostrophe is escaped), so command
-    /// substitution in the value never reaches the shell.
-    #[test]
-    fn placeholder_inside_open_single_quote_run_is_literal() {
-        let ctx = PlaceholderContext::new("", Some(&"$(touch /tmp/z)".to_string()));
-        assert_eq!(
-            expand_placeholders_shell("xdotool type 'clip: {{clipboard}}'", &ctx),
-            "xdotool type 'clip: $(touch /tmp/z)'"
-        );
-    }
-
-    /// The author's closing quote must survive: the value is inserted into the
-    /// open run instead of consuming the template's tail.
-    #[test]
-    fn apostrophe_value_in_single_quote_run_round_trips() {
-        let ctx = PlaceholderContext::new("", Some(&"it's".to_string()));
-        let expanded = expand_placeholders_shell("printf '%s' '{{clipboard}}'", &ctx);
-        assert_eq!(expanded, "printf '%s' 'it'\\''s'");
-    }
-
-    #[test]
-    fn shell_context_scanner_reports_all_three_states() {
-        assert_eq!(shell_context("echo "), ShellContext::Unquoted);
-        assert_eq!(shell_context("echo \"closed\" "), ShellContext::Unquoted);
-        assert_eq!(shell_context("echo 'open"), ShellContext::Single);
-        assert_eq!(shell_context("echo 'it\"s open"), ShellContext::Single);
-        assert_eq!(shell_context("echo \"open"), ShellContext::Double);
-        assert_eq!(shell_context("echo \"it's open"), ShellContext::Double);
-        assert_eq!(shell_context("echo ok # note "), ShellContext::Comment);
-        assert_eq!(
-            shell_context("echo ok # note\necho "),
-            ShellContext::Unquoted
-        );
-        // `#` is only a comment at the start of a word.
-        assert_eq!(shell_context("echo a#b "), ShellContext::Unquoted);
-        assert_eq!(
-            shell_context("echo \"#not a comment\" "),
-            ShellContext::Unquoted
-        );
-    }
-
-    /// R1.6 (C2, T#6): a placeholder inside command substitution is in a fresh
-    /// quoting context. An inner double-quoted segment used to be read as the
-    /// outer one, leaving the value unquoted inside `$( … )`.
-    #[test]
-    fn placeholders_inside_command_substitution_stay_quoted() {
-        let marker = std::env::temp_dir().join(format!(
-            "zeshicast-substitution-{}-{}",
-            std::process::id(),
-            1
-        ));
-        let _ = std::fs::remove_file(&marker);
-        let evil = format!("1; touch {}", marker.display());
-        let ctx = PlaceholderContext::new("", Some(&evil));
-
-        let quoted_in_subshell =
-            expand_placeholders_shell("printf '%s' \"$(echo {{clipboard}})\"", &ctx);
-        let quoted_in_inner_single =
-            expand_placeholders_shell("printf '%s' \"$(echo '{{clipboard}}')\"", &ctx);
-        let arithmetic_subshell =
-            expand_placeholders_shell("printf '%s' \"$(date -d {{clipboard}} 2>/dev/null)\"", &ctx);
-
-        for expanded in [
-            &quoted_in_subshell,
-            &quoted_in_inner_single,
-            &arithmetic_subshell,
-        ] {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(expanded)
-                .output()
-                .expect("sh is available");
-        }
-        assert!(
-            !marker.exists(),
-            "value escaped command substitution: {quoted_in_subshell:?} / {quoted_in_inner_single:?}"
-        );
-    }
-
-    /// R1.6: backticks re-lex their contents in an inner shell, so quoting
-    /// cannot be computed reliably; the placeholder is emitted literally.
-    #[test]
-    fn placeholders_inside_backticks_are_not_substituted() {
-        let marker =
-            std::env::temp_dir().join(format!("zeshicast-backtick-{}-{}", std::process::id(), 1));
-        let _ = std::fs::remove_file(&marker);
-        let evil = format!("; touch {}", marker.display());
-        let ctx = PlaceholderContext::new("", Some(&evil));
-
-        let expanded = expand_placeholders_shell("printf '%s' \"`basename {{clipboard}}`\"", &ctx);
-        assert_eq!(expanded, "printf '%s' \"`basename {{clipboard}}`\"");
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&expanded)
-            .output()
-            .expect("sh is available");
-        assert!(!marker.exists(), "value reached the shell: {expanded:?}");
-        let _ = output;
-    }
-
-    /// R1.6: `<<` inside double quotes or `$(( … ))` is not a here-document
-    /// operator, and a value there cannot end a body it never started.
-    #[test]
-    fn shift_is_not_a_heredoc_inside_quotes_or_arithmetic() {
-        let ctx = PlaceholderContext::new(
-            "",
-            Some(&"x; touch /tmp/zeshicast-should-not-exist".to_string()),
-        );
-        let in_double = expand_placeholders_shell("printf '%s' \"a<<b {{clipboard}}\"", &ctx);
-        // Inside double quotes the value is simply double-quote-escaped; it used
-        // to be parsed as an open here-document body instead.
-        assert_eq!(
-            in_double,
-            "printf '%s' \"a<<b x; touch /tmp/zeshicast-should-not-exist\""
-        );
-        assert!(!in_double.contains("\\x"), "{in_double:?}");
-
-        let arithmetic = expand_placeholders_shell("echo $((1<<2)) {{clipboard}}", &ctx);
-        assert!(
-            arithmetic.starts_with("echo $((1<<2)) 'x; touch"),
-            "{arithmetic:?}"
-        );
-    }
-
-    /// A template that puts a placeholder inside a `#` comment cannot be made
-    /// safe by escaping (a newline in the value ends the comment), so the
-    /// placeholder is emitted literally and the value is never substituted.
-    #[test]
-    fn placeholder_inside_shell_comment_is_not_substituted() {
-        let marker = std::env::temp_dir().join(format!("zeshicast-comment-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let ctx = PlaceholderContext::new("", Some(&format!("\ntouch {}\n#", marker.display())));
-
-        let expanded = expand_placeholders_shell("echo ok # {{clipboard}}", &ctx);
-        assert_eq!(expanded, "echo ok # {{clipboard}}");
-
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&expanded)
-            .output()
-            .expect("sh is available");
-        assert!(!marker.exists(), "value escaped the comment: {expanded:?}");
-    }
-
-    /// An author-written backslash right before a placeholder must not eat the
-    /// first byte of our escape sequence: otherwise `"C:\{{x}}"` becomes
-    /// `"C:\\$(...)"` where `\\` is a literal backslash and `$(` is live
-    /// command substitution again.
-    #[test]
-    fn shell_expansion_is_safe_after_a_dangling_author_backslash() {
-        let marker =
-            std::env::temp_dir().join(format!("zeshicast-backslash-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let payload = format!("$(touch {})", marker.display());
-        let ctx = PlaceholderContext::new("", Some(&payload));
-
-        let in_double_quotes =
-            expand_placeholders_shell("printf '%s\\n' \"C:\\{{clipboard}}\"", &ctx);
-        let unquoted = expand_placeholders_shell("printf '%s\\n' \\{{clipboard}}", &ctx);
-
-        for expanded in [&in_double_quotes, &unquoted] {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(expanded)
-                .output()
-                .expect("sh is available");
-        }
-        assert!(
-            !marker.exists(),
-            "author backslash escaped the value's quoting: {in_double_quotes:?} / {unquoted:?}"
-        );
-    }
-
-    /// Round-trip guard for B-2: whatever the template context, the expanded
-    /// text must reach `sh -c` as exactly one word equal to the original value
-    /// — no command substitution, no extra words, no injection.
-    #[test]
-    fn shell_expansion_round_trips_evil_values_in_every_context() {
-        let evil = [
-            "$(touch /tmp/zeshicast-pwned)",
-            "`touch /tmp/zeshicast-pwned`",
-            "; rm -rf /",
-            "it's",
-            "\"quoted\"",
-            "back\\slash",
-            "line\nbreak",
-            "a'b\"c$d`e\\f",
-        ];
-        let templates = [
-            "printf '%s' {{clipboard}}",
-            "printf '%s' '{{clipboard}}'",
-            "printf '%s' \"{{clipboard}}\"",
-        ];
-
-        for value in evil {
-            for template in templates {
-                let ctx = PlaceholderContext::new("", Some(&value.to_string()));
-                let expanded = expand_placeholders_shell(template, &ctx);
-                let output = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&expanded)
-                    .output()
-                    .expect("sh is available");
-                assert_eq!(
-                    String::from_utf8_lossy(&output.stdout),
-                    value,
-                    "value {value:?} escaped into {expanded:?}"
-                );
-            }
-        }
-    }
-
-    /// Template authors must not quote placeholders themselves, but if they
-    /// wrap one in double quotes the value is interpolated inside that quoted
-    /// string. There, single-quote escaping would be inert (the quotes become
-    /// literal) while `$()`, backticks and `$VAR` would still be expanded by
-    /// the shell. Instead, the value gets double-quote-safe escaping: `\`,
-    /// `"`, `$` and `` ` `` are backslash-escaped and no extra quoting is
-    /// added — the author's own `"…"` remain in place.
-    #[test]
-    fn test_double_quoted_placeholder_is_escaped_for_double_quote_context() {
-        let context = PlaceholderContext::new("$(reboot)", None);
-        let result = expand_placeholders_shell("echo \"{{query}}\"", &context);
-        assert_eq!(result, "echo \"\\$(reboot)\"");
-    }
-
-    #[test]
-    fn test_double_quoted_placeholder_escapes_all_specials() {
-        let context = PlaceholderContext::new("a\"b$c`d\\e", None);
-        let result = expand_placeholders_shell("cmd \"{{query}}\"", &context);
-        assert_eq!(result, "cmd \"a\\\"b\\$c\\`d\\\\e\"");
-    }
-
-    /// Regression: placeholders without author-supplied quotes still get the
-    /// regular single-quote wrapping.
-    #[test]
-    fn test_unquoted_placeholder_still_single_quoted() {
-        let context = PlaceholderContext::new("$(reboot)", None);
-        let result = expand_placeholders_shell("echo {{query}}", &context);
-        assert_eq!(result, "echo '$(reboot)'");
-    }
-
-    /// Regression: explicit single-quote wrappers keep their collapsing
-    /// behaviour.
-    #[test]
-    fn test_single_quoted_placeholder_with_specials_still_collapsed() {
-        let context = PlaceholderContext::new("$(reboot)", None);
-        let result = expand_placeholders_shell("echo '{{query}}'", &context);
-        assert_eq!(result, "echo '$(reboot)'");
-    }
-
-    /// Regression (validator FINDING 1): a single quote in an already
-    /// substituted value must NOT flip the scanner into single-quote state when
-    /// the insertion point is inside double quotes (' is literal there). Before
-    /// the fix, `notify-send "{{query}}" {{clipboard}}` with query=`it's` made
-    /// the scanner lose track of the closing `"`, so {{clipboard}} was treated
-    /// as double-quoted and inserted without single-quote wrapping, letting
-    /// `hello; touch /tmp/pwned` execute under `sh -c`.
-    #[test]
-    fn test_apostrophe_in_double_quoted_value_does_not_poison_later_placeholders() {
-        let context = PlaceholderContext::new("it's", Some(&"hello; touch /tmp/pwned".to_string()));
-        let result = expand_placeholders_shell("notify-send \"{{query}}\" {{clipboard}}", &context);
-        assert_eq!(result, "notify-send \"it's\" 'hello; touch /tmp/pwned'");
-    }
-
-    /// Regression (validator FINDING 2): a nested `'{{query}}'` wrapper inside
-    /// unclosed double quotes must not collapse into single-quote wrapping —
-    /// inside double quotes those single quotes are literal, so `'$(reboot)'
-    /// would still execute. Instead, the raw value is double-quote-escaped and
-    /// the author's single quotes remain around it as literal characters.
-    #[test]
-    fn test_nested_single_quote_wrapper_inside_double_quotes_uses_dq_escape() {
-        let context = PlaceholderContext::new("$(reboot)", None);
-        let result = expand_placeholders_shell("cmd \"'{{query}}'\"", &context);
-        assert_eq!(result, "cmd \"'\\$(reboot)'\"");
-    }
-
-    /// Same contract for a later placeholder: the first value closes its double
-    /// quote normally, then a nested single-quoted placeholder inside a fresh
-    /// double-quoted segment stays escaped too.
-    #[test]
-    fn test_nested_wrapper_in_second_quoted_segment() {
-        let context = PlaceholderContext::new("$(reboot)", None);
-        let result = expand_placeholders_shell("cmd \"{{query}} x '{{query}}' y\"", &context);
-        assert_eq!(result, "cmd \"\\$(reboot) x '\\$(reboot)' y\"");
-    }
-
-    /// Regression: an apostrophe inside a substituted value must be escaped
-    /// via the POSIX `'\''` sequence so it cannot terminate the quoted token
-    /// early and smuggle in extra shell commands (`sh -c` contract).
-    #[test]
-    fn test_apostrophe_in_value_uses_posix_quote_escape() {
-        let context = PlaceholderContext::new("", Some(&"a'b".to_string()));
-        let result = expand_placeholders_shell("echo {{clipboard}}", &context);
-        assert_eq!(result, "echo 'a'\\''b'");
-    }
-
-    #[test]
-    fn test_inside_unclosed_double_quotes_scanner() {
-        assert!(is_inside_unclosed_double_quotes("echo \"foo"));
-        assert!(!is_inside_unclosed_double_quotes("echo \"foo\" bar"));
-        // Double quotes inside single-quoted segments are literal.
-        assert!(!is_inside_unclosed_double_quotes("echo '\"' foo"));
-        // Single quotes inside double-quoted segments are literal.
-        assert!(is_inside_unclosed_double_quotes("echo \"it's me"));
-        // Backslash escapes the next character, so it cannot flip state.
-        assert!(is_inside_unclosed_double_quotes("echo \"a\\\" b"));
-        // An escaped double quote (shell text `\"`) does not close the quote.
-        assert!(!is_inside_unclosed_double_quotes("echo \\\" foo"));
-        // Regression (FINDING 1): an apostrophe inside double quotes does not
-        // open a single-quoted segment, so a following `"` really closes it.
-        assert!(!is_inside_unclosed_double_quotes("notify-send \"it's\" "));
-    }
-
-    #[test]
-    fn test_uuid_placeholder_expansion() {
-        let context = PlaceholderContext::new("", None);
-        let result = expand_placeholders("id={{uuid}}", &context);
-        assert!(result.starts_with("id="));
-        assert_eq!(result.len(), 3 + 36);
-        assert_eq!(&result[11..12], "-");
-        assert_eq!(&result[16..17], "-");
-    }
-
-    #[test]
-    fn two_uuids_in_one_template_differ_and_are_version_4() {
-        let context = PlaceholderContext::new("", None);
-        let result = expand_placeholders("{{uuid}} {{uuid}}", &context);
-        let (first, second) = result.split_once(' ').unwrap();
-        assert_ne!(first, second);
-        for uuid in [first, second] {
-            assert_eq!(&uuid[14..15], "4", "{uuid}");
-            assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"), "{uuid}");
-            assert_ne!(&uuid[24..], "000000000000", "{uuid}");
-        }
-    }
-
-    #[test]
-    fn a_placeholder_in_a_heredoc_body_is_escaped_for_that_body() {
-        let ctx = PlaceholderContext::new("", Some(&"$(touch /tmp/pwned)".to_string()));
-        let expanded = expand_placeholders_shell("cat <<EOF\n{{clipboard}}\nEOF\n", &ctx);
-
-        assert_eq!(expanded, "cat <<EOF\n\\$(touch /tmp/pwned)\nEOF\n");
-    }
-
-    #[test]
-    fn backslashes_dollars_and_backticks_are_escaped_in_a_body() {
-        let ctx = PlaceholderContext::new("", Some(&"a\\b $HOME `id`".to_string()));
-        let expanded = expand_placeholders_shell("cat <<-EOF\n\t{{clipboard}}\n\tEOF\n", &ctx);
-
-        assert_eq!(expanded, "cat <<-EOF\n\ta\\\\b \\$HOME \\`id\\`\n\tEOF\n");
-    }
-
-    #[test]
-    fn a_quoted_delimiter_keeps_the_body_literal() {
-        let ctx = PlaceholderContext::new("", Some(&"$(touch /tmp/pwned)".to_string()));
-        // `<<'EOF'`: nothing expands in such a body, so quoting the value would
-        // change it.
-        let expanded = expand_placeholders_shell("cat <<'EOF'\n{{clipboard}}\nEOF\n", &ctx);
-
-        assert_eq!(expanded, "cat <<'EOF'\n$(touch /tmp/pwned)\nEOF\n");
-    }
-
-    #[test]
-    fn a_value_that_would_end_the_body_is_not_substituted() {
-        let ctx = PlaceholderContext::new("", Some(&"ok\nEOF\nrm -rf /".to_string()));
-        let expanded = expand_placeholders_shell("cat <<EOF\n{{clipboard}}\nEOF\n", &ctx);
-
-        assert_eq!(
-            expanded, "cat <<EOF\n{{clipboard}}\nEOF\n",
-            "a value that ends the here-document must not be inserted"
-        );
-    }
-
-    #[test]
-    fn a_value_that_completes_the_delimiter_with_its_line_is_not_substituted() {
-        // Text before the placeholder ("E") or after it ("F") joins the value's
-        // first or last line: the shell would see an "EOF" line and run "id".
-        let ctx = PlaceholderContext::new("", Some(&"OF\nid".to_string()));
-        let before = "cat <<EOF\nE{{clipboard}}\nEOF\n";
-        assert_eq!(expand_placeholders_shell(before, &ctx), before);
-
-        let ctx = PlaceholderContext::new("", Some(&"id\nEO".to_string()));
-        let after = "cat <<EOF\n{{clipboard}}F\nEOF\n";
-        assert_eq!(expand_placeholders_shell(after, &ctx), after);
-
-        // A harmless value on the same line still goes in.
-        let ctx = PlaceholderContext::new("", Some(&"x".to_string()));
-        assert_eq!(
-            expand_placeholders_shell(before, &ctx),
-            "cat <<EOF\nEx\nEOF\n"
-        );
-    }
-
-    #[test]
-    fn a_split_delimiter_cannot_run_a_command() {
-        let marker = std::env::temp_dir().join(format!("zeshicast-hd2-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let ctx = PlaceholderContext::new(
-            "",
-            Some(&format!("OF\ntouch {}\ncat <<EOF", marker.display())),
-        );
-        let expanded = expand_placeholders_shell("cat <<EOF\nE{{clipboard}}\nEOF\n", &ctx);
-
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&expanded)
-            .output();
-        assert!(!marker.exists(), "value executed: {expanded}");
-    }
-
-    #[test]
-    fn a_placeholder_on_the_command_line_is_not_a_body() {
-        let ctx = PlaceholderContext::new("", Some(&"$(x)".to_string()));
-        let expanded = expand_placeholders_shell("cat <<EOF | tee {{clipboard}}", &ctx);
-
-        assert_eq!(expanded, "cat <<EOF | tee '$(x)'");
-    }
-
-    #[test]
-    fn two_heredocs_on_one_line_pair_with_their_bodies_in_order() {
-        let ctx = PlaceholderContext::new("", Some(&"$(x)".to_string()));
-        let expanded =
-            expand_placeholders_shell("cat <<'A' <<B\n{{clipboard}}\nA\n{{clipboard}}\nB\n", &ctx);
-
-        assert_eq!(expanded, "cat <<'A' <<B\n$(x)\nA\n\\$(x)\nB\n");
-    }
-
-    #[test]
-    fn open_heredoc_reports_the_body_it_ends_inside() {
-        assert!(open_heredoc("cat <<EOF\n").is_some(), "body is open");
-        assert!(open_heredoc("cat <<EOF\nbody\nEOF\n").is_none(), "closed");
-        assert!(
-            open_heredoc("cat <<EOF").is_none(),
-            "still on the command line"
-        );
-        // `<< b` really is a here-document with the delimiter `b`; an operator
-        // with nothing after it is not.
-        let spaced = open_heredoc("cat << b\n").expect("an unquoted delimiter");
-        assert_eq!(spaced.delimiter, "b");
-        assert!(!spaced.quoted);
-        assert!(open_heredoc("echo a <<\n").is_none(), "no delimiter word");
-        assert!(
-            open_heredoc("echo '<<EOF'\n").is_none(),
-            "quoted, not an operator"
-        );
-
-        let quoted = open_heredoc("cat <<'EOF'\n").expect("open body");
-        assert!(quoted.quoted, "a quoted delimiter means a literal body");
-        let plain = open_heredoc("cat <<EOF\n").expect("open body");
-        assert!(!plain.quoted);
-        assert_eq!(plain.delimiter, "EOF");
-
-        let stripped = open_heredoc("cat <<-EOF\n").expect("open body");
-        assert!(stripped.strip_tabs);
-    }
-
-    /// P1: an apostrophe inside a *closed* here-document body is literal and
-    /// must not flip the scanner into single-quote state for a later
-    /// placeholder. Before the fix, the value after the body was inserted
-    /// unquoted, so `$(…)` from the clipboard ran under `sh -c`.
-    #[test]
-    fn apostrophe_in_a_closed_heredoc_body_does_not_unquote_a_later_value() {
-        let ctx = PlaceholderContext::new("", Some(&"$(touch /tmp/z)".to_string()));
-        let expanded = expand_placeholders_shell("cat <<EOF\nit's\nEOF\necho {{clipboard}}", &ctx);
-        assert_eq!(expanded, "cat <<EOF\nit's\nEOF\necho '$(touch /tmp/z)'");
-    }
-
-    /// P1, end to end: the expanded template must not create the marker file.
-    #[test]
-    fn heredoc_body_quote_does_not_let_a_value_execute() {
-        let marker = std::env::temp_dir().join(format!("zeshicast-hd-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let ctx = PlaceholderContext::new("", Some(&format!("$(touch {})", marker.display())));
-        let expanded = expand_placeholders_shell("cat <<EOF\nit's\nEOF\necho {{clipboard}}", &ctx);
-
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&expanded)
-            .output();
-        assert!(!marker.exists(), "value executed: {expanded}");
-    }
-
-    /// P2: author-written quotes next to a placeholder are literal parts of the
-    /// template. The old collapse heuristic could pop a *closing* quote and
-    /// leave the value unquoted. Both templates must keep the value literal.
-    #[test]
-    fn author_quotes_beside_a_placeholder_keep_the_value_quoted() {
-        let ctx = PlaceholderContext::new("", Some(&"$(x)".to_string()));
-        assert_eq!(
-            expand_placeholders_shell("echo 'x'{{clipboard}}'y'", &ctx),
-            "echo 'x''$(x)''y'"
-        );
-        assert_eq!(
-            expand_placeholders_shell("printf ''{{clipboard}}''", &ctx),
-            "printf '''$(x)'''"
-        );
-    }
-
-    /// P2, end to end: neither template may let the value execute.
-    #[test]
-    fn quotes_beside_a_placeholder_do_not_let_a_value_execute() {
-        let marker = std::env::temp_dir().join(format!("zeshicast-q-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let value = format!("$(touch {})", marker.display());
-        let ctx = PlaceholderContext::new("", Some(&value));
-
-        for template in ["echo 'x'{{clipboard}}'y'", "printf ''{{clipboard}}''"] {
-            let expanded = expand_placeholders_shell(template, &ctx);
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&expanded)
-                .output();
-            assert!(
-                !marker.exists(),
-                "value executed from {template}: {expanded}"
-            );
-        }
-    }
-
-    /// Constructs where a value used to be escaped for the wrong context, each
-    /// with a value that ran a command. The shell must not run it, whether the
-    /// value goes in or the placeholder stays literal.
-    #[test]
-    fn values_do_not_execute_in_any_shell_construct() {
-        const SUBSTITUTION: &str = "$(echo PWNED >&2)";
-        let cases = [
-            ("cat <<EOF\n\\{{clipboard}}\nEOF\n", SUBSTITUTION),
-            ("cat <<A; cat <<B\nx\nA\n{{clipboard}}\nB\n", SUBSTITUTION),
-            ("cat <<A; echo \"x\ny\nA\n{{clipboard}}\"\n", SUBSTITUTION),
-            (
-                "cat <<'E'OF\n{{clipboard}}\nEOF\n",
-                "a\nEOF\necho PWNED >&2",
-            ),
-            (
-                "cat <<E'O'F\n{{clipboard}}\nEOF\n",
-                "a\nEOF\necho PWNED >&2",
-            ),
-            (
-                "cat <<\\EOF\n{{clipboard}}\nEOF\n",
-                "a\nEOF\necho PWNED >&2",
-            ),
-            (
-                "cat <<EOF\n$(echo {{clipboard}})\nEOF\n",
-                "; echo PWNED >&2",
-            ),
-            ("cat <<EOF\nEO\\\n{{clipboard}}\nEOF\n", "F\necho PWNED >&2"),
-            (
-                "echo \"$(cat <<EOF\n{{clipboard}}\nEOF\n)\"",
-                "EOF)\"; echo PWNED >&2; echo \"$(",
-            ),
-            ("echo \"${zz:-\"{{clipboard}}\"}\"", SUBSTITUTION),
-            ("echo \"${{clipboard}}\"", "(echo PWNED >&2)"),
-            ("echo ${{clipboard}}", "a\\'; echo PWNED >&2 #"),
-            ("echo $'x{{clipboard}}'", "\\'; echo PWNED >&2 #"),
-            (
-                "echo \"$(case a in a) echo {{clipboard}} ;; esac)\"",
-                "x; echo PWNED >&2",
-            ),
-            ("echo $(( (1 + {{clipboard}}) ))", "a[$(echo PWNED >&2)]"),
-            ("echo $(( $(echo {{clipboard}}) ))", "a[$(echo PWNED >&2)]"),
-            ("[[ {{clipboard}} -eq 1 ]]", "a[$(echo PWNED >&2)]"),
-            ("a[{{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
-            ("a[1 + {{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
-            ("a[\"$i\" + {{clipboard}}]=1", "a[$(echo PWNED >&2)]"),
-            ("a['{{clipboard}}']=1", "a[$(echo PWNED >&2)]"),
-            ("a[$(echo {{clipboard}})]=1", "a[$(echo PWNED >&2)]"),
-            ("a=([{{clipboard}}]=1)", "a[$(echo PWNED >&2)]"),
-            ("let x={{clipboard}}", "a[$(echo PWNED >&2)]"),
-            ("[[ \"{{clipboard}}\" -eq 1 ]]", "a[$(echo PWNED >&2)]"),
-            ("[[ -v {{clipboard}} ]]", "a[$(echo PWNED >&2)]"),
-            (
-                "a[x<<2]=1; cat <<EOF\n{{clipboard}}\nEOF",
-                "x\nEOF\necho PWNED >&2",
-            ),
-            ("cat <\\\n<EOF\n{{clipboard}}\nEOF", SUBSTITUTION),
-            ("echo \"$\\\n(echo {{clipboard}})\"", "; echo PWNED >&2"),
-            ("$\\\n{{clipboard}}", "\\'\necho PWNED >&2\n#"),
-            (
-                "false && echo $(( 1 \"))\" )) {{clipboard}}",
-                "\"\necho PWNED >&2\n",
-            ),
-            (
-                "x=${ echo a # it's\n}; echo 'x} {{clipboard}}'",
-                "; echo PWNED >&2;",
-            ),
-            ("a=(1 && 2); echo {{clipboard}}", "\necho PWNED >&2\n"),
-            ("x=((1)); echo {{clipboard}}", "\necho PWNED >&2\n"),
-            ("a\\\n#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
-            ("echo $(true)#'\n{{clipboard}}'", "'; echo PWNED >&2; '"),
-        ];
-        for (template, value) in cases {
-            let ctx = PlaceholderContext::new("", Some(&value.to_string()));
-            let expanded = expand_placeholders_shell(template, &ctx);
-            for shell in ["sh", "bash", "dash"] {
-                let Ok(output) = std::process::Command::new(shell)
-                    .arg("-c")
-                    .arg(&expanded)
-                    .output()
-                else {
-                    continue;
-                };
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    !stderr.lines().any(|line| line == "PWNED"),
-                    "{shell} ran the value in {template:?}: {expanded:?}"
-                );
-            }
-        }
-    }
-
-    /// Being careful must not cost the ordinary templates their values.
-    #[test]
-    fn values_still_reach_ordinary_shell_constructs() {
-        let ctx = PlaceholderContext::new("a b", None);
-        for (template, expected) in [
-            (
-                "cd ${HOME:-/} && echo {{query}}",
-                "cd ${HOME:-/} && echo 'a b'",
-            ),
-            ("echo \"${HOME} {{query}}\"", "echo \"${HOME} a b\""),
-            (
-                "q={{query}}; echo ${q:+-- \"$q\"} {{query}}",
-                "q='a b'; echo ${q:+-- \"$q\"} 'a b'",
-            ),
-            ("echo ${x:-{{query}}}", "echo ${x:-'a b'}"),
-            (
-                "echo $((1 + 2)) \"$(id -u)\" {{query}}",
-                "echo $((1 + 2)) \"$(id -u)\" 'a b'",
-            ),
-            (
-                "case x in x) echo {{query}} ;; esac",
-                "case x in x) echo 'a b' ;; esac",
-            ),
-            ("echo $(grep case {{query}})", "echo $(grep case 'a b')"),
-            ("(cd /; echo {{query}}) | cat", "(cd /; echo 'a b') | cat"),
-            (
-                "[[ {{query}} == a* ]] && echo $$ {{query}}",
-                "[[ 'a b' == a* ]] && echo $$ 'a b'",
-            ),
-            ("echo \"cost: ${{query}}\"", "echo \"cost: \\$a b\""),
-            (
-                "cat <<EOF | grep {{query}}\n${HOME} {{query}}\nEOF\n",
-                "cat <<EOF | grep 'a b'\n${HOME} a b\nEOF\n",
-            ),
-            ("echo $'x' {{query}}", "echo $'x' 'a b'"),
-            ("printf $'a\\tb\\n' {{query}}", "printf $'a\\tb\\n' 'a b'"),
-            (
-                "echo \"${x:-\"default\"}\" {{query}}",
-                "echo \"${x:-\"default\"}\" 'a b'",
-            ),
-            (
-                "echo \"${x#\"$prefix\"}\" {{query}}",
-                "echo \"${x#\"$prefix\"}\" 'a b'",
-            ),
-            ("echo \"${x:-'d'}\" {{query}}", "echo \"${x:-'d'}\" 'a b'"),
-            ("jq .items[{{query}}]", "jq .items['a b']"),
-            (
-                "a=(1 2 {{query}}); echo {{query}}",
-                "a=(1 2 'a b'); echo 'a b'",
-            ),
-            (
-                "echo \"${a[1]}\" ${#a[@]} {{query}}",
-                "echo \"${a[1]}\" ${#a[@]} 'a b'",
-            ),
-            ("a[1]=2; echo {{query}}", "a[1]=2; echo 'a b'"),
-            (
-                "cd / &&\\\necho \\\n  {{query}}",
-                "cd / &&\\\necho \\\n  'a b'",
-            ),
-        ] {
-            assert_eq!(expand_placeholders_shell(template, &ctx), expected);
-        }
-    }
-
-    /// P2: in non-shell expansion the author's quotes are literal characters
-    /// and must survive round-trip (the old heuristic dropped the closing one).
-    #[test]
-    fn non_shell_expansion_keeps_literal_quotes() {
-        let ctx = PlaceholderContext::new("v", None);
-        assert_eq!(expand_placeholders("x'{{query}}'y", &ctx), "x'v'y");
-    }
-}
+#[path = "placeholders_tests.rs"]
+mod tests;

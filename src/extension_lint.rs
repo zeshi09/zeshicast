@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 
 use crate::action::Capability;
-use crate::search::commands::{parse_capabilities, parse_command_entry};
+use crate::search::commands::{CommandMode, parse_capabilities, parse_command_entry};
 use crate::services::extension_protocol::PROTOCOL_VERSION;
 
 /// Keys the host reads from `extension.toml`.
@@ -362,6 +362,27 @@ fn lint_command(path: &Path, manifest: &[Capability], findings: &mut Vec<Finding
             ),
         ));
     }
+    let reparsed = match command.mode {
+        // argv words reach the program as they are; only the program itself
+        // (`sh -c`, `ssh`, …) can parse one again.
+        CommandMode::Argv => {
+            let words: Vec<String> = command
+                .program
+                .iter()
+                .chain(&command.args)
+                .cloned()
+                .collect();
+            reparsed_in_command(&words)
+        }
+        CommandMode::Shell | CommandMode::Json => reparsed_in_shell(&command.command),
+    };
+    if let Some(reparsed) = reparsed {
+        findings.push(Finding::warning(
+            "placeholder-reparsed",
+            path,
+            reparsed.message(),
+        ));
+    }
     if command.reads_clipboard()
         && !(declared.contains(&Capability::ClipboardRead)
             && manifest.contains(&Capability::ClipboardRead))
@@ -384,6 +405,370 @@ fn lint_command(path: &Path, manifest: &[Capability], findings: &mut Vec<Finding
                 ),
             ));
         }
+    }
+}
+
+/// A user-supplied placeholder in text that something parses as code again.
+/// Escaping protects it from the first shell only.
+struct Reparsed {
+    placeholder: String,
+    by: &'static str,
+    advice: &'static str,
+}
+
+impl Reparsed {
+    fn message(&self) -> String {
+        let Self {
+            placeholder,
+            by,
+            advice,
+        } = self;
+        format!(
+            "`{placeholder}` is in text that {by} parses again, so its value can run as code; {}",
+            advice.replace("VALUE", placeholder)
+        )
+    }
+}
+
+/// The first placeholder in `text` whose value comes from outside the command.
+fn user_placeholder(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let end = start + rest[start..].find("}}")? + 2;
+        let inner = &rest[start + 2..end - 2];
+        let name = inner.split(':').next().unwrap_or_default().trim();
+        if matches!(name, "query" | "clipboard" | "arg" | "pref") {
+            return Some(&rest[start..end]);
+        }
+        rest = &rest[end..];
+    }
+    None
+}
+
+/// The simple commands of a shell template as unquoted words, redirection
+/// targets and here-document bodies left out. Not a shell parser: just enough
+/// to see which word a placeholder is part of.
+fn shell_commands(template: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut redirect = false;
+    // Delimiters of the here-documents whose bodies start at the next newline.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut rest = template;
+
+    fn end_word(word: &mut Option<String>, words: &mut Vec<String>, redirect: &mut bool) {
+        if let Some(word) = word.take()
+            && !std::mem::take(redirect)
+        {
+            words.push(word);
+        }
+    }
+
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("{{")
+            && let Some(end) = rest.find("}}")
+        {
+            word.get_or_insert_default().push_str(&rest[..end + 2]);
+            rest = &rest[end + 2..];
+            continue;
+        }
+        rest = &rest[ch.len_utf8()..];
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('\''), _) => word.get_or_insert_default().push(ch),
+            (_, '\\') => {
+                if let Some(next) = rest.chars().next() {
+                    rest = &rest[next.len_utf8()..];
+                    if next != '\n' {
+                        word.get_or_insert_default().push(next);
+                    }
+                }
+            }
+            (Some(_), _) => word.get_or_insert_default().push(ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                word.get_or_insert_default();
+            }
+            (None, '#') if word.is_none() => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            }
+            (None, ' ' | '\t') => end_word(&mut word, &mut words, &mut redirect),
+            (None, '<' | '>') => {
+                // The `2` of `2>` is not a word of the command.
+                if word
+                    .as_ref()
+                    .is_some_and(|word| word.chars().all(|c| c.is_ascii_digit()))
+                {
+                    word = None;
+                }
+                end_word(&mut word, &mut words, &mut redirect);
+                if ch == '<' && rest.starts_with("<<") {
+                    // `<<< word`
+                    rest = &rest[2..];
+                    redirect = true;
+                } else if ch == '<' && rest.starts_with('<') {
+                    let (delimiter, strip_tabs, after) = heredoc_delimiter(&rest[1..]);
+                    heredocs.push((delimiter, strip_tabs));
+                    rest = after;
+                } else {
+                    redirect = true;
+                }
+            }
+            // `>&2`, `>|file`: still the same redirection.
+            (None, '&' | '|') if redirect && word.is_none() => {}
+            (None, '\n' | ';' | '&' | '|' | '(' | ')') => {
+                end_word(&mut word, &mut words, &mut redirect);
+                redirect = false;
+                commands.push(std::mem::take(&mut words));
+                if ch == '\n' {
+                    for (delimiter, strip_tabs) in heredocs.drain(..) {
+                        rest = after_heredoc_body(rest, &delimiter, strip_tabs);
+                    }
+                }
+            }
+            (None, _) => word.get_or_insert_default().push(ch),
+        }
+    }
+    end_word(&mut word, &mut words, &mut redirect);
+    commands.push(words);
+    commands
+}
+
+/// The delimiter after `<<`, whether it was `<<-`, and the text that follows.
+fn heredoc_delimiter(text: &str) -> (String, bool, &str) {
+    let strip_tabs = text.starts_with('-');
+    let text = text[usize::from(strip_tabs)..].trim_start_matches([' ', '\t']);
+    let end = text
+        .find([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')'])
+        .unwrap_or(text.len());
+    let delimiter = text[..end].replace(['\'', '"', '\\'], "");
+    (delimiter, strip_tabs, &text[end..])
+}
+
+/// `text` from the line after the one that ends the here-document.
+fn after_heredoc_body<'a>(mut text: &'a str, delimiter: &str, strip_tabs: bool) -> &'a str {
+    while !text.is_empty() {
+        let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+        text = rest;
+        let line = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line == delimiter {
+            break;
+        }
+    }
+    text
+}
+
+fn reparsed_in_shell(template: &str) -> Option<Reparsed> {
+    shell_commands(template).iter().find_map(|words| {
+        reparsed_in_command(words).or_else(|| {
+            // `"$(…)"` is one word here, with commands of its own.
+            words
+                .iter()
+                .find_map(|word| reparsed_in_shell(word.split_once("$(")?.1))
+        })
+    })
+}
+
+fn base_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or_default()
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+/// `words` after the leading options. `short` are the option letters and
+/// `long` the long options that take the next word as their operand.
+fn skip_options<'a>(mut words: &'a [String], short: &str, long: &[&str]) -> &'a [String] {
+    while let Some((word, rest)) = words.split_first() {
+        let takes_next = if word == "--" {
+            return rest;
+        } else if word.starts_with("--") {
+            long.contains(&word.as_str())
+        } else if let Some(flags) = word.strip_prefix('-') {
+            // In `-vp` the operand is the next word, in `-p22` it is joined.
+            flags
+                .find(|flag| short.contains(flag))
+                .is_some_and(|at| at + 1 == flags.len())
+        } else {
+            break;
+        };
+        words = &rest[usize::from(takes_next && !rest.is_empty())..];
+    }
+    words
+}
+
+/// The program that `words` run, past assignments, keywords and wrappers such
+/// as `sudo -u me env A=1`, and its arguments.
+fn program(mut words: &[String]) -> Option<(&str, &[String])> {
+    loop {
+        let (word, args) = words.split_first()?;
+        if is_assignment(word)
+            || matches!(
+                word.as_str(),
+                "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{"
+            )
+        {
+            words = args;
+            continue;
+        }
+        let name = base_name(word);
+        words = match name {
+            "sudo" => skip_options(
+                args,
+                "ugphCDRTrtU",
+                &["--user", "--group", "--host", "--prompt", "--chdir"],
+            ),
+            "doas" => skip_options(args, "uCa", &[]),
+            "env" => skip_options(args, "uC", &["--unset", "--chdir"]),
+            "nice" => skip_options(args, "n", &["--adjustment"]),
+            "stdbuf" => skip_options(args, "ioe", &["--input", "--output", "--error"]),
+            "xargs" => skip_options(args, "InPLdEsa", &["--max-args", "--max-procs"]),
+            "exec" => skip_options(args, "a", &[]),
+            "time" => skip_options(args, "fo", &[]),
+            "nohup" | "setsid" | "command" | "builtin" | "foot" | "kitty" => {
+                skip_options(args, "", &[])
+            }
+            // The duration comes before the command.
+            "timeout" => skip_options(args, "sk", &["--signal", "--kill-after"]).get(1..)?,
+            "flock" => {
+                // Then the lock file, then `-c script` or a command.
+                let rest =
+                    skip_options(args, "wE", &["--timeout", "--conflict-exit-code"]).get(1..)?;
+                if rest
+                    .first()
+                    .is_some_and(|word| word == "-c" || word == "--command")
+                {
+                    return Some((name, rest));
+                }
+                rest
+            }
+            "runuser" if args.iter().any(|word| word == "-u") => {
+                skip_options(args, "ugGsw", &["--user"])
+            }
+            _ => return Some((name, args)),
+        };
+    }
+}
+
+/// Deliberately narrow: the constructs that are known to parse an argument as
+/// code. Option injection (`env {{query}}`) is left to the documentation.
+fn reparsed_in_command(words: &[String]) -> Option<Reparsed> {
+    let (name, args) = program(words)?;
+    reparsed_by(name, args).or_else(|| {
+        // `find -exec` and a terminal's `-e` start another command. To `grep`
+        // and `sed`, `-e` is a pattern or a script.
+        let e_is_a_command = !matches!(name, "grep" | "egrep" | "fgrep" | "rg" | "sed");
+        args.iter().enumerate().find_map(|(index, word)| {
+            let starts_command = match word.as_str() {
+                "-exec" | "-execdir" | "-ok" | "-okdir" => true,
+                "-e" => e_is_a_command,
+                _ => false,
+            };
+            if !starts_command {
+                return None;
+            }
+            reparsed_in_command(&args[index + 1..])
+        })
+    })
+}
+
+/// Whether the program `name` parses one of `args` as code.
+fn reparsed_by(name: &str, args: &[String]) -> Option<Reparsed> {
+    const ARGUMENT: &str = "pass it as an argument instead: sh -c '… \"$1\"' sh VALUE";
+    let found = |word: &String, by, advice| {
+        user_placeholder(word).map(|placeholder| Reparsed {
+            placeholder: placeholder.to_string(),
+            by,
+            advice,
+        })
+    };
+    match name {
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "fish" => {
+            let mut takes_script = false;
+            let mut args = args.iter();
+            while let Some(word) = args.next() {
+                if word.starts_with("--") {
+                    continue;
+                }
+                if word.starts_with(['-', '+']) {
+                    takes_script |= word.starts_with('-') && word.contains('c');
+                    if word.ends_with(['o', 'O']) {
+                        args.next();
+                    }
+                    continue;
+                }
+                return takes_script
+                    .then(|| found(word, "`sh -c`", ARGUMENT))
+                    .flatten();
+            }
+            None
+        }
+        "su" | "runuser" | "flock" => {
+            let script = args
+                .iter()
+                .skip_while(|word| !matches!(word.as_str(), "-c" | "--command"))
+                .nth(1)?;
+            found(script, "`-c`", ARGUMENT)
+        }
+        "eval" => args.iter().find_map(|word| {
+            found(
+                word,
+                "`eval`",
+                "drop the `eval`, or assign first and quote: v=VALUE; eval 'printf %s \"$v\"'",
+            )
+        }),
+        "trap" => {
+            let action = args.iter().find(|word| !word.starts_with('-'))?;
+            found(
+                action,
+                "`trap`",
+                "assign first and keep the action fixed: v=VALUE; trap 'echo \"$v\"' EXIT",
+            )
+        }
+        "ssh" => {
+            // Past the options and the destination is the command; options may
+            // also stand between the two.
+            const WITH_OPERAND: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+            let destination = skip_options(args, WITH_OPERAND, &[]);
+            let command = skip_options(destination.get(1..)?, WITH_OPERAND, &[]);
+            command.iter().find_map(|word| {
+                found(
+                    word,
+                    "the remote shell of `ssh`",
+                    "send it on stdin instead: printf %s VALUE | ssh host 'cat'",
+                )
+            })
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            let mut args = args.iter();
+            let program = loop {
+                let word = args.next()?;
+                match word.as_str() {
+                    "-f" => return None,
+                    "-F" | "-v" => {
+                        args.next();
+                    }
+                    "--" => break args.next()?,
+                    _ if word.starts_with('-') => {}
+                    _ => break word,
+                }
+            };
+            found(
+                program,
+                "`awk`",
+                "keep the program fixed and pass the value as data: awk -v v=VALUE '…'",
+            )
+        }
+        _ => None,
     }
 }
 
@@ -832,6 +1217,104 @@ mod tests {
                 .contains(&(Severity::Warning, "bad-date-format")),
             "{}",
             bad_script.messages()
+        );
+    }
+
+    #[test]
+    fn a_placeholder_that_is_parsed_again_is_flagged() {
+        for template in [
+            r#"sh -c "echo {{clipboard}}""#,
+            "bash -c 'echo {{query}}'",
+            "bash -o pipefail -lc {{arg:x}}",
+            "/bin/sh -c -- 'echo {{pref:x}}'",
+            "eval echo {{clipboard}}",
+            "true && eval \"echo {{query}}\"",
+            "ls | xargs -I{} sh -c 'echo {} {{query}}'",
+            "find . -exec sh -c \"echo {{query}}\" \\;",
+            "trap {{clipboard}} EXIT",
+            "awk \"BEGIN { print {{clipboard}} }\"",
+            "cat f | awk -F : '{ print {{arg:col}} }'",
+            "ssh host echo {{query}}",
+            "sudo -u me ssh -p 22 -o BatchMode=yes host 'ls {{query}}'",
+            "su root -c 'id {{query}}'",
+            "echo \"$(ssh host id {{query}})\"",
+            "if true; then eval {{ query }}; fi",
+            "sudo -nu me env -u HOME LANG=C sh -c 'echo {{query}}'",
+            "timeout -s KILL 5 bash -c 'echo {{query}}'",
+            "flock -n /tmp/l -c 'echo {{query}}'",
+            "flock -w 5 /tmp/l sh -c 'echo {{query}}'",
+            "foot -e sh -c 'echo {{query}}'",
+            "ssh -vp 22 host id {{query}}",
+            "cat <<EOF\ntext\nEOF\neval {{query}}",
+            "cat <<-'EOF' && eval {{query}}\n\ttext\n\tEOF",
+        ] {
+            assert!(reparsed_in_shell(template).is_some(), "{template}");
+        }
+    }
+
+    #[test]
+    fn ordinary_and_safe_templates_are_not_flagged() {
+        for template in [
+            r#"sh -c 'echo -- "$1"' sh {{clipboard}}"#,
+            "bash -c 'grep -- \"$1\" log' bash {{query}} 2>&1",
+            "find . -exec sh -c 'echo \"$1\" \"$2\"' sh {{query}} {} \\;",
+            "sh script.sh {{query}}",
+            "bash -x script.sh -c {{query}}",
+            "ssh host uptime",
+            "ssh host uptime > {{arg:file}}",
+            "ssh -p {{arg:port}} {{arg:host}} uptime",
+            "printf %s {{clipboard}} | ssh host 'cat'",
+            "v={{query}}; trap 'echo \"$v\"' EXIT",
+            "v={{query}}; eval 'printf %s \"$v\"'",
+            "awk -v v={{query}} 'BEGIN { print v }'",
+            "awk '{ print $1 }' {{arg:file}}",
+            "grep -- eval {{query}}",
+            "man ssh {{query}}",
+            "echo {{query}} # eval {{query}}",
+            "echo 'sh -c' {{query}}",
+            "sh -c 'echo {{date}} {{uuid}}'",
+            "sudo grep eval {{query}}",
+            "env LANG=C man awk {{query}}",
+            "sudo -u ssh ls {{query}}",
+            "echo bash -c {{query}}",
+            "grep su -c {{query}}",
+            "grep -e ssh {{query}}",
+            "flock -n lock gcc -c {{arg:file}}",
+            "cat > f <<'EOF'\nssh host {{query}}\nEOF",
+            "cat <<-EOF > f\n\teval {{query}}\n\tEOF\nls",
+            "cat <<< {{query}}",
+            "ssh -vp 22 {{arg:host}}",
+            "ssh -p22 {{arg:host}} uptime",
+        ] {
+            assert!(reparsed_in_shell(template).is_none(), "{template}");
+        }
+    }
+
+    #[test]
+    fn reparsed_placeholders_are_warnings_in_shell_and_argv_commands() {
+        let rules = |command: &str| {
+            Extension::new(
+                "reparsed",
+                &format!("{HEAD}capabilities = [\"shell\"]\ncommands = [\"a.toml\"]\n"),
+            )
+            .file(
+                "a.toml",
+                &format!("name = \"A\"\npermissions = [\"shell\"]\n{command}"),
+                false,
+            )
+            .rules()
+        };
+        let warning = [(Severity::Warning, "placeholder-reparsed")];
+        assert_eq!(rules("command = \"eval {{query}}\"\n"), warning);
+        assert_eq!(
+            rules("mode = \"argv\"\nprogram = \"sh\"\nargs = [\"-c\", \"echo {{query}}\"]\n"),
+            warning
+        );
+        assert!(
+            rules(
+                "mode = \"argv\"\nprogram = \"sh\"\nargs = [\"-c\", \"echo \\\"$1\\\"\", \"sh\", \"{{query}}\"]\n"
+            )
+            .is_empty()
         );
     }
 

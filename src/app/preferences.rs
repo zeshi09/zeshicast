@@ -2,7 +2,6 @@
 //! keeps between runs besides the clipboard and the snippets (P5.3).
 
 use super::*;
-use crate::config::save_disabled;
 use crate::extensions::ExtensionOrigin;
 
 /// Commands, scripts and extension manifests, as search gets them.
@@ -211,18 +210,29 @@ impl Zeshicast {
         let target = action.title.clone();
         let target_lower = target.to_lowercase();
         // An action has a single alias: setting a new one replaces the old.
-        self.aliases
-            .retain(|existing, value| existing != &alias && value.to_lowercase() != target_lower);
-        self.aliases.insert(alias.clone(), target);
-        save_aliases(&self.config_dir, &self.aliases)?;
+        self.update_aliases(|aliases| {
+            aliases.retain(|existing, value| {
+                existing != &alias && value.to_lowercase() != target_lower
+            });
+            aliases.insert(alias.clone(), target);
+        })?;
         Ok(alias)
     }
 
     pub fn remove_alias_for_action(&mut self, action: &Action) -> io::Result<()> {
         let target_lower = action.title.to_lowercase();
-        self.aliases
-            .retain(|_, value| value.to_lowercase() != target_lower);
-        save_aliases(&self.config_dir, &self.aliases)
+        self.update_aliases(|aliases| {
+            aliases.retain(|_, value| value.to_lowercase() != target_lower);
+        })
+    }
+
+    fn update_aliases(
+        &mut self,
+        change: impl FnOnce(&mut HashMap<String, String>),
+    ) -> io::Result<()> {
+        let path = self.config_dir.join("aliases.txt");
+        self.aliases = update_stored(&path, read_aliases, save_aliases, change)?;
+        Ok(())
     }
 
     pub fn is_pinned(&self, action: &Action) -> bool {
@@ -232,16 +242,25 @@ impl Zeshicast {
     }
 
     pub fn pin_action(&mut self, action: &Action) -> io::Result<()> {
-        self.pins.insert(action.identity().to_lowercase());
-        self.write_pins()
+        let identity = action.identity().to_lowercase();
+        self.update_pins(|pins| {
+            pins.insert(identity);
+        })
     }
 
     pub fn unpin_action(&mut self, action: &Action) -> io::Result<()> {
         let title = action.title.to_lowercase();
         let identity = action.identity().to_lowercase();
-        self.pins.remove(&title);
-        self.pins.remove(&identity);
-        self.write_pins()
+        self.update_pins(|pins| {
+            pins.remove(&title);
+            pins.remove(&identity);
+        })
+    }
+
+    fn update_pins(&mut self, change: impl FnOnce(&mut HashSet<String>)) -> io::Result<()> {
+        let path = self.config_dir.join("pins.txt");
+        self.pins = update_stored(&path, read_pins, save_pins, change)?;
+        Ok(())
     }
 
     /// Whether the entry is switched on in the Extensions view.
@@ -253,14 +272,14 @@ impl Zeshicast {
     /// failed write changes nothing, so the switch can be put back.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub(crate) fn set_entry_enabled(&mut self, key: &EntryKey, enabled: bool) -> io::Result<()> {
-        let mut disabled = self.disabled.clone();
-        if enabled {
-            disabled.remove(key);
-        } else {
-            disabled.insert(key.clone());
-        }
-        save_disabled(&self.config_dir.join("disabled.txt"), &disabled)?;
-        self.disabled = disabled;
+        let path = self.config_dir.join("disabled.txt");
+        self.disabled = update_stored(&path, read_disabled, save_disabled, |disabled| {
+            if enabled {
+                disabled.remove(key);
+            } else {
+                disabled.insert(key.clone());
+            }
+        })?;
         Ok(())
     }
 
@@ -369,50 +388,51 @@ impl Zeshicast {
         );
     }
 
-    /// Validates and writes one preference. Side effects (pruning the
-    /// clipboard, refreshing notification-body persistence) are returned for
-    /// the orchestrator to run, never executed here (D1.2).
+    /// Validates and writes one preference on top of what is on disk now.
+    /// Side effects (pruning the clipboard, refreshing notification-body
+    /// persistence) are returned for the orchestrator to run, never executed
+    /// here (D1.2). They also cover keys that changed outside this process.
     pub fn set_preference(&mut self, key: String, value: String) -> io::Result<PreferenceEffect> {
-        if !self.preferences_writable {
-            // M-10: the file on disk is corrupt; writing now would erase it.
-            return Err(io::Error::new(
+        let path = self.config_dir.join("preferences.toml");
+        // M-10: a corrupt file, at startup or since, must not be overwritten.
+        let corrupt = || {
+            io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "{} is not valid TOML; fix or remove it before changing preferences",
-                    self.config_dir.join("preferences.toml").display()
+                    path.display()
                 ),
-            ));
+            )
+        };
+        // Corrupt at startup: the file may have been repaired since.
+        if !self.preferences_writable {
+            load_preferences(&path).map_err(|_| corrupt())?;
+            self.preferences_writable = true;
         }
         let value = validated_preference_value(&key, &value)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        // R3.3: write the candidate map first, so a failed write leaves the
-        // in-memory preferences exactly as they were on disk.
-        let mut candidate = HashMap::clone(&self.preferences);
-        if value.is_empty() {
-            candidate.remove(&key);
-        } else {
-            candidate.insert(key.clone(), value);
-        }
-        let path = self.config_dir.join("preferences.toml");
-        write_preferences(&path, &candidate).map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        let written = update_stored(&path, load_preferences, write_preferences, |preferences| {
+            if value.is_empty() {
+                preferences.remove(&key);
+            } else {
+                preferences.insert(key.clone(), value);
+            }
+        })
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => corrupt(),
+            kind => io::Error::new(kind, format!("{}: {error}", path.display())),
         })?;
-        self.preferences = Arc::new(candidate);
-        if CAPTURE_KEYS.contains(&key.as_str()) {
+        let previous = std::mem::replace(&mut self.preferences, Arc::new(written));
+        let changed = |name: &str| key == name || previous.get(name) != self.preferences.get(name);
+        if CAPTURE_KEYS.into_iter().any(changed) {
             self.publish_capture_settings();
         }
         let retention = clipboard_retention_value(&self.preferences);
         Ok(PreferenceEffect {
-            prune_clipboard: key == "clipboard_retention"
+            prune_clipboard: changed("clipboard_retention")
                 && self.clipboard_history.len() > retention,
-            refresh_notification_bodies: key == "clipboard_private_mode",
+            refresh_notification_bodies: changed("clipboard_private_mode"),
         })
-    }
-
-    fn write_pins(&self) -> io::Result<()> {
-        let mut pins = self.pins.iter().cloned().collect::<Vec<_>>();
-        pins.sort();
-        write_lines(&self.config_dir.join("pins.txt"), &pins)
     }
 }
 
@@ -434,6 +454,227 @@ mod tests {
             crate::services::clipboard_formats::published_ignored_apps(),
             vec!["h2-test-app".to_string()]
         );
+
+        // An edit made outside reaches it with the next write of any key. One
+        // test for both: the published list is a process-wide static.
+        std::fs::write(
+            dir.path().join("preferences.toml"),
+            "clipboard_ignore_apps = \"edited-app\"\n",
+        )
+        .unwrap();
+        app.set_preference("ai_model".to_string(), "llama".to_string())
+            .unwrap();
+        assert_eq!(
+            crate::services::clipboard_formats::published_ignored_apps(),
+            vec!["edited-app".to_string()]
+        );
+    }
+
+    fn url_action(title: &str) -> Action {
+        Action::new(
+            "App",
+            title,
+            ActionKind::OpenUrl("https://example.com".to_string()),
+            1,
+        )
+    }
+
+    #[test]
+    fn an_outside_change_of_another_preference_survives_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        app.set_preference("ai_model".to_string(), "old".to_string())
+            .unwrap();
+        std::fs::write(&path, "ai_model = \"imported\"\nai_api_key = \"secret\"\n").unwrap();
+        app.clipboard_history = vec!["a".to_string()];
+
+        let effect = app
+            .set_preference("ui_hints".to_string(), "false".to_string())
+            .unwrap();
+
+        assert_eq!(effect, PreferenceEffect::default());
+        let stored = load_preferences(&path).unwrap();
+        assert_eq!(&stored, app.get_preferences());
+        assert_eq!(stored["ai_model"], "imported");
+        assert_eq!(stored["ai_api_key"], "secret");
+        assert_eq!(stored["ui_hints"], "false");
+    }
+
+    #[test]
+    fn outside_changes_ask_for_their_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        app.clipboard_history = vec!["a".to_string(), "b".to_string()];
+        std::fs::write(
+            dir.path().join("preferences.toml"),
+            "clipboard_retention = 1\nclipboard_private_mode = true\n",
+        )
+        .unwrap();
+
+        let effect = app
+            .set_preference("ai_model".to_string(), "llama".to_string())
+            .unwrap();
+
+        assert!(effect.prune_clipboard);
+        assert!(effect.refresh_notification_bodies);
+    }
+
+    #[test]
+    fn outside_pins_and_aliases_survive_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let firefox = url_action("Firefox");
+        app.pin_action(&firefox).unwrap();
+        app.set_alias_for_action("ff", &firefox).unwrap();
+        let pins = dir.path().join("pins.txt");
+        let aliases = dir.path().join("aliases.txt");
+        std::fs::write(&pins, "app:imported\n").unwrap();
+        std::fs::write(&aliases, "im = Imported\n").unwrap();
+
+        let files = url_action("Files");
+        app.pin_action(&files).unwrap();
+        app.set_alias_for_action("fm", &files).unwrap();
+
+        // The pin removed outside stays removed: only our change is applied.
+        assert_eq!(
+            std::fs::read_to_string(&pins).unwrap(),
+            "app:files\napp:imported\n"
+        );
+        assert_eq!(app.pins, load_pins(&pins));
+        assert_eq!(
+            std::fs::read_to_string(&aliases).unwrap(),
+            "fm = Files\nim = Imported\n"
+        );
+        assert_eq!(app.aliases, load_aliases(&aliases));
+
+        app.unpin_action(&files).unwrap();
+        app.remove_alias_for_action(&files).unwrap();
+        assert_eq!(std::fs::read_to_string(&pins).unwrap(), "app:imported\n");
+        assert_eq!(
+            std::fs::read_to_string(&aliases).unwrap(),
+            "im = Imported\n"
+        );
+    }
+
+    #[test]
+    fn an_outside_switch_survives_a_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disabled.txt");
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let outside = EntryKey::new(None, "Script", "Imported");
+        save_disabled(&path, &HashSet::from([outside.clone()])).unwrap();
+
+        let key = EntryKey::new(None, "Command", "Status");
+        app.set_entry_enabled(&key, false).unwrap();
+
+        let expected = HashSet::from([outside, key]);
+        assert_eq!(load_disabled(&path), expected);
+        assert_eq!(app.disabled, expected);
+    }
+
+    #[test]
+    fn a_file_broken_after_startup_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        app.set_preference("ai_model".to_string(), "old".to_string())
+            .unwrap();
+
+        for broken in [b"ai_model = \"half".as_slice(), b"\xff\xfe"] {
+            std::fs::write(&path, broken).unwrap();
+            let error = app
+                .set_preference("ai_model".to_string(), "new".to_string())
+                .expect_err("writing must be refused");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("not valid TOML"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+            assert_eq!(app.get_preferences()["ai_model"], "old");
+        }
+
+        // Once it is repaired, writes work again without a restart.
+        std::fs::write(&path, "ai_model = \"fixed\"\n").unwrap();
+        app.set_preference("ui_hints".to_string(), "false".to_string())
+            .unwrap();
+        assert_eq!(app.get_preferences()["ai_model"], "fixed");
+    }
+
+    /// Text that cannot be read must not be replaced by the one new line.
+    #[test]
+    fn unreadable_lists_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let firefox = url_action("Firefox");
+        for name in ["pins.txt", "aliases.txt", "disabled.txt"] {
+            std::fs::write(dir.path().join(name), b"\xff\n").unwrap();
+        }
+
+        assert!(app.pin_action(&firefox).is_err());
+        assert!(app.set_alias_for_action("ff", &firefox).is_err());
+        let key = EntryKey::new(None, "Command", "Status");
+        assert!(app.set_entry_enabled(&key, false).is_err());
+
+        assert!(app.pins.is_empty() && app.aliases.is_empty() && app.disabled.is_empty());
+        for name in ["pins.txt", "aliases.txt", "disabled.txt"] {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"\xff\n");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_memory_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let firefox = url_action("Firefox");
+        app.pin_action(&firefox).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o500);
+        // Root writes anyway: nothing to check then.
+        if std::fs::write(dir.path().join("probe"), "").is_err() {
+            assert!(app.unpin_action(&firefox).is_err());
+            assert!(app.is_pinned(&firefox));
+            assert!(
+                app.set_preference("ai_model".to_string(), "new".to_string())
+                    .is_err()
+            );
+            assert!(app.get_preferences().is_empty());
+        }
+        set_mode(0o700);
+    }
+
+    #[test]
+    fn a_deleted_file_counts_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::test_app(dir.path().to_path_buf(), HashMap::new());
+        let firefox = url_action("Firefox");
+        app.set_preference("ai_model".to_string(), "old".to_string())
+            .unwrap();
+        app.pin_action(&firefox).unwrap();
+        app.set_alias_for_action("ff", &firefox).unwrap();
+        let key = EntryKey::new(None, "Command", "Status");
+        app.set_entry_enabled(&key, false).unwrap();
+        for name in [
+            "preferences.toml",
+            "pins.txt",
+            "aliases.txt",
+            "disabled.txt",
+        ] {
+            std::fs::remove_file(dir.path().join(name)).unwrap();
+        }
+
+        app.set_preference("ui_hints".to_string(), "false".to_string())
+            .unwrap();
+        app.unpin_action(&firefox).unwrap();
+        app.remove_alias_for_action(&firefox).unwrap();
+        app.set_entry_enabled(&key, true).unwrap();
+
+        assert_eq!(
+            app.get_preferences(),
+            &HashMap::from([("ui_hints".to_string(), "false".to_string())])
+        );
+        assert!(app.pins.is_empty() && app.aliases.is_empty() && app.disabled.is_empty());
     }
 
     fn extension_command(name: &str, extension: &str) -> CommandEntry {
@@ -581,7 +822,7 @@ mod tests {
     #[test]
     fn a_failed_preferences_write_names_the_path_and_keeps_the_old_value() {
         let dir = tempfile::tempdir().unwrap();
-        // A directory where the file belongs makes the atomic persist fail
+        // A directory where the file belongs can be neither read nor replaced,
         // without depending on file permissions or the user id.
         std::fs::create_dir(dir.path().join("preferences.toml")).unwrap();
         let mut app = super::super::tests::test_app(

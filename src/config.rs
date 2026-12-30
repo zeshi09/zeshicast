@@ -60,8 +60,28 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Changes one of the files the daemon keeps a copy of. The file is read again
+/// right before the write, so an import or a hand edit made since the last load
+/// survives: only `change` is applied on top of it. Returns what was written,
+/// which the caller takes as its new copy; on an error it keeps the old one.
+pub(crate) fn update_stored<T>(
+    path: &Path,
+    read: fn(&Path) -> io::Result<T>,
+    write: fn(&Path, &T) -> io::Result<()>,
+    change: impl FnOnce(&mut T),
+) -> io::Result<T> {
+    let mut content = read(path)?;
+    change(&mut content);
+    write(path, &content)?;
+    Ok(content)
+}
+
 pub(crate) fn load_aliases(path: &Path) -> HashMap<String, String> {
-    load_lines(path)
+    read_aliases(path).unwrap_or_default()
+}
+
+pub(crate) fn read_aliases(path: &Path) -> io::Result<HashMap<String, String>> {
+    Ok(read_lines(path)?
         .into_iter()
         .filter_map(|line| {
             let (alias, target) = line.split_once('=')?;
@@ -71,14 +91,12 @@ pub(crate) fn load_aliases(path: &Path) -> HashMap<String, String> {
             }
             Some((alias, target.trim().to_string()))
         })
-        .collect()
+        .collect())
 }
 
 /// Rewrite aliases.txt from the in-memory map. A whole-file write is what makes
 /// alias edits (replace, remove) durable without leaving duplicate lines behind.
-pub(crate) fn save_aliases(config_dir: &Path, aliases: &HashMap<String, String>) -> io::Result<()> {
-    fs::create_dir_all(config_dir)?;
-    let path = config_dir.join("aliases.txt");
+pub(crate) fn save_aliases(path: &Path, aliases: &HashMap<String, String>) -> io::Result<()> {
     let mut entries: Vec<(&String, &String)> = aliases.iter().collect();
     entries.sort();
     let mut content = String::new();
@@ -88,7 +106,24 @@ pub(crate) fn save_aliases(config_dir: &Path, aliases: &HashMap<String, String>)
 "
         ));
     }
-    write_file_atomic(&path, content.as_bytes(), 0o600)
+    write_file_atomic(path, content.as_bytes(), 0o600)
+}
+
+pub(crate) fn load_pins(path: &Path) -> HashSet<String> {
+    read_pins(path).unwrap_or_default()
+}
+
+pub(crate) fn read_pins(path: &Path) -> io::Result<HashSet<String>> {
+    Ok(read_lines(path)?
+        .into_iter()
+        .map(|line| line.to_lowercase())
+        .collect())
+}
+
+pub(crate) fn save_pins(path: &Path, pins: &HashSet<String>) -> io::Result<()> {
+    let mut lines: Vec<String> = pins.iter().cloned().collect();
+    lines.sort();
+    write_lines(path, &lines)
 }
 
 /// A command, script or extension binary the user can switch off. The name as
@@ -116,7 +151,11 @@ impl EntryKey {
 /// `disabled.txt`: one `["extension","kind","name"]` array per line, so no
 /// character in a name can be mistaken for a separator.
 pub(crate) fn load_disabled(path: &Path) -> HashSet<EntryKey> {
-    load_lines(path)
+    read_disabled(path).unwrap_or_default()
+}
+
+pub(crate) fn read_disabled(path: &Path) -> io::Result<HashSet<EntryKey>> {
+    Ok(read_lines(path)?
         .into_iter()
         .filter_map(|line| {
             let [extension, kind, name] = serde_json::from_str::<[String; 3]>(&line).ok()?;
@@ -126,7 +165,7 @@ pub(crate) fn load_disabled(path: &Path) -> HashSet<EntryKey> {
                 name,
             })
         })
-        .collect()
+        .collect())
 }
 
 pub(crate) fn save_disabled(path: &Path, disabled: &HashSet<EntryKey>) -> io::Result<()> {
@@ -318,16 +357,24 @@ pub(crate) fn toml_value_string(value: &toml::Value) -> Option<String> {
 }
 
 pub(crate) fn load_lines(path: &Path) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
+    read_lines(path).unwrap_or_default()
+}
+
+/// Like [`load_lines`], for a caller about to rewrite the file: only a missing
+/// file is empty, an unreadable one must not be replaced.
+fn read_lines(path: &Path) -> io::Result<Vec<String>> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
 
-    content
+    Ok(content
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 pub(crate) fn write_lines(path: &Path, lines: &[String]) -> io::Result<()> {

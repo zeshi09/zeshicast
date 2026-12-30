@@ -177,7 +177,7 @@ expansion into a shell command. All three contexts are covered:
   `$` and `` ` `` are backslash-escaped.
 
 This protects against user input like `$(...)` or `; reboot` being interpreted
-as extra shell syntax.
+as extra shell syntax by the shell that reads the command.
 <!-- test: command_placeholders_neutralize_shell_injection -->
 <!-- test: command_placeholders_neutralize_apostrophe_injection -->
 <!-- test: command_placeholders_neutralize_shell_injection_inside_double_quotes -->
@@ -223,8 +223,45 @@ assign it first: `v={{clipboard}}; echo "${v:-none}"`. Do not do that for
 arithmetic: bash runs a `$(…)` in what `$(( v ))`, `${a[$v]}`, `test -v "$v"`,
 `printf -v` or `read` is given, however it was quoted, and Zeshicast cannot
 prevent it. Check that the value is a number first.
+
+A placeholder that is itself a variable name for `read`, `declare`, `local`,
+`unset`, `printf -v`, `test -v` or `wait -p` stays literal for the same reason.
+After `let`, or `declare`/`local` with `-i` or `-n`, every later placeholder in
+the template does: use `x=$((x + 1))` instead, or put the value first.
 <!-- test: values_do_not_execute_in_any_shell_construct -->
 <!-- test: values_still_reach_ordinary_shell_constructs -->
+
+### Where the guarantee ends
+
+The value is one word (or part of one) for the shell that runs the command.
+Quoting is used up by that first parse, so whatever parses the word again sees
+the raw value, and `; echo PWNED` runs:
+
+- `sh -c "… {{x}}"`, `bash -c '… {{x}}'`, also behind `xargs` or `find -exec`;
+- `eval … {{x}}`, `trap {{x}} EXIT`;
+- an `awk` program (`awk "BEGIN { print {{x}} }"`);
+- `ssh host cmd {{x}}`: the remote shell parses the line again.
+
+Keep the code fixed and hand the value over as data:
+
+```sh
+sh -c 'printf "%s\n" "$1"' sh {{x}}
+find . -exec sh -c 'cp -- "$1" "$2"' sh {} {{x}} \;
+v={{x}}; eval 'printf "%s\n" "$v"'
+v={{x}}; trap 'printf "%s\n" "$v"' EXIT
+awk -v v={{x}} 'BEGIN { print v }'
+printf '%s\n' {{x}} | ssh host 'cat'
+```
+
+A value can also be read as an option of the program that receives it, which no
+quoting changes: `env {{x}}` with `-S …` and `ssh {{x}}` with `-oProxyCommand=…`
+both run code. Put `--` before the value (`grep -- {{x}} file`,
+`ssh -- {{x}}`), where the program supports it. `env --` is not enough to make a
+value harmless: it is still the program that `env` runs.
+
+`zeshicast --extension-lint` warns (`placeholder-reparsed`) about the common
+forms of the list above. It is a heuristic, not a proof, and it does not check
+for option injection.
 
 The command template itself is still executable shell code. Review the whole
 template before installing a command, especially when it uses `{{clipboard}}` or

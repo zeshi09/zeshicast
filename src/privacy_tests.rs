@@ -246,6 +246,13 @@ fn excluded_paths_leave_the_files_table_and_the_database_bytes() {
 fn a_safe_export_has_no_history_key_or_secrets() {
     let sandbox = Sandbox::new();
     populated(&sandbox);
+    for name in [
+        "clipboard.txt",
+        "recent.txt.migrated",
+        "snippets.txt.migrated",
+    ] {
+        fs::write(sandbox.config().join(name), CLIP_SECRET).unwrap();
+    }
     let archive = sandbox.path("safe.tar.gz");
 
     crate::export_config_with_options(&sandbox.config(), &archive, false, false).unwrap();
@@ -303,6 +310,40 @@ fn a_history_export_carries_the_database_only_sealed() {
     // Without the key the snapshot is useless: it is the key file that opens
     // it, and only a history export puts that file in.
     assert!(members.iter().any(|(name, _)| name.ends_with("db.key")));
+}
+
+/// P2-3: without a key file the archive's history opens only next to this
+/// keyring, and the user is told so.
+#[test]
+fn a_history_export_without_its_key_is_noticed() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.config();
+    assert!(!crate::history_export_lacks_key(&config, false), "no data");
+    populated(&sandbox);
+    assert!(!crate::history_export_lacks_key(&config, false));
+    fs::remove_file(config.join("db.key")).unwrap();
+    assert!(crate::history_export_lacks_key(&config, false));
+}
+
+/// P2-2: what the user typed is private too, and is not in `usage`.
+#[test]
+fn typed_text_is_not_in_the_usage_history() {
+    for category in ["Shell", "AI", "Translate", "Web search"] {
+        let sandbox = Sandbox::new();
+        let config = sandbox.config();
+        let mut app = test_app(config.clone(), HashMap::new());
+        let action = Action::new(
+            category,
+            CLIP_SECRET,
+            ActionKind::Copy(CLIP_SECRET.into()),
+            0,
+        );
+        app.record_recent(&action).unwrap();
+        let recent = storage::usage_recent(&config, 10);
+        assert_eq!(recent.len(), 1, "{category}");
+        let secret = CLIP_SECRET.to_lowercase();
+        assert!(!recent[0].to_lowercase().contains(&secret), "{category}");
+    }
 }
 
 /// The same holds when secrets are included: they relax the preference

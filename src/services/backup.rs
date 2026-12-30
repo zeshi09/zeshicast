@@ -125,6 +125,42 @@ const HISTORY_FILES: [&str; 5] = [
     KEY_FILE,
 ];
 
+/// Plaintext history from before SQLite, kept under its own name until it is
+/// imported and as `<name>.migrated` after that (P2-1).
+const LEGACY_HISTORY_FILES: [&str; 4] = [
+    "clipboard.txt",
+    "recent.txt",
+    "frequencies.txt",
+    "snippets.txt",
+];
+
+fn is_legacy_history(name: &str) -> bool {
+    LEGACY_HISTORY_FILES.contains(&name.strip_suffix(".migrated").unwrap_or(name))
+}
+
+/// Whether a history export made with these options holds encrypted history
+/// but not the key that opens it, so it restores only next to this keyring.
+pub fn history_export_lacks_key(config_dir: &Path, include_secrets: bool) -> bool {
+    let database = config_dir.join("zeshicast.db");
+    if config_dir.join(KEY_FILE).exists() || !database.exists() {
+        return false;
+    }
+    let encrypted = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .and_then(|connection| {
+        connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'key_check')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    })
+    // No `meta` table: a database from before encryption.
+    .unwrap_or(false);
+    encrypted && !(include_secrets && export_key(config_dir).is_some())
+}
+
 /// A key kept in the keyring is written into the archive as the key file,
 /// so the history restores on a machine without that keyring. Only an
 /// explicit `--include-secrets` pulls the keyring key into the archive.
@@ -223,7 +259,7 @@ fn copy_config_file(
         // database (R1.9).
         return Ok(());
     }
-    if !include_history && HISTORY_FILES.contains(&name) {
+    if !include_history && (HISTORY_FILES.contains(&name) || (at_root && is_legacy_history(name))) {
         return Ok(());
     }
     if !include_secrets && is_stray_toml_copy(name) {
@@ -537,7 +573,11 @@ fn restore_local_history(old: &Path, imported: &Path) {
     if imported.join("zeshicast.db").exists() {
         return;
     }
-    for name in HISTORY_FILES {
+    let migrated = LEGACY_HISTORY_FILES.map(|name| format!("{name}.migrated"));
+    let legacy = LEGACY_HISTORY_FILES
+        .into_iter()
+        .chain(migrated.iter().map(String::as_str));
+    for name in HISTORY_FILES.into_iter().chain(legacy) {
         let source = old.join(name);
         if !source.exists() {
             continue;

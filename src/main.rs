@@ -45,7 +45,23 @@ fn run_cli(command: CliCommand) -> i32 {
                 include_secrets,
                 include_history,
             ) {
-                Ok(()) => println!("exported to {}", dest.display()),
+                Ok(()) => {
+                    println!("exported to {}", dest.display());
+                    if include_history
+                        && zeshicast::history_export_lacks_key(&config_dir, include_secrets)
+                    {
+                        eprintln!(
+                            "warning: the archive has the encrypted clipboard history and snippets, \
+                             but not their key, so they cannot be read on another machine. {}",
+                            if include_secrets {
+                                "The key could not be read: unlock the keyring and export again \
+                                 with a build that supports it"
+                            } else {
+                                "Add --include-secrets to take the key from the keyring"
+                            }
+                        );
+                    }
+                }
                 Err(err) => {
                     eprintln!("export failed: {err}");
                     return 1;
@@ -81,7 +97,11 @@ fn run_cli(command: CliCommand) -> i32 {
             let home = env::var("HOME").map(PathBuf::from).unwrap_or_default();
             let config_dir = home.join(".config/zeshicast");
             match zeshicast::import_config(&src, &config_dir) {
-                Ok(()) => println!("imported from {}", src.display()),
+                Ok(()) => println!(
+                    "imported from {}; restart the daemon to load it \
+                     (systemctl --user restart zeshicast)",
+                    src.display()
+                ),
                 Err(err) => {
                     eprintln!("import failed: {err}");
                     return 1;

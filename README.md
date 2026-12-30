@@ -656,15 +656,19 @@ Commands with missing required arguments are shown as disabled warning actions
 until the input is complete. Shell and JSON producer commands run through
 `sh -c`; argv commands run as `program` plus `args` directly.
 
-> **Placeholders are safe in any quoting context.** Substituted values
-> (`{{query}}`, `{{clipboard}}`, `{{arg:*}}`, `{{pref:*}}`, …) are escaped for
-> the context they land in before reaching `sh -c`, so untrusted input cannot
-> inject commands. `--env {{arg:env}}`, `--env "{{arg:env}}"` and
-> `'prefix {{arg:env}}'` are equally safe; prefer the unquoted form for
-> readability. A placeholder inside a here-document body is escaped for that
-> body too. Where no escaping is safe (a value containing a line equal to the
-> delimiter, arithmetic, `"${name:-…}"`), the placeholder stays as text. See
-> [docs/security.md](docs/security.md#placeholder-handling) for the exact rules.
+> **Placeholders are quoted for the shell that reads the command, and only that
+> one.** Substituted values (`{{query}}`, `{{clipboard}}`, `{{arg:*}}`,
+> `{{pref:*}}`, …) are escaped for the context they land in before reaching
+> `sh -c`: `--env {{arg:env}}`, `--env "{{arg:env}}"` and `'prefix {{arg:env}}'`
+> are equally safe; prefer the unquoted form for readability. The guarantee ends
+> where text is parsed again (`sh -c "…{{query}}"`, `eval`, `ssh host cmd
+> {{query}}`, an `awk` program): there the value runs as code. Pass it as an
+> argument instead (`sh -c 'cmd -- "$1"' sh {{query}}`), and put `--` before a
+> value that could start with `-`. A placeholder inside a here-document body is
+> escaped for that body too. Where no escaping is safe (a value containing a line
+> equal to the delimiter, arithmetic, `"${name:-…}"`), the placeholder stays as
+> text. See [docs/security.md](docs/security.md#placeholder-handling) for the
+> exact rules.
 
 `[env]` values are expanded with the same placeholders as `command` and injected
 only into that command process.

@@ -9,6 +9,38 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Changed
+
+- `--export --include-history` warns when the archive has no key for the
+  encrypted history and snippets (the key is in the keyring and
+  `--include-secrets` was not given).
+- `--extension-lint` warns when a placeholder lands in text that is parsed a
+  second time (`sh -c`, `eval`, `ssh`, `awk`, …), and the docs explain where
+  placeholder quoting stops protecting you.
+- The database schema is 11: an older zeshicast refuses to open the database
+  after this version has run.
+
+### Fixed
+
+- A clipboard or typed value could run as shell code from more command
+  templates: `for((…))` and `if((…))` without a space, `#` in a `[[ … ]]` or
+  extglob pattern, `[ -v … ]`, `printf -v`, `read`, `declare`, and `let` after
+  an assignment or `command`. The placeholder is left as text there.
+- Shell commands, AI questions and texts to translate or search the web for are
+  no longer kept in the usage history in plaintext; old rows are deleted.
+- The export without history leaves out the plaintext files from before SQLite
+  (`clipboard.txt`, `*.migrated`).
+- A build without keyring support (the binary on the releases page) says that it
+  cannot read the key, instead of calling it lost and suggesting
+  `--reset-encrypted-data`.
+- The running daemon no longer overwrites preferences, aliases, pins or
+  switched-off extensions that were imported or edited by hand: it applies only
+  your change on top of the file on disk.
+- `preferences.toml` repaired by hand can be written again without restarting
+  the daemon, and `--import` says that the daemon needs a restart.
+- Running the test suite with the GUI features no longer resizes the focused
+  window or pauses the music of whoever runs it.
+
 ## [0.7.2] — 2026-12-24
 
 ### Changed

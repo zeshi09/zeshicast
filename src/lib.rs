@@ -41,7 +41,7 @@ pub fn flush_pending_storage(wait: std::time::Duration) -> bool {
     services::storage::flush_all(wait)
 }
 pub use config::{load_global_preferences, resolve_include_history, resolve_include_secrets};
-pub use services::backup::{export_config_with_options, import_config};
+pub use services::backup::{export_config_with_options, history_export_lacks_key, import_config};
 
 #[cfg(test)]
 mod tests {

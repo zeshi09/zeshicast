@@ -556,6 +556,51 @@ fn migrate_7_to_8_drops_legacy_private_usage_rows() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// P2-2: typed text from schema 10 is dropped, with no trace in the files.
+#[test]
+fn migrate_10_to_11_drops_typed_text() {
+    let dir = test_dir("migrate-10-11");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let conn = open(&dir).unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage (identity, last_used, count) VALUES
+                ('shell:curl -H topsecret', 1, 1),
+                ('ai:ask ai: topsecret', 2, 1),
+                ('translate:translate: topsecret', 3, 1),
+                ('web search:search web for \"topsecret\"', 4, 1),
+                ('app:firefox', 5, 1);
+             PRAGMA user_version = 10;",
+        )
+        .unwrap();
+    }
+    let conn = open(&dir).unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT identity FROM usage")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(rows, vec!["app:firefox".to_string()]);
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(!bytes.windows(9).any(|window| window == b"topsecret"));
+    }
+    drop(conn);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// P2-11: the import of `recent.txt` leaves private identities out.
+#[test]
+fn migrate_usage_skips_private_identities() {
+    let dir = test_dir("migrate-usage-private");
+    let recent = ["Clipboard:secret".to_string(), "App:Firefox".to_string()];
+    migrate_usage(&dir, &recent, &HashMap::new()).unwrap();
+    assert_eq!(usage_recent(&dir, 10), vec!["App:Firefox".to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// R1.7: `usage` is capped (LRU) so it cannot grow without bound.
 #[test]
 fn usage_record_drops_the_oldest_rows_beyond_the_cap() {

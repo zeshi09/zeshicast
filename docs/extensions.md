@@ -107,9 +107,15 @@ keys the command declares under `[preferences]` (the user overrides them in
 `preferences.toml`).
 
 Placeholders (`{{query}}`, `{{arg:name}}`, `{{clipboard}}`, …) are escaped for
-the context they land in, so a typed value cannot inject shell syntax. In
-`argv` mode each placeholder becomes part of one argument and no shell is
-involved. Prefer `argv` unless you need pipes or redirects.
+the context they land in, so a typed value cannot inject syntax into the shell
+that reads the command. In `argv` mode each placeholder becomes part of one
+argument and no shell is involved. Prefer `argv` unless you need pipes or
+redirects.
+
+Neither mode protects a value that is parsed again (`sh -c`, `eval`, `ssh`, an
+`awk` program) or read as an option. Write `sh -c 'cmd -- "$1"' sh {{query}}`,
+never `sh -c "cmd {{query}}"`; see
+[where the guarantee ends](security.md#where-the-guarantee-ends).
 
 A `json`-mode command prints results on stdout. Each result's `action` is
 gated like everything else: `open_url` needs `network`/`open_url`, a

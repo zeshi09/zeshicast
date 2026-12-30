@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, param
 
 use super::crypto::Cipher;
 
-const CURRENT_SCHEMA_VERSION: i64 = 10;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 const DB_FILE: &str = "zeshicast.db";
 
@@ -138,6 +138,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 migrate_9_to_10(&transaction)?;
                 version = 10;
             }
+            10 => {
+                migrate_10_to_11(&transaction)?;
+                version = 11;
+            }
             _ => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "no migration path from schema version {version}"
@@ -146,7 +150,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
     }
     transaction.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-    transaction.commit()
+    transaction.commit()?;
+    // Rows a migration deleted as private are zeroed in the file; drop them
+    // from the WAL too. Busy (another process reads) only delays that.
+    if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+        log::warn!("could not truncate the WAL after a migration: {error}");
+    }
+    Ok(())
 }
 fn schema_version(conn: &Connection) -> Result<i64> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -282,6 +292,28 @@ fn migrate_9_to_10(conn: &Connection) -> Result<()> {
         params![FILES_COMPLETE_KEY],
     )?;
     Ok(())
+}
+
+/// P2-2: what the user typed (shell commands, questions, texts to translate or
+/// search for) was kept in `usage` in plaintext. New rows are keyed HMACs.
+fn migrate_10_to_11(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM usage WHERE lower(identity) LIKE 'shell:%'
+            OR lower(identity) LIKE 'ai:%'
+            OR lower(identity) LIKE 'translate:%'
+            OR lower(identity) LIKE 'web search:%'",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Whether a `category:title` identity from an old version holds private text.
+fn is_private_legacy_identity(identity: &str) -> bool {
+    identity.split_once(':').is_some_and(|(category, _)| {
+        super::crypto::PRIVATE_USAGE_CATEGORIES
+            .iter()
+            .any(|private| private.eq_ignore_ascii_case(category))
+    })
 }
 
 fn meta_get(conn: &Connection, key: &str) -> Option<Vec<u8>> {
@@ -1812,6 +1844,9 @@ pub fn migrate_usage(
         let conn = store.connection()?;
         let base = now();
         for (i, identity) in recent.iter().enumerate() {
+            if is_private_legacy_identity(identity) {
+                continue;
+            }
             let last_used = base - i as i64;
             let count = frequencies.get(identity).copied().unwrap_or(1);
             conn.execute(
