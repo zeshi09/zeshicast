@@ -428,7 +428,8 @@ struct WifiProfile {
     ssid: String,
     /// Last successful activation, seconds since the epoch.
     timestamp: u64,
-    /// Its secret is a passphrase the password panel can replace.
+    /// Its secret is a passphrase that NetworkManager keeps itself, so the
+    /// password panel can replace it. False for one a secret agent holds.
     takes_password: bool,
 }
 
@@ -443,6 +444,7 @@ fn preferred_profile(profiles: Vec<WifiProfile>, ssid: &str) -> Option<WifiProfi
 // NMActiveConnectionState, NMDeviceStateReason and
 // NMActiveConnectionStateReason, from the NetworkManager D-Bus API reference.
 const STATE_ACTIVATED: u32 = 2;
+const DEVICE_STATE_NEED_AUTH: u32 = 60;
 const STATE_DEACTIVATED: u32 = 4;
 const DEVICE_REASON_NO_SECRETS: u32 = 7;
 const ACTIVE_REASON_NO_SECRETS: u32 = 9;
@@ -487,9 +489,28 @@ fn password_rejected(device_reasons: &[u32], active_reasons: &[u32]) -> bool {
             .any(|r| matches!(*r, ACTIVE_REASON_NO_SECRETS | ACTIVE_REASON_LOGIN_FAILED))
 }
 
+/// What a failed attempt is reported as. Still waiting for a secret when the
+/// time ran out counts as a rejected password: with a secret agent running,
+/// NetworkManager asks it instead of failing with a reason.
+fn attempt_error(
+    outcome: Activation,
+    takes_password: bool,
+    rejected: bool,
+    awaiting_secrets: bool,
+) -> WifiConnectError {
+    let timed_out = outcome == Activation::TimedOut;
+    if takes_password && (rejected || (timed_out && awaiting_secrets)) {
+        WifiConnectError::Password
+    } else if timed_out {
+        WifiConnectError::Failed("timed out waiting for the connection".to_string())
+    } else {
+        WifiConnectError::Failed("NetworkManager could not activate the connection".to_string())
+    }
+}
+
 /// R3.4: connects to `ssid` and returns once NetworkManager says whether it
-/// worked, so call it off the main thread. With a password it creates a
-/// profile, without one it activates the saved profile or joins an open
+/// worked, so call it off the main thread. With a password it replaces the one
+/// in the saved profile, or creates a profile if there is none; without one it activates the saved profile or joins an open
 /// network. The password goes over D-Bus only, never argv, a file or the log.
 pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<(), WifiConnectError> {
     // Tests must not touch the machine's network.
@@ -591,8 +612,9 @@ mod nm_dbus {
     use glib::variant::{ObjectPath, ToVariant};
 
     use super::{
-        Activation, ActiveState, VpnConnectionSnapshot, WifiConnectError, WifiNetworkSnapshot,
-        WifiProfile, activation, parse_security_flags, password_rejected, preferred_profile,
+        Activation, ActiveState, DEVICE_STATE_NEED_AUTH, VpnConnectionSnapshot, WifiConnectError,
+        WifiNetworkSnapshot, WifiProfile, activation, attempt_error, parse_security_flags,
+        password_rejected, preferred_profile,
     };
     use crate::services::variant::{children, property_from_reply, unboxed};
 
@@ -813,6 +835,70 @@ mod nm_dbus {
         }
     }
 
+    /// The `a{sa{sv}}` of a profile's settings or secrets.
+    pub(super) type Settings = HashMap<String, HashMap<String, glib::Variant>>;
+
+    const SECURITY_SETTING: &str = "802-11-wireless-security";
+
+    /// The profile as it is (with the secrets `GetSettings` leaves out, so
+    /// writing it back loses none) and the same with the new passphrase.
+    pub(super) fn with_password(
+        mut settings: Settings,
+        secrets: Settings,
+        password: &str,
+    ) -> (Settings, Settings) {
+        for (name, values) in secrets {
+            settings.entry(name).or_default().extend(values);
+        }
+        let mut changed = settings.clone();
+        changed
+            .entry(SECURITY_SETTING.to_string())
+            .or_default()
+            .insert("psk".to_string(), password.to_variant());
+        (settings, changed)
+    }
+
+    /// Puts `password` into the saved profile, in memory only until
+    /// NetworkManager has connected with it. Returns what to restore.
+    fn replace_password(
+        conn: &gio::DBusConnection,
+        path: &str,
+        password: &str,
+    ) -> Result<Settings, String> {
+        let read = |method: &str, params: Option<&glib::Variant>| {
+            call(conn, path, SETTINGS_CONN_IFACE, method, params, 5000)
+                .map_err(|error| format!("could not read the saved network: {}", error.message()))?
+                .try_child_value(0)
+                .and_then(|value| value.get::<Settings>())
+                .ok_or_else(|| "could not read the saved network".to_string())
+        };
+        let settings = read("GetSettings", None)?;
+        // Also the proof that the old passphrase can be put back.
+        let secrets = read("GetSecrets", Some(&(SECURITY_SETTING,).to_variant()))?;
+        let (original, changed) = with_password(settings, secrets, password);
+        write_unsaved(conn, path, &changed)
+            .map_err(|error| format!("could not change the saved password: {error}"))?;
+        Ok(original)
+    }
+
+    fn write_unsaved(
+        conn: &gio::DBusConnection,
+        path: &str,
+        settings: &Settings,
+    ) -> Result<(), String> {
+        let params = (settings,).to_variant();
+        call(
+            conn,
+            path,
+            SETTINGS_CONN_IFACE,
+            "UpdateUnsaved",
+            Some(&params),
+            5000,
+        )
+        .map(|_| ())
+        .map_err(|error| error.message().to_string())
+    }
+
     fn active_state(conn: &gio::DBusConnection, path: &str) -> ActiveState {
         let params = (ACTIVE_CONN_IFACE, "State").to_variant();
         match call(conn, path, PROPS_IFACE, "Get", Some(&params), 1000) {
@@ -846,14 +932,14 @@ mod nm_dbus {
     ) -> Result<(), WifiConnectError> {
         let failed = |reason: &str| WifiConnectError::Failed(reason.to_string());
         let conn = system_bus().ok_or_else(|| failed("NetworkManager is not reachable"))?;
-        let device = wifi_device_path(&conn).ok_or_else(|| failed("No Wi-Fi device found"))?;
-        let saved = match password {
-            Some(_) => None,
-            None => preferred_profile(
-                read_wifi_profiles().ok_or_else(|| failed("Could not read saved networks"))?,
-                ssid,
-            ),
-        };
+        let device_path = wifi_device_path(&conn).ok_or_else(|| failed("No Wi-Fi device found"))?;
+        let mut profiles =
+            read_wifi_profiles().ok_or_else(|| failed("Could not read saved networks"))?;
+        // A typed password only belongs in a profile that keeps one.
+        if password.is_some() {
+            profiles.retain(|profile| profile.takes_password);
+        }
+        let saved = preferred_profile(profiles, ssid);
 
         // Subscribed before the call, so no reason is missed. The reasons are
         // only carried by the signals.
@@ -863,7 +949,7 @@ mod nm_dbus {
             Some(NM_DEST),
             Some(DEVICE_IFACE),
             Some("StateChanged"),
-            Some(&device),
+            Some(&device_path),
             None,
             gio::DBusSignalFlags::NONE,
             move |signal| {
@@ -890,12 +976,21 @@ mod nm_dbus {
             },
         );
 
-        let device = object_path(&device).map_err(|e| failed(&e))?;
+        let device = object_path(&device_path).map_err(|e| failed(&e))?;
         let specific = object_path("/").map_err(|e| failed(&e))?;
         // Set when this attempt adds a profile, which it then owns.
         let created = saved
             .is_none()
             .then(|| glib::uuid_string_random().to_string());
+        // Set when it changes a saved one, with what was there before.
+        let replaced = match (&saved, password) {
+            (Some(profile), Some(password)) => {
+                let original = replace_password(&conn, &profile.path, password)
+                    .map_err(WifiConnectError::Failed)?;
+                Some((profile.path.clone(), original))
+            }
+            _ => None,
+        };
         let reply = match (&saved, &created) {
             (Some(profile), _) => {
                 let profile = object_path(&profile.path).map_err(|e| failed(&e))?;
@@ -928,6 +1023,11 @@ mod nm_dbus {
             if let Some(uuid) = &created {
                 delete_own_profile(&conn, uuid);
             }
+            if let Some((path, original)) = &replaced
+                && let Err(error) = write_unsaved(&conn, path, original)
+            {
+                log::warn!("could not restore the saved Wi-Fi profile: {error}");
+            }
         };
         let active = match reply {
             Ok(Some(active)) => active,
@@ -950,7 +1050,24 @@ mod nm_dbus {
             }
         };
         if outcome == Activation::Connected {
+            if let Some((path, _)) = &replaced
+                && let Err(error) = call(&conn, path, SETTINGS_CONN_IFACE, "Save", None, 5000)
+            {
+                log::warn!("connected, but the new Wi-Fi password was not saved: {error}");
+            }
             return Ok(());
+        }
+        // Give up for real: the network must not connect after the failure
+        // was reported.
+        let mut awaiting_secrets = false;
+        if outcome == Activation::TimedOut {
+            let device_prop = |name| get_prop(&conn, NM_DEST, &device_path, DEVICE_IFACE, name);
+            awaiting_secrets = device_prop("State").and_then(|v| v.get::<u32>())
+                == Some(DEVICE_STATE_NEED_AUTH)
+                && device_prop("ActiveConnection").is_some_and(|v| v.str() == Some(&active));
+            deactivate(&conn, &active).unwrap_or_else(|error| {
+                log::warn!("could not cancel the Wi-Fi connection attempt: {error}");
+            });
         }
         // The reason may trail the state that ended the wait.
         std::thread::sleep(Duration::from_millis(250));
@@ -963,14 +1080,26 @@ mod nm_dbus {
             .filter(|(path, _)| *path == active)
             .map(|(_, reason)| *reason)
             .collect();
-        let had_password = password.is_some() || saved.is_some_and(|p| p.takes_password);
-        if had_password && password_rejected(&device_reasons.borrow(), &active_reasons) {
-            Err(WifiConnectError::Password)
-        } else if outcome == Activation::TimedOut {
-            Err(failed("timed out waiting for the connection"))
-        } else {
-            Err(failed("NetworkManager could not activate the connection"))
-        }
+        Err(attempt_error(
+            outcome,
+            password.is_some() || saved.is_some_and(|p| p.takes_password),
+            password_rejected(&device_reasons.borrow(), &active_reasons),
+            awaiting_secrets,
+        ))
+    }
+
+    fn deactivate(conn: &gio::DBusConnection, active: &str) -> Result<(), String> {
+        let params = (object_path(active)?,).to_variant();
+        call(
+            conn,
+            NM_PATH,
+            NM_IFACE,
+            "DeactivateConnection",
+            Some(&params),
+            10_000,
+        )
+        .map(|_| ())
+        .map_err(|error| error.message().to_string())
     }
 
     pub fn disconnect_wifi(ssid: &str) -> Result<(), String> {
@@ -990,17 +1119,7 @@ mod nm_dbus {
             let active = get_prop(&conn, NM_DEST, device, DEVICE_IFACE, "ActiveConnection")
                 .and_then(|v| v.str().map(str::to_string))
                 .ok_or_else(|| "There is no active connection".to_string())?;
-            let params = (object_path(&active)?,).to_variant();
-            return call(
-                &conn,
-                NM_PATH,
-                NM_IFACE,
-                "DeactivateConnection",
-                Some(&params),
-                10_000,
-            )
-            .map(|_| ())
-            .map_err(|error| error.message().to_string());
+            return deactivate(&conn, &active);
         }
         Err("Not connected to this network".to_string())
     }
@@ -1017,8 +1136,7 @@ mod nm_dbus {
     const SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 
     /// R3.4: the Wi-Fi profiles, from `Settings.ListConnections` and each
-    /// one's `GetSettings`, which never includes secrets (those need
-    /// `GetSecrets`, which is not called).
+    /// one's `GetSettings`, which never includes secrets.
     pub(super) fn read_wifi_profiles() -> Option<Vec<WifiProfile>> {
         let conn = system_bus()?;
         let reply = call(
@@ -1075,9 +1193,17 @@ mod nm_dbus {
         let ssid = dict_get(&wireless, "ssid")
             .map(|ssid| ssid_text(&ssid))
             .filter(|ssid| !ssid.is_empty())?;
-        let takes_password = settings_section(settings, "802-11-wireless-security")
-            .and_then(|security| dict_get(&security, "key-mgmt"))
-            .is_some_and(|kind| matches!(kind.str(), Some("wpa-psk" | "sae")));
+        // NMSettingSecretFlags 0: NetworkManager stores it. 802.1x secrets
+        // are not read back, so such a profile is never rewritten.
+        let takes_password = settings_section(settings, "802-1x").is_none()
+            && settings_section(settings, SECURITY_SETTING).is_some_and(|security| {
+                dict_get(&security, "key-mgmt")
+                    .is_some_and(|kind| matches!(kind.str(), Some("wpa-psk" | "sae")))
+                    && dict_get(&security, "psk-flags")
+                        .and_then(|flags| flags.get::<u32>())
+                        .unwrap_or(0)
+                        == 0
+            });
         Some(WifiProfile {
             path: path.to_string(),
             ssid,
@@ -1347,6 +1473,51 @@ mod tests {
         // 9 is SUPPLICANT_CONFIG_FAILED on a device, 7 a VPN timeout on a
         // connection.
         assert!(!password_rejected(&[0, 8, 9, 11], &[3, 7]));
+    }
+
+    #[test]
+    fn still_waiting_for_a_secret_at_the_timeout_is_a_rejected_password() {
+        use Activation::{Failed, TimedOut};
+        let password = WifiConnectError::Password;
+        assert_eq!(attempt_error(TimedOut, true, false, true), password);
+        assert_eq!(attempt_error(Failed, true, true, false), password);
+        for (outcome, takes, rejected, waiting) in [
+            (TimedOut, true, false, false),
+            (TimedOut, false, false, true),
+            (Failed, true, false, true),
+            (Failed, false, true, false),
+        ] {
+            assert_ne!(attempt_error(outcome, takes, rejected, waiting), password);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn a_new_password_changes_only_the_password() {
+        use glib::prelude::ToVariant;
+        let section = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_variant()))
+                .collect::<HashMap<_, _>>()
+        };
+        let security = "802-11-wireless-security".to_string();
+        let settings = nm_dbus::Settings::from([
+            ("connection".to_string(), section(&[("id", "Home")])),
+            (security.clone(), section(&[("key-mgmt", "wpa-psk")])),
+        ]);
+        let secrets = nm_dbus::Settings::from([(
+            security.clone(),
+            section(&[("psk", "old"), ("leap-password", "kept")]),
+        )]);
+        let (original, changed) = nm_dbus::with_password(settings, secrets, "new");
+        assert_eq!(original[&security]["psk"], "old".to_variant());
+        assert_eq!(changed[&security]["psk"], "new".to_variant());
+        for profile in [&original, &changed] {
+            assert_eq!(profile[&security]["key-mgmt"], "wpa-psk".to_variant());
+            assert_eq!(profile[&security]["leap-password"], "kept".to_variant());
+            assert_eq!(profile["connection"]["id"], "Home".to_variant());
+        }
     }
 
     #[test]
