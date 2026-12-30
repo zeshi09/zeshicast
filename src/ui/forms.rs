@@ -73,8 +73,9 @@ where
     let on_submit: Rc<dyn Fn(Action, HashMap<String, String>)> = Rc::new(on_submit);
     let form_fields = form.fields.clone();
 
+    let close = super::widgets::panel_closer(&panel);
     let submit: Rc<dyn Fn()> = {
-        let panel = panel.clone();
+        let close = close.clone();
         let action = action.clone();
         let field_widgets = field_widgets.clone();
         let form_fields = form_fields.clone();
@@ -87,7 +88,7 @@ where
                 return;
             }
             on_submit(action.clone(), values);
-            panel.close();
+            close();
         })
     };
 
@@ -96,24 +97,26 @@ where
         submit_btn.connect_clicked(move |_| submit());
     }
     {
-        let panel = panel.clone();
-        cancel_btn.connect_clicked(move |_| panel.close());
+        let close = close.clone();
+        cancel_btn.connect_clicked(move |_| close());
     }
 
     {
-        let panel_keys = panel.clone();
+        let panel_keys = panel.downgrade();
         let submit = Rc::clone(&submit);
         let key_controller = EventControllerKey::new();
         key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_controller.connect_key_pressed(move |_, key, _, _| match key {
             gdk::Key::Escape => {
-                panel_keys.close();
+                close();
                 glib::Propagation::Stop
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 // A focused toggle or drop-down should get Return itself, not
                 // submit the form out from under the user (R2.2).
-                if let Some(focused) = gtk::prelude::RootExt::focus(&panel_keys)
+                if let Some(focused) = panel_keys
+                    .upgrade()
+                    .and_then(|panel| gtk::prelude::RootExt::focus(&panel))
                     && (focused.is::<DropDown>()
                         || focused.is::<CheckButton>()
                         || focused.is::<Button>())

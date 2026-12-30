@@ -227,19 +227,7 @@ pub fn show_extension_detail_panel(parent: &gtk::ApplicationWindow, detail: &Ext
     root.append(&super::scrollable_list(&list));
     panel.set_child(Some(&root));
 
-    let key_controller = gtk::EventControllerKey::new();
-    {
-        let panel = panel.clone();
-        key_controller.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                panel.close();
-                gtk::glib::Propagation::Stop
-            } else {
-                gtk::glib::Propagation::Proceed
-            }
-        });
-    }
-    panel.add_controller(key_controller);
+    crate::ui::widgets::close_on_escape(&panel);
     panel.present();
 }
 

@@ -41,6 +41,32 @@ pub fn action_panel(
     Some(panel)
 }
 
+/// Closes `panel` from a handler of one of its own widgets. The handle is
+/// weak: a strong one is a cycle that keeps every closed panel in memory. GTK
+/// itself holds an open window, so the panel does not go early.
+pub fn panel_closer(panel: &ApplicationWindow) -> impl Fn() + Clone + 'static {
+    let panel = panel.downgrade();
+    move || {
+        if let Some(panel) = panel.upgrade() {
+            panel.close();
+        }
+    }
+}
+
+pub fn close_on_escape(panel: &ApplicationWindow) {
+    let close = panel_closer(panel);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            close();
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    panel.add_controller(keys);
+}
+
 pub fn panel_root(spacing: i32, margin: i32) -> GtkBox {
     let root = GtkBox::new(Orientation::Vertical, spacing);
     root.set_margin_top(margin);
@@ -876,5 +902,179 @@ mod page_tests {
             5,
             "a zero page still moves one row"
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use gtk::prelude::*;
+
+    fn tree(widget: &gtk::Widget, into: &mut Vec<gtk::Widget>) {
+        into.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            tree(&current, into);
+            child = current.next_sibling();
+        }
+    }
+
+    /// Runs the main loop long enough for windows to map and go.
+    fn drain() {
+        let main_loop = gtk::glib::MainLoop::new(None, false);
+        let quit = main_loop.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+            quit.quit();
+        });
+        main_loop.run();
+    }
+
+    /// Whether a panel's own key handlers leave Return to the focused widget.
+    fn return_is_left_alone(panel: &gtk::Window) -> bool {
+        let controllers = panel.observe_controllers();
+        (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i))
+            .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+            .all(|keys| {
+                !keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[
+                        &gtk::glib::translate::IntoGlib::into_glib(gtk::gdk::Key::Return),
+                        &0u32,
+                        &gtk::gdk::ModifierType::empty(),
+                    ],
+                )
+            })
+    }
+
+    /// Opens a panel, closes it by its Cancel button (or `close`) and checks
+    /// that nothing of it is left.
+    fn assert_freed(name: &str, open: impl FnOnce()) {
+        let panels = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .filter(|w| w.transient_for().is_some())
+                .collect::<Vec<_>>()
+        };
+        open();
+        drain();
+        let panel = panels().pop().unwrap_or_else(|| panic!("{name}: no panel"));
+        assert!(panel.is_visible(), "{name}: closed early");
+        let mut widgets = Vec::new();
+        tree(panel.upcast_ref(), &mut widgets);
+        let cancel = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Button>())
+            .find(|b| b.label().as_deref() == Some("Cancel"))
+            .cloned();
+        if name == "password" {
+            let cancel = cancel.as_ref().expect("Cancel");
+            cancel.grab_focus();
+            assert!(return_is_left_alone(&panel), "Return was taken from Cancel");
+            assert!(panel.is_visible(), "Return on Cancel submitted");
+        }
+        let weak: Vec<_> = widgets.iter().map(|w| w.downgrade()).collect();
+        match &cancel {
+            Some(cancel) => cancel.emit_clicked(),
+            None => panel.close(),
+        }
+        drop((cancel, widgets, panel));
+        drain();
+        assert!(panels().is_empty(), "{name}: still open");
+        let alive: Vec<_> = weak
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .map(|w| w.type_().name().to_string())
+            .collect();
+        assert!(alive.is_empty(), "{name}: leaked {alive:?}");
+    }
+
+    /// Needs a display, so run it in a nested headless compositor with a
+    /// temporary HOME: `cargo test --features gui -- --ignored closed_panels`.
+    #[test]
+    #[ignore = "needs a display"]
+    fn closed_panels_are_freed() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::action::{Action, ActionForm, ActionFormCommand, ActionFormField, ActionKind};
+
+        gtk::init().expect("a display");
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).expect("register");
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        parent.present();
+
+        assert_freed("confirmation", || {
+            crate::ui::show_confirmation_panel(&parent, "Sure?", "Really", "Do it", || {});
+        });
+        assert_freed("password", || {
+            crate::ui::show_wifi_password_panel(&parent, "Cafe", |_| {});
+        });
+        assert_freed("snippet", || {
+            let dir = tempfile::tempdir().expect("dir");
+            let app = crate::app::tests::test_app(dir.path().into(), Default::default());
+            crate::ui::panels::show_snippet_editor_panel(
+                &parent,
+                &Rc::new(RefCell::new(app)),
+                None,
+                "",
+                "",
+                "",
+                || {},
+            );
+        });
+        assert_freed("alias", || {
+            let dir = tempfile::tempdir().expect("dir");
+            let app = crate::app::tests::test_app(dir.path().into(), Default::default());
+            crate::ui::panels::show_alias_panel(
+                &parent,
+                &Rc::new(RefCell::new(app)),
+                &Action::new("Command", "x", ActionKind::None, 0),
+            );
+        });
+        assert_freed("form", || {
+            let field = |name: &str, kind| ActionFormField {
+                name: name.to_string(),
+                kind,
+                required: false,
+                default: String::new(),
+                options: vec!["a".to_string()],
+                current_value: String::new(),
+                percent_encoded: false,
+            };
+            use crate::action::CommandArgumentKind as Kind;
+            let form = ActionForm {
+                name: "Form".to_string(),
+                fields: vec![
+                    field("text", Kind::Text),
+                    field("flag", Kind::Bool),
+                    field("choice", Kind::Enum),
+                ],
+                command: ActionFormCommand::Shell("true".to_string()),
+                env: Default::default(),
+                preferences: Default::default(),
+                current_args: Default::default(),
+                partial_query: String::new(),
+                capabilities: Default::default(),
+                risk: crate::action::ActionRisk::Shell,
+            };
+            let action = Action::new("Command", "x", ActionKind::Form(form), 0);
+            crate::ui::forms::show_form_panel(&parent, action, |_, _| {});
+        });
+        assert_freed("extension", || {
+            crate::ui::show_extension_detail_panel(
+                &parent,
+                &crate::app::ExtensionDetail {
+                    id: "x".to_string(),
+                    name: "X".to_string(),
+                    version: "1".to_string(),
+                    manifest: Vec::new(),
+                    items: Vec::new(),
+                },
+            );
+        });
     }
 }

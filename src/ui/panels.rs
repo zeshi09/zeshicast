@@ -96,43 +96,38 @@ fn show_confirmation_panel_inner<F, C>(
     root.append(&buttons);
     panel.set_child(Some(&root));
 
-    let on_confirm: Rc<dyn Fn()> = Rc::new(on_confirm);
+    let close = super::widgets::panel_closer(&panel);
     {
-        let panel = panel.clone();
-        cancel.connect_clicked(move |_| panel.close());
+        let close = close.clone();
+        cancel.connect_clicked(move |_| close());
     }
     {
-        let panel = panel.clone();
-        let on_confirm = Rc::clone(&on_confirm);
+        let close = close.clone();
         let confirmed = Rc::clone(&confirmed);
         confirm.connect_clicked(move |_| {
             confirmed.set(true);
             on_confirm();
-            panel.close();
+            close();
         });
     }
     {
-        let panel_keys = panel.clone();
-        let cancel_c = cancel.clone();
-        let confirm_c = confirm.clone();
+        let cancel_c = cancel.downgrade();
+        let confirm_c = confirm.downgrade();
         let key_controller = EventControllerKey::new();
-        key_controller.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                panel_keys.close();
-                glib::Propagation::Stop
+        key_controller.connect_key_pressed(move |_, key, _, _| {
+            let target = match key {
+                gdk::Key::Left | gdk::Key::h | gdk::Key::H => &cancel_c,
+                gdk::Key::Right | gdk::Key::l | gdk::Key::L => &confirm_c,
+                _ => return glib::Propagation::Proceed,
+            };
+            if let Some(button) = target.upgrade() {
+                button.grab_focus();
             }
-            gdk::Key::Left | gdk::Key::h | gdk::Key::H => {
-                cancel_c.grab_focus();
-                glib::Propagation::Stop
-            }
-            gdk::Key::Right | gdk::Key::l | gdk::Key::L => {
-                confirm_c.grab_focus();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
+            glib::Propagation::Stop
         });
         panel.add_controller(key_controller);
     }
+    super::widgets::close_on_escape(&panel);
 
     cancel.grab_focus();
     panel.present();
@@ -186,20 +181,24 @@ pub fn show_alias_panel(
     buttons.append(&cancel);
     buttons.append(&save);
 
+    let close = super::widgets::panel_closer(&panel);
     let save_alias: Rc<dyn Fn()> = {
         let launcher = Rc::clone(launcher);
         let action = action.clone();
-        let entry = entry.clone();
+        let entry = entry.downgrade();
         let error = error.clone();
-        let panel = panel.clone();
+        let close = close.clone();
         Rc::new(move || {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
             // Bound first: a match on the borrow would hold it through the
             // arms, and whatever they trigger that reads the launcher panics.
             let saved = launcher
                 .borrow_mut()
                 .set_alias_for_action(entry.text().as_str(), &action);
             match saved {
-                Ok(_) => panel.close(),
+                Ok(_) => close(),
                 Err(error_message) => {
                     show_panel_error(&error, &format!("Could not save alias: {error_message}"))
                 }
@@ -211,41 +210,28 @@ pub fn show_alias_panel(
         entry.connect_activate(move |_| save_alias());
     }
     {
-        let panel = panel.clone();
-        cancel.connect_clicked(move |_| panel.close());
+        let close = close.clone();
+        cancel.connect_clicked(move |_| close());
     }
     {
         let save_alias = Rc::clone(&save_alias);
         save.connect_clicked(move |_| save_alias());
     }
     {
-        let panel = panel.clone();
         let launcher = Rc::clone(launcher);
         let action = action.clone();
         let error = error.clone();
         remove.connect_clicked(move |_| {
             let removed = launcher.borrow_mut().remove_alias_for_action(&action);
             match removed {
-                Ok(()) => panel.close(),
+                Ok(()) => close(),
                 Err(error_message) => {
                     show_panel_error(&error, &format!("Could not remove alias: {error_message}"))
                 }
             }
         });
     }
-
-    {
-        let panel_for_keys = panel.clone();
-        let key_controller = EventControllerKey::new();
-        key_controller.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                panel_for_keys.close();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        });
-        panel.add_controller(key_controller);
-    }
+    super::widgets::close_on_escape(&panel);
 
     root.append(&label);
     root.append(&entry);
@@ -336,19 +322,27 @@ pub fn show_snippet_editor_panel<F>(
     root.append(&buttons);
 
     let on_saved: Rc<dyn Fn()> = Rc::new(on_saved);
+    let close = super::widgets::panel_closer(&panel);
     {
-        let panel = panel.clone();
-        cancel.connect_clicked(move |_| panel.close());
+        let close = close.clone();
+        cancel.connect_clicked(move |_| close());
     }
     let save_snippet: Rc<dyn Fn()> = {
-        let panel = panel.clone();
         let launcher = Rc::clone(launcher);
         let on_saved = Rc::clone(&on_saved);
-        let title_entry = title_entry.clone();
-        let prefix_entry = prefix_entry.clone();
-        let content_view = content_view.clone();
+        // Weak: these widgets' own handlers call this closure.
+        let title_entry = title_entry.downgrade();
+        let prefix_entry = prefix_entry.downgrade();
+        let content_view = content_view.downgrade();
         let error = error.clone();
         Rc::new(move || {
+            let (Some(title_entry), Some(prefix_entry), Some(content_view)) = (
+                title_entry.upgrade(),
+                prefix_entry.upgrade(),
+                content_view.upgrade(),
+            ) else {
+                return;
+            };
             let title = title_entry.text();
             let prefix = prefix_entry.text();
             let buffer = content_view.buffer();
@@ -371,7 +365,7 @@ pub fn show_snippet_editor_panel<F>(
             match saved {
                 Ok(()) => {
                     on_saved();
-                    panel.close();
+                    close();
                 }
                 Err(error_message) => {
                     show_panel_error(&error, &format!("Could not save snippet: {error_message}"))
@@ -409,18 +403,7 @@ pub fn show_snippet_editor_panel<F>(
         });
         panel.add_controller(key_controller);
     }
-    {
-        let panel_for_keys = panel.clone();
-        let key_controller = EventControllerKey::new();
-        key_controller.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                panel_for_keys.close();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        });
-        panel.add_controller(key_controller);
-    }
+    super::widgets::close_on_escape(&panel);
 
     panel.set_child(Some(&root));
     title_entry.grab_focus();

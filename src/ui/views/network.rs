@@ -1,14 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::services::network::{NetworkInterfaceSnapshot, NetworkSnapshot, WifiNetworkSnapshot};
-use gtk::gdk;
+use crate::services::network::{
+    NetworkInterfaceSnapshot, NetworkSnapshot, WifiConnectError, WifiNetworkSnapshot,
+};
 use gtk::glib;
 use gtk::prelude::*;
-use gtk::{
-    ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey, Label, ListBox,
-    Orientation,
-};
+use gtk::{ApplicationWindow, Box as GtkBox, Button, Entry, Label, ListBox, Orientation};
 
 /// R3.4: an in-flight Wi-Fi operation, shown as "Connecting…" / "Disconnecting…"
 /// on the row and used by wifi_intent to decide what Enter does.
@@ -148,9 +146,33 @@ pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
                         crate::ui::ToastKind::Error,
                         &format!("Could not connect to {ssid}: {reason}"),
                     );
+                    // A profile may have come and gone meanwhile.
+                    crate::services::poll_cache::mark_dirty(
+                        crate::services::poll_cache::Dirty::Network,
+                    );
+                    if reason == WifiConnectError::Password {
+                        ask_password_again(&ssid);
+                    }
                 }
             }
         });
+    });
+}
+
+/// Reopen the password panel after a rejected password, a saved one too. Only
+/// over a visible palette: a panel must not pop up out of nowhere.
+fn ask_password_again(ssid: &str) {
+    let window = NETWORK_LIST
+        .with(|slot| slot.borrow().as_ref().and_then(glib::WeakRef::upgrade))
+        .and_then(|list| list.root())
+        .and_downcast::<ApplicationWindow>()
+        .filter(|window| window.is_visible());
+    let Some(window) = window else {
+        return;
+    };
+    let target = ssid.to_string();
+    show_wifi_password_panel(&window, ssid, move |password| {
+        start_wifi_connect(&target, Some(&password));
     });
 }
 
@@ -224,52 +246,33 @@ where
     root.append(&buttons);
     panel.set_child(Some(&root));
 
-    let on_submit: Rc<dyn Fn(String)> = Rc::new(on_submit);
+    let close = crate::ui::widgets::panel_closer(&panel);
     let submit: Rc<dyn Fn()> = {
-        let panel = panel.clone();
-        let entry = entry.clone();
+        let close = close.clone();
+        let entry = entry.downgrade();
         let error = error.clone();
-        let on_submit = Rc::clone(&on_submit);
         Rc::new(move || {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
             let value = entry.text().to_string();
             if value.is_empty() {
                 crate::ui::panels::show_panel_error(&error, "Enter the password");
                 return;
             }
             on_submit(value);
-            panel.close();
+            close();
         })
     };
     {
         let submit = Rc::clone(&submit);
         connect.connect_clicked(move |_| submit());
     }
-    {
-        let submit = Rc::clone(&submit);
-        entry.connect_activate(move |_| submit());
-    }
-    {
-        let panel = panel.clone();
-        cancel.connect_clicked(move |_| panel.close());
-    }
-    {
-        let panel_keys = panel.clone();
-        let submit = Rc::clone(&submit);
-        let key_controller = EventControllerKey::new();
-        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-        key_controller.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                panel_keys.close();
-                glib::Propagation::Stop
-            }
-            gdk::Key::Return | gdk::Key::KP_Enter => {
-                submit();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        });
-        panel.add_controller(key_controller);
-    }
+    // Return is left to the widgets: the entry submits, a focused button
+    // (Cancel too) does what it says.
+    entry.connect_activate(move |_| submit());
+    cancel.connect_clicked(move |_| close());
+    crate::ui::widgets::close_on_escape(&panel);
     entry.grab_focus();
     panel.present();
 }
