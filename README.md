@@ -848,7 +848,7 @@ Window switching   win <query> — focus open windows (niri/Hyprland/sway, live 
 AI chat            Ollama-compatible local endpoint, OpenAI-compatible quick mode optional
 Dashboard          optional control view with clock, system, network, audio, media, notifications
 System monitor     /proc stats, thermal sensors, top process list, terminate selected process
-Network view       interfaces, IP/MAC copy, DNS, nmcli Wi-Fi/VPN snapshot and actions
+Network view       interfaces, IP/MAC copy, DNS, NetworkManager Wi-Fi/VPN snapshot and actions
 Media view         MPRIS over D-Bus — album art, scrubber, prev/seek/play/next
 Notifications      built-in freedesktop D-Bus server — history, DND, dismiss/clear
 Translation        LibreTranslate with language suffix (trans hello in ru)

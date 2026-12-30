@@ -558,7 +558,8 @@ pub fn change_volume(app: &Application, request: crate::services::audio::VolumeR
     let generation = VOLUME_REQUESTS.with(RequestGeneration::begin);
     // Without a daemon nothing else keeps the process: with no cached level
     // there is no window yet, and it would leave before `wpctl` answers.
-    let hold = app.hold();
+    // `busy` also keeps the exit timer waiting for a slow answer.
+    let (hold, busy) = (app.hold(), crate::busy::busy());
     super::worker::spawn_blocking_then(
         move || {
             // Read fresh here, off the main thread: a preferences change
@@ -570,7 +571,7 @@ pub fn change_volume(app: &Application, request: crate::services::audio::VolumeR
             apply_volume_request(request, max)
         },
         move |result| {
-            let _hold = hold;
+            let _held = (hold, busy);
             let Some(device) = result else {
                 log::warn!("wpctl could not apply {request:?}");
                 show_toast_osd(Some(&app), ToastKind::Error, "Could not change the volume");

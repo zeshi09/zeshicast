@@ -58,6 +58,19 @@ the section under a version heading and tags it `vX.Y.Z`.
   query, a pin only decides between results that match equally well.
 - Applications are found by their generic name, keywords and names in the
   daemon's locale ("browser", "text editor").
+- Wi-Fi: "Connected" is reported only once NetworkManager has activated the
+  connection. A failed attempt no longer leaves a broken profile behind, and a
+  rejected password is asked for again.
+- Wi-Fi: saved networks are recognised, connected and disconnected by their
+  profile even when its name differs from the network name.
+- Enter on Cancel in the Wi-Fi password panel cancels instead of connecting.
+- Closed dialogs and forms are freed from memory.
+- Programs started from the launcher no longer inherit its
+  `GSK_RENDERER=cairo` or the variables of the Nix wrapper.
+- A script that finishes after you left its output view no longer closes the
+  palette: a failure or its output is announced instead.
+- Without a daemon the process stays until AI requests, translations, extension
+  items, scripts, Wi-Fi and volume changes are finished and reported.
 - Running the test suite with the GUI features no longer resizes the focused
   window or pauses the music of whoever runs it.
 

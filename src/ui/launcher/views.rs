@@ -390,9 +390,11 @@ pub(crate) fn run_selected_network_command(
         NetworkCommandValue::DisconnectInterface => {
             if let Some(name) = row_interface_name(&row) {
                 let name = name.clone();
+                let busy = crate::busy::busy();
                 std::thread::spawn(move || {
                     let result = crate::services::network::disconnect_interface(&name);
                     glib::idle_add_once(move || {
+                        let _busy = busy;
                         match result {
                             Ok(()) => crate::ui::show_toast_osd(
                                 None,

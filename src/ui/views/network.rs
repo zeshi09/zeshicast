@@ -125,9 +125,12 @@ pub fn start_wifi_connect(ssid: &str, password: Option<&str>) {
     set_wifi_pending(Some(pending.clone()));
     let password = password.map(str::to_string);
     let worker_ssid = ssid.clone();
+    // The result is still to be reported, even once the palette is closed.
+    let busy = crate::busy::busy();
     std::thread::spawn(move || {
         let result = crate::services::network::connect_wifi(&worker_ssid, password.as_deref());
         glib::idle_add_once(move || {
+            let _busy = busy;
             finish_wifi_pending(&pending);
             match result {
                 Ok(()) => {
@@ -184,9 +187,12 @@ pub fn start_wifi_disconnect(ssid: &str) {
     };
     set_wifi_pending(Some(pending.clone()));
     let worker_ssid = ssid.clone();
+    // The result is still to be reported, even once the palette is closed.
+    let busy = crate::busy::busy();
     std::thread::spawn(move || {
         let result = crate::services::network::disconnect_wifi(&worker_ssid);
         glib::idle_add_once(move || {
+            let _busy = busy;
             finish_wifi_pending(&pending);
             match result {
                 Ok(()) => {
