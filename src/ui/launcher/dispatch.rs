@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::action::LauncherCommand;
+use crate::services::notifications::NotificationAction;
 use crate::ui::LauncherView;
 use crate::ui::shortcuts::ShortcutAction;
 
@@ -85,6 +86,18 @@ pub(crate) fn dispatch_action(ctx: &LauncherContext, action: Action) {
             );
         }
         ActionRoute::Script => execute_script_action_gated(ctx, action),
+        // Its undo is Ctrl+Z in the palette, so the palette stays open, on the
+        // history it cleared.
+        ActionRoute::Direct
+            if ctx.window.is_visible()
+                && matches!(
+                    action.kind,
+                    ActionKind::Notification(NotificationAction::ClearAll)
+                ) =>
+        {
+            report_outcome(ctx.launcher.borrow_mut().run_action_outcome(&action));
+            show_view(ctx, LauncherView::Notifications);
+        }
         ActionRoute::Direct => run_action_or_confirm(&ctx.window, &ctx.launcher, &ctx.hold, action),
     }
 }
