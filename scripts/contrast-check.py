@@ -5,11 +5,15 @@ Measures the actual surfaces from the visual-check screenshots and the text
 alphas from resources/style.css, then computes WCAG 2.1 contrast for every
 text token on the base, selected and card surfaces in both themes.
 
-    scripts/contrast-check.py [--shots DIR] [--css FILE] [--min 4.5]
+    scripts/visual-check.sh OUT && scripts/contrast-check.py --shots OUT
 
-DIR is either the review/ folder (shots2-dark, shots2-light) or the output of
-scripts/visual-check.sh (dark/, light/). Exits non-zero when any token falls
-below the minimum. Uses only the standard library (no Pillow needed).
+DIR is the output of scripts/visual-check.sh (dark/, light/). Exits 1 when any
+pair falls below the minimum and 2 when something to measure is not where it
+should be on the screenshots: a check that measured nothing has not passed.
+Uses only the standard library (no Pillow needed).
+
+The app raises its colours for themes that need it (src/ui/theme_colors.rs, with
+its own tests); this measures what the stock theme ends up painting.
 """
 from __future__ import annotations
 
@@ -115,11 +119,8 @@ def hex_rgb(value: str) -> tuple[int, int, int]:
 
 
 def find_theme_dir(shots: Path, theme: str) -> Path | None:
-    for name in (f"shots2-{theme}", theme, f"shots-{theme}"):
-        candidate = shots / name
-        if (candidate / "view-dashboard.png").exists():
-            return candidate
-    return None
+    candidate = shots / theme
+    return candidate if (candidate / "view-dashboard.png").exists() else None
 
 
 def measure_surfaces(theme_dir: Path, theme: str):
@@ -143,10 +144,19 @@ def measure_surfaces(theme_dir: Path, theme: str):
     # The accent comes from the GTK theme, so it is measured where it is
     # guaranteed to be painted: the selected row's "Open ↵" keycap is the
     # accent fill
-    # (@accent_bg_color) with @accent_fg_color text on it, and the focused
-    # dashboard card's label is the accent as text (@accent_color).
+    # (@accent_fill) with @on_accent text on it, and the focused
+    # dashboard card's label is the accent as text (@accent_text).
     accent, on_accent = keycap_accent(search)
-    accent_text = label_accent(dashboard, bg) or accent
+    accent_text, focused_card = label_accent(dashboard, bg)
+    # Text on a tint of its own colour, as painted.
+    tinted = {
+        "Terminate on the selected row": text_on_tint(
+            read_png(theme_dir / "view-system.png"), range(1140, 1240), range(490, 545),
+            "the selected process's Terminate (view-system.png)"),
+        "Window grid caption": text_on_tint(
+            read_png(theme_dir / "grid.png"), range(420, 640), range(380, 465),
+            "the target region's caption (grid.png)"),
+    }
 
     # The clock is painted alpha 0.95 over the window foreground; undo the
     # alpha to recover the theme foreground (what every text alpha is based on).
@@ -160,7 +170,7 @@ def measure_surfaces(theme_dir: Path, theme: str):
     if contrast(fg, bg) < contrast(measured_fg, bg) + 0.5:
         fg = measured_fg  # no clock found; fall back to the measured extreme
     return {"bg": bg, "selected": selected, "accent": accent, "on_accent": on_accent,
-            "accent_text": accent_text, "fg": fg, "measured_fg": measured_fg}
+            "accent_text": accent_text, "focused_card": focused_card, "tinted": tinted, "fg": fg, "measured_fg": measured_fg}
 
 
 def saturated(c, floor=40):
@@ -185,26 +195,53 @@ def keycap_accent(img):
                 counts[c] += 1
                 where.append((x, y, c))
     if not counts:
-        raise SystemExit("contrast-check: no accent keycap found on the selected search row")
+        not_found("the accent keycap of the selected row (search-firefox.png)")
     fill = counts.most_common(1)[0][0]
     xs = [x for x, _, c in where if c == fill]
     ys = [y for _, y, c in where if c == fill]
     inside = [pixel(img, x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
     text = max(inside, key=lambda c: contrast(c, fill))
-    return fill, text
+    # The glyph is thin: its best pixel is a few levels short of full ink.
+    return fill, tuple(255 if v >= 250 else 0 if v <= 5 else v for v in text)
+
+
+def not_found(what: str):
+    print(f"contrast-check: {what} is not on the screenshot", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def label_accent(img, bg):
-    """The accent as text: the most saturated, highest-contrast pixel of the
-    focused dashboard card's label (window x 20-440, y 250-300)."""
+    """The accent as text, on the fill it is painted on: the label of the
+    focused dashboard card, the only saturated pixels in the card's top band
+    (its graph is at the bottom). Returns (text, card fill)."""
     width, height, _, _ = img
-    best = None
-    for y in range(370, min(420, height)):
-        for x in range(370, min(790, width)):
-            c = pixel(img, x, y)
-            if saturated(c) and (best is None or contrast(c, bg) > contrast(best, bg)):
-                best = c
-    return best
+    area = [pixel(img, x, y) for y in range(325, min(375, height)) for x in range(370, min(580, width))]
+    accent = [c for c in area if saturated(c)]
+    if not accent:
+        not_found("the focused card's accent label (view-dashboard.png)")
+    fill = Counter(area).most_common(1)[0][0]
+    return max(accent, key=lambda c: contrast(c, fill)), fill
+
+
+def text_on_tint(img, xs, ys, what):
+    """Text on its own tinted fill inside a box: the fill is the most common
+    tinted colour, the text the pixel furthest from it among the fill's rows
+    and columns. Returns (text, fill)."""
+    width, height, _, _ = img
+    where = [(x, y, pixel(img, x, y)) for y in ys for x in xs if x < width and y < height]
+    counts = Counter(c for _, _, c in where if saturated(c, 10))
+    if not counts:
+        not_found(what)
+    fill, count = counts.most_common(1)[0]
+    if count < 200:
+        not_found(what)
+    left = min(x for x, _, c in where if c == fill)
+    right = max(x for x, _, c in where if c == fill)
+    top = min(y for _, y, c in where if c == fill)
+    bottom = max(y for _, y, c in where if c == fill)
+    # Inset by the corner radius: the surface shows at the rounded corners.
+    inside = [c for x, y, c in where if left + 8 <= x <= right - 8 and top + 6 <= y <= bottom - 6]
+    return max(inside, key=lambda c: contrast(c, fill)), fill
 
 
 def parse_style_rs(style_rs: Path):
@@ -257,18 +294,18 @@ def parse_css(css: Path, theme_alphas: dict[str, float]):
         alphas.setdefault(round(a, 3), []).append(source)
 
     for number, line in enumerate(lines, 1):
-        m = re.search(r'^@define-color\s+fg_secondary\s+alpha\(@window_fg_color,\s*(__\w+__|[0-9.]+)\)', line)
+        m = re.search(r'^@define-color\s+fg_secondary\s+alpha\(@window_fg,\s*(__\w+__|[0-9.]+)\)', line)
         if m:
             value = theme_alphas["fg_secondary"] if m.group(1).startswith("__") else float(m.group(1))
             add_alpha(value, f"@define-color fg_secondary (css:{number})")
-        m = re.search(r'^@define-color\s+fg_tertiary\s+alpha\(@window_fg_color,\s*(__\w+__|[0-9.]+)\)', line)
+        m = re.search(r'^@define-color\s+fg_tertiary\s+alpha\(@window_fg,\s*(__\w+__|[0-9.]+)\)', line)
         if m:
             value = theme_alphas["fg_tertiary"] if m.group(1).startswith("__") else float(m.group(1))
             add_alpha(value, f"@define-color fg_tertiary (css:{number})")
-        m = re.search(r'(?<![-\w])color:\s*alpha\(@window_fg_color,\s*([0-9.]+)\)', line)
+        m = re.search(r'(?<![-\w])color:\s*alpha\(@window_fg,\s*([0-9.]+)\)', line)
         if m and float(m.group(1)) < 0.95:
             add_alpha(float(m.group(1)), f"color alpha {m.group(1)} (css:{number})")
-        if re.search(r'(?<![-\w])color:\s*@accent_(color|text)', line):
+        if re.search(r'(?<![-\w])color:\s*@accent_text', line):
             accent_text.append(f"css:{number}")
         for token, name in (("@ac_amber", "amber"), ("@ac_green", "green"), ("@ac_red", "red")):
             if re.search(r'(?<![-\w])color:\s*' + re.escape(token), line):
@@ -298,11 +335,11 @@ def css_rules(css_text: str) -> dict[str, dict[str, str]]:
 def fg_alpha(value: str, alphas: dict[str, float]) -> float:
     """Opacity over the window foreground for a colour value from style.css."""
     value = value.strip()
-    if value == "@window_fg_color":
+    if value == "@window_fg":
         return 1.0
     if value in ("@fg_secondary", "@fg_tertiary", "@slider_trough", "@surface_fill"):
         return alphas[value[1:]]
-    m = re.fullmatch(r"alpha\(@window_fg_color,\s*([0-9.]+)\)", value)
+    m = re.fullmatch(r"alpha\(@window_fg,\s*([0-9.]+)\)", value)
     if m:
         return float(m.group(1))
     raise ValueError(f"not a foreground tint: {value}")
@@ -356,7 +393,7 @@ def component_pairs(css: Path, alphas: dict[str, float]):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--shots", default=str(REPO / "review"), help="screenshots folder (default: review/)")
+    parser.add_argument("--shots", required=True, help="output folder of scripts/visual-check.sh")
     parser.add_argument("--css", default=str(REPO / "resources/style.css"))
     parser.add_argument("--style-rs", default=str(REPO / "src/ui/style.rs"))
     parser.add_argument("--min", type=float, default=4.5, help="minimum WCAG contrast (default 4.5)")
@@ -376,7 +413,7 @@ def main() -> int:
     for theme in ("dark", "light"):
         theme_dir = find_theme_dir(shots, theme)
         if theme_dir is None:
-            print(f"{theme}: no screenshots in {shots} (looked for shots2-{theme}, {theme}, shots-{theme})", file=sys.stderr)
+            print(f"{theme}: no screenshots in {shots} (looked for {theme}/)", file=sys.stderr)
             continue
         checked_themes += 1
         alphas, accent_text, semantic, white_lines = parse_css(css, theme_alphas[theme])
@@ -395,9 +432,10 @@ def main() -> int:
             if len(sources) > 1:
                 name += f" (+{len(sources) - 1})"
             rows.append((name, lambda surf, a=alpha, f=fg: over(f, surf, a), sources))
-        for source in accent_text:
+        if accent_text:
             colour = s["accent_text"]
-            rows.append((f"accent text ({source})", lambda surf, c=colour: c, [source]))
+            name = f"accent text ({accent_text[0]}) (+{len(accent_text) - 1})"
+            rows.append((name, lambda surf, c=colour: c, accent_text))
         for token in sorted(semantic):
             colour = accents[theme][token]
             rows.append((f"ac_{token} text", lambda surf, c=colour: c, [f"css semantic ac_{token}"]))
@@ -426,6 +464,14 @@ def main() -> int:
                 failures += 1
             print(f"{name:<44} {value:>7.2f} {'':>9} {'':>7}  {'ok' if ok else 'FAIL'} (min {minimum})")
 
+        painted = {"accent label on the focused card": (s["accent_text"], s["focused_card"]), **s["tinted"]}
+        for name, (text, fill) in painted.items():
+            value = contrast(text, fill)
+            ok = value >= args.min
+            if not ok:
+                failures += 1
+            print(f"{name:<44} {value:>7.2f} {'':>9} {'':>7}  {'ok' if ok else 'FAIL'} (painted)")
+
         # Text on an accent fill (@on_accent) is measured against the accent itself.
         value = contrast(on_accent, accent)
         ok = value >= args.min
@@ -433,7 +479,7 @@ def main() -> int:
             failures += 1
         print(f"{'on_accent text on accent':<44} {'':>7} {value:>9.2f} {'':>7}  {'ok' if ok else 'FAIL'}")
 
-        # Literal white text sits on an @accent_color fill (media play, AI send, buttons),
+        # Literal white text sits on an @accent_fill (media play, AI send, buttons),
         # so it is measured against the accent surface itself.
         for source in white_lines:
             value = contrast((255, 255, 255), accent)

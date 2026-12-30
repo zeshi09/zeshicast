@@ -457,9 +457,6 @@ pub(crate) fn render_results(
     };
 
     let displayed_actions = with_calc_row_first(calc, displayed_actions);
-    if ROW_ENTRANCE.with(RowEntrance::take) {
-        mark_row_entrance(list);
-    }
 
     let total = displayed_actions.len();
     results.borrow_mut().replace(displayed_actions, query);
@@ -495,54 +492,6 @@ fn result_count_text(query: &str, total: usize) -> Option<String> {
         0 => None,
         1 => Some("1 result".to_string()),
         n => Some(format!("{n} results")),
-    }
-}
-
-/// R7.11: the row entrance plays once per opening of the palette, on the
-/// first render after it is shown, never on every keystroke.
-#[derive(Debug, Default)]
-pub(crate) struct RowEntrance {
-    armed: std::cell::Cell<bool>,
-}
-
-impl RowEntrance {
-    /// The palette is being shown: the next render animates its rows.
-    pub(crate) fn arm(&self) {
-        self.armed.set(true);
-    }
-
-    /// Whether this render animates, disarming for the renders after it.
-    pub(crate) fn take(&self) -> bool {
-        self.armed.replace(false)
-    }
-}
-
-thread_local! {
-    pub(crate) static ROW_ENTRANCE: RowEntrance = RowEntrance::default();
-}
-
-/// How many leading rows get a stagger step; the rest enter with the last.
-const STAGGERED_ROWS: usize = 5;
-
-/// The entrance classes for the `index`-th result row.
-pub(crate) fn entrance_classes(index: usize) -> [String; 2] {
-    [
-        "row-enter".to_string(),
-        format!("row-stagger-{}", index.min(STAGGERED_ROWS - 1)),
-    ]
-}
-
-fn mark_row_entrance(list: &ListBox) {
-    let mut index = 0;
-    let mut child = list.first_child();
-    while let Some(widget) = child {
-        if widget.has_css_class("result-row") {
-            for class in entrance_classes(index) {
-                widget.add_css_class(&class);
-            }
-            index += 1;
-        }
-        child = widget.next_sibling();
     }
 }
 
@@ -800,10 +749,7 @@ pub(crate) fn action_index_from_tag(tag: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PendingEnter, Results, RowEntrance, entrance_classes, result_count_text,
-        starts_from_the_top, typed_section,
-    };
+    use super::{PendingEnter, Results, result_count_text, starts_from_the_top, typed_section};
 
     #[test]
     fn a_late_best_match_is_highlighted_unless_the_user_chose_a_row() {
@@ -842,24 +788,6 @@ mod tests {
         assert_eq!(typed_section("Network"), "Commands");
         assert_eq!(typed_section("Niri"), "Windows");
         assert_eq!(typed_section("Deploy"), "Commands");
-    }
-
-    #[test]
-    fn rows_enter_once_per_show_not_per_keystroke() {
-        let entrance = RowEntrance::default();
-        assert!(!entrance.take(), "no entrance before the palette is shown");
-        entrance.arm();
-        assert!(entrance.take(), "the first render after a show animates");
-        assert!(!entrance.take(), "typing re-renders without the entrance");
-        entrance.arm();
-        assert!(entrance.take(), "the next show animates again");
-    }
-
-    #[test]
-    fn the_stagger_stops_after_five_rows() {
-        assert_eq!(entrance_classes(0), ["row-enter", "row-stagger-0"]);
-        assert_eq!(entrance_classes(4), ["row-enter", "row-stagger-4"]);
-        assert_eq!(entrance_classes(9), ["row-enter", "row-stagger-4"]);
     }
 
     #[test]

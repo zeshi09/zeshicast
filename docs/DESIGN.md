@@ -56,30 +56,37 @@ its kind.
 
 The colours come from the GTK theme, including the user's `gtk.css` (Stylix
 writes one), so the launcher matches the desktop; `ui_theme` (system / dark /
-light) still picks light or dark. The theme gives the window pair and the
-accent as a pair it keeps readable; everything else is derived at the top of
-`resources/style.css`, with per-theme alphas filled in by `src/ui/style.rs`
-(dark / light):
+light) still picks light or dark. `src/ui/style.rs` reads the theme's window
+pair and accent (GTK's own theme names them differently from libadwaita, both
+are known) and computes the tokens at the top of `resources/style.css` from
+them. Whether the window is dark is read from its colours, never from the
+setting. A theme promises no contrast for its accent as text or for ours on its
+surfaces, so each value below is a starting point that
+`src/ui/theme_colors.rs` moves just far enough to reach 4.5:1 (dark / light):
 
 ```text
-window_bg_color  theme                                   the one window surface
-window_fg_color  theme                                   primary text
-accent_bg_color  theme                                   the accent fill
-on_accent        @accent_fg_color (theme)                text on an accent fill
-accent_text      @accent_color (theme)                   the accent as text
-surface_fill     alpha(@window_fg_color, 0.045 / 0.055)  the one fill step
-fg_secondary     alpha(@window_fg_color, 0.68 / 0.80)    secondary text
-fg_tertiary      alpha(@window_fg_color, 0.60 / 0.72)    labels, captions
-row_selected     alpha(@window_fg_color, 0.08 / 0.07)    selected row pill
-row_hover        alpha(@window_fg_color, 0.045)          hovered row fill
+window_bg        theme                                   the one window surface
+window_fg        theme                                   primary text
+accent_fill      theme accent_bg_color                   the accent fill
+on_accent        theme accent_fg_color                   text on an accent fill
+accent_text      theme accent_color                      the accent as text, lines
+accent_on_tint   accent_text                             the same on @accent_tint
+red_on_tint      ac_red                                  red text on its own tint
+surface_fill     alpha(@window_fg, 0.045 / 0.055)        the one fill step
+fg_secondary     alpha(@window_fg, 0.68 / 0.80)          secondary text
+fg_tertiary      alpha(@window_fg, 0.60 / 0.72)          labels, captions
+row_selected     alpha(@window_fg, 0.08 / 0.07)          selected row pill
+row_hover        alpha(@window_fg, 0.045)                hovered row fill
 shadow           alpha(black, 0.45 / 0.18)               floating cards (OSD)
 ac_amber         #F5A623 / #A14A08                       warning, in progress
 ac_green         #4BD98A / #137537                       success
 ac_red           #FF867B / #C81E1E                       danger, critical
 ```
-`scripts/contrast-check.py` measures every text token (and the component
-pairs below) against the base, selected and card surfaces in both themes and
-fails under 4.5:1 (3:1 for non-text parts such as the slider thumb).
+`scripts/contrast-check.py --shots <visual-check output>` measures every text
+token (and the component pairs) against the base, selected and card surfaces in
+both themes, and the painted pairs (Terminate, the window grid caption, the
+focused card's label) as they are on the screenshots. It fails under 4.5:1 (3:1
+for non-text parts such as the slider thumb) and when a pair is not found.
 
 ### Rules
 
@@ -118,9 +125,9 @@ fails under 4.5:1 (3:1 for non-text parts such as the slider thumb).
   `crate::ui::set_header_status(view, text)`, never as a second title under
   it; its controls (Notifications' Do not disturb and Clear all, Clipboard's
   kind filter) sit after the status, from the view's `header_tools`.
-- **Motion.** The row entrance plays on the first render after the palette is
-  shown, not per keystroke; no hover lift; CSS animations and the OSD level
-  glide follow `gtk-enable-animations`.
+- **Motion.** The palette, its rows and the Actions card appear at once: they
+  are opened too often to animate. No hover lift; the remaining CSS animations
+  and the OSD level glide follow `gtk-enable-animations`.
 
 Typography (`Outfit, Inter, Noto Sans, sans-serif`, set once on `window` and
 inherited; monospace only for identifiers, paths and typed values, named in

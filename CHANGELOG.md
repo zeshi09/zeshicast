@@ -32,6 +32,11 @@ the section under a version heading and tags it `vX.Y.Z`.
   is reported on stderr with exit code 2 instead of being searched for.
   `--help` and the new `--version` count only as the first argument;
   `zeshicast -- --foo` searches for text that starts with a dash.
+- The palette, its rows and the Actions menu appear at once, without an entrance
+  animation.
+- Text colours are computed from the theme's real colours: an accent too pale to
+  read as text, or a dim foreground, is strengthened to 4.5:1. The light or dark
+  tones follow the actual window colour, not the scheme setting.
 
 ### Fixed
 
@@ -93,6 +98,14 @@ the section under a version heading and tags it `vX.Y.Z`.
   process running.
 - Running the test suite with the GUI features no longer resizes the focused
   window or pauses the music of whoever runs it.
+- With a GTK theme that does not define libadwaita's colour names, GTK's own
+  included, the launcher window was transparent.
+- "Terminate", the caption in the window grid and the key on the accent fill had
+  too little contrast.
+- Hint rows ("No Wi-Fi networks found") drew their icon from a font that is not
+  shipped: a circle or an empty box.
+- Wi-Fi: a new password replaces the one in the saved network instead of adding
+  a second profile, and an attempt that times out is cancelled.
 
 ## [0.7.2] — 2026-12-24
 

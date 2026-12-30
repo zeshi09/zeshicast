@@ -18,28 +18,38 @@
    - accent: the system theme's one accent, for the primary-action keycap,
      the focused card, an enabled switch and the play button. */
 
-/* Colours come from the GTK theme (and the user's gtk.css, e.g. Stylix):
-   @window_bg_color, @window_fg_color, and the accent as a pair the theme
-   keeps readable: @accent_bg_color with @accent_fg_color on it for fills,
-   @accent_color for accent text and lines. Everything else is derived. */
-@define-color accent_text @accent_color;
+/* Colours come from the GTK theme (and the user's gtk.css, e.g. Stylix), read
+   and measured by src/ui/style.rs: the window pair and the accent under the
+   names a theme happens to use (GTK's own has no window_bg_color), the rest
+   derived from them. A theme does not promise that its accent reads as text,
+   or white on its accent fill, so only the tokens below are used. */
+@define-color window_bg __WINDOW_BG__;
+@define-color window_fg __WINDOW_FG__;
+@define-color accent __ACCENT__;
+@define-color accent_text __ACCENT_TEXT__;
+@define-color accent_fill __ACCENT_FILL__;
+@define-color accent_tint alpha(@accent, __ACCENT_TINT__);
+/* The accent as text on its own tint. */
+@define-color accent_on_tint __ACCENT_ON_TINT__;
 /* The one fill step over the window. */
-@define-color surface_fill alpha(@window_fg_color, __FILL_ALPHA__);
+@define-color surface_fill alpha(@window_fg, __FILL_ALPHA__);
 
 /* Text tiers over the theme's foreground. The alphas are per theme (style.rs):
    both tiers pass 4.5:1 on base, selected and card surfaces. */
-@define-color fg_secondary alpha(@window_fg_color, __FG_SECONDARY_ALPHA__);
-@define-color fg_tertiary alpha(@window_fg_color, __FG_TERTIARY_ALPHA__);
-/* Text on an accent fill: the theme's own pair for @accent_bg_color. */
-@define-color on_accent @accent_fg_color;
+@define-color fg_secondary alpha(@window_fg, __FG_SECONDARY_ALPHA__);
+@define-color fg_tertiary alpha(@window_fg, __FG_TERTIARY_ALPHA__);
+/* Text on @accent_fill. */
+@define-color on_accent __ON_ACCENT__;
 @define-color ac_amber  __COLOR_AMBER__;
 @define-color ac_green  __COLOR_GREEN__;
 @define-color ac_red    __COLOR_RED__;
+/* Red as text on its own tint (Terminate). */
+@define-color red_on_tint __RED_ON_TINT__;
 /* The selected row's fill: reads as selected even without the stripe. */
-@define-color row_selected alpha(@window_fg_color, __SELECTED_ALPHA__);
+@define-color row_selected alpha(@window_fg, __SELECTED_ALPHA__);
 /* The unfilled slider track: per theme, 3:1 against the surface. */
-@define-color slider_trough alpha(@window_fg_color, __TROUGH_ALPHA__);
-@define-color row_hover alpha(@window_fg_color, 0.045);
+@define-color slider_trough alpha(@window_fg, __TROUGH_ALPHA__);
+@define-color row_hover alpha(@window_fg, 0.045);
 /* Drop shadow under floating cards: heavy on dark, light on a light theme. */
 @define-color shadow alpha(black, __SHADOW_ALPHA__);
 
@@ -80,7 +90,7 @@ window { background-color: transparent; }
    shortcuts. One cap per key (Ctrl and K are two caps, Enter is ↵; see
    widgets::keycaps), in the body face with tabular numerals. */
 .keycap {
-  background: alpha(@window_fg_color, 0.080);
+  background: alpha(@window_fg, 0.080);
   border-radius: 5px;
   padding: 0 5px;
   min-width: 10px;
@@ -93,7 +103,7 @@ window { background-color: transparent; }
 
 /* The primary action's key (Enter in the footer): the one amber keycap. */
 .keycap.primary {
-  background: @accent_bg_color;
+  background: @accent_fill;
   color: @on_accent;
 }
 
@@ -128,16 +138,6 @@ window { background-color: transparent; }
    ANIMATIONS (all gated by gtk-enable-animations)
    ════════════════════════════════════════════════════════════ */
 
-@keyframes launcher-open {
-  from { opacity: 0; transform: scale(0.960) translateY(-4px); }
-  to   { opacity: 1; transform: scale(1.000) translateY(0);    }
-}
-
-@keyframes row-enter {
-  from { opacity: 0; transform: translateY(3px); }
-  to   { opacity: 1; transform: translateY(0);   }
-}
-
 @keyframes panel-slide-in {
   from { opacity: 0; transform: translateX(16px); }
   to   { opacity: 1; transform: translateX(0);    }
@@ -161,10 +161,9 @@ window { background-color: transparent; }
 
 /* Inner frame: rounded background, clips all child widgets to border-radius */
 .launcher-frame {
-  background-color: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.08);
+  background-color: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.08);
   border-radius: 14px;
-  animation: launcher-open 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -174,7 +173,7 @@ window { background-color: transparent; }
 .search-bar {
   min-height: 64px;
   padding: 0 20px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.060);
+  border-bottom: 1px solid alpha(@window_fg, 0.060);
 }
 
 /* The magnifier before the query. */
@@ -201,8 +200,8 @@ entry.search-input:focus-within,
   font-size: __SEARCH_SIZE__px;
   font-weight: 400;
   letter-spacing: -0.02em;
-  color: alpha(@window_fg_color, 0.940);
-  caret-color: @accent_color;
+  color: alpha(@window_fg, 0.940);
+  caret-color: @accent_text;
   background-color: transparent;
   border: none;
   box-shadow: none;
@@ -252,23 +251,23 @@ entry.ai-input {
   padding: 6px 10px;
 }
 entry.ai-input:focus-within {
-  border-color: @accent_color;
+  border-color: @accent_text;
 }
 
 /* Selected text takes the accent, not GTK's stock blue. */
 label selection,
 text selection,
 entry selection {
-  background-color: alpha(@accent_color, 0.35);
-  color: @window_fg_color;
+  background-color: alpha(@accent, 0.35);
+  color: @window_fg;
 }
 
 /* Mode badge (Calculator, File Search…) */
 .mode-badge {
-  background: alpha(@accent_color, 0.140);
+  background: @accent_tint;
   border-radius: 5px;
   padding: 2px 8px 2px 7px;
-  color: @accent_text;
+  color: @accent_on_tint;
   font-size: 11px;
   font-weight: 500;
 }
@@ -282,15 +281,15 @@ entry selection {
   background: transparent;
   border: none;
   box-shadow: none;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   font-size: 14px;
   font-weight: 500;
   transition: background 120ms ease, color 120ms ease;
 }
 
 .nav-back:hover {
-  background: alpha(@window_fg_color, 0.070);
-  color: @window_fg_color;
+  background: alpha(@window_fg, 0.070);
+  color: @window_fg;
 }
 
 /* Q3.1 tip under the empty search: on the gutter like the search text. */
@@ -331,17 +330,6 @@ entry selection {
   transition: background 70ms ease;
 }
 
-/* R7.11: the entrance plays on the first render after the palette is shown,
-   never on every keystroke (results.rs adds the class). */
-.result-row.row-enter {
-  animation: row-enter 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-.row-stagger-0 { animation-delay:  0ms; }
-.row-stagger-1 { animation-delay:  9ms; }
-.row-stagger-2 { animation-delay: 18ms; }
-.row-stagger-3 { animation-delay: 27ms; }
-.row-stagger-4 { animation-delay: 36ms; }
-
 .result-row:hover,
 .pref-sidebar-row:hover {
   background: @row_hover;
@@ -354,7 +342,7 @@ row.result-row:selected,
 row.pref-sidebar-row:selected {
   background-color: @row_selected;
   box-shadow: none;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .result-row.danger .result-title {
@@ -389,7 +377,7 @@ button.notif-dismiss {
   opacity: 1;
 }
 button.notif-dismiss:hover {
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .section-header-row {
@@ -420,17 +408,10 @@ button.notif-dismiss:hover {
   color: @fg_secondary;
 }
 
-.fa-icon {
-  font-family: 'Font Awesome 6 Free', 'Font Awesome 6 Free Solid',
-               'FontAwesome', 'Font Awesome 5 Free';
-  font-weight: 900;
-  color: @fg_secondary;
-}
-
 .result-title {
   font-size: __FONT_SIZE__px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.930);
+  color: alpha(@window_fg, 0.930);
 }
 
 .result-subtitle {
@@ -454,11 +435,11 @@ button.notif-dismiss:hover {
 .row-primary-label {
   font-size: 12px;
   font-weight: 500;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .result-row:selected .keycap:not(.primary) {
-  background: alpha(@window_fg_color, 0.110);
+  background: alpha(@window_fg, 0.110);
 }
 
 /* ── No results ── */
@@ -496,10 +477,10 @@ row:selected .row-kill-button {
 /* A row that scrolls sideways shows a fade at the edge with more behind it
    (GTK draws the undershoot only there), instead of a chip cut in half. */
 scrolledwindow undershoot.right {
-  background: linear-gradient(to right, alpha(@window_bg_color, 0), @window_bg_color);
+  background: linear-gradient(to right, alpha(@window_bg, 0), @window_bg);
 }
 scrolledwindow undershoot.left {
-  background: linear-gradient(to left, alpha(@window_bg_color, 0), @window_bg_color);
+  background: linear-gradient(to left, alpha(@window_bg, 0), @window_bg);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -507,8 +488,8 @@ scrolledwindow undershoot.left {
    ════════════════════════════════════════════════════════════ */
 
 .action-panel {
-  background: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.08);
+  background: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.08);
   border-radius: 14px;
   animation: panel-slide-in 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
@@ -517,12 +498,11 @@ scrolledwindow undershoot.left {
    one step above the window; the shadow lifts it (the one exception to the
    one-fill-step rule, since it sits over the content). */
 .action-popover {
-  background-color: mix(@window_bg_color, @window_fg_color, 0.05);
+  background-color: mix(@window_bg, @window_fg, 0.05);
   border-radius: 12px;
-  box-shadow: 0 0 0 1px alpha(@window_fg_color, 0.060),
-              0 18px 48px alpha(black, 0.45);
+  box-shadow: 0 0 0 1px alpha(@window_fg, 0.060),
+              0 8px 24px @shadow;
   padding-bottom: 6px;
-  animation: dashboard-enter 120ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .action-row-glyph {
@@ -540,7 +520,7 @@ scrolledwindow undershoot.left {
 .action-panel-header {
   min-height: 44px;
   padding: 0 16px;
-  border-bottom: 1px solid alpha(@window_fg_color, 0.060);
+  border-bottom: 1px solid alpha(@window_fg, 0.060);
   margin-bottom: 4px;
 }
 
@@ -565,7 +545,7 @@ scrolledwindow undershoot.left {
 .action-panel-filter,
 .action-panel-filter:focus-within {
   font-size: __PANEL_TITLE_SIZE__px;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   background: transparent;
   border: none;
   box-shadow: none;
@@ -595,7 +575,7 @@ scrolledwindow undershoot.left {
 .footer {
   min-height: 48px;
   padding: 0 14px 0 20px;
-  border-top: 1px solid alpha(@window_fg_color, 0.060);
+  border-top: 1px solid alpha(@window_fg, 0.060);
 }
 
 /* Root: Open and Actions, each a label and its keycap. */
@@ -614,12 +594,12 @@ scrolledwindow undershoot.left {
 
 .footer-action.primary {
   font-weight: 500;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .footer-action:hover {
-  background: alpha(@window_fg_color, 0.060);
-  color: @window_fg_color;
+  background: alpha(@window_fg, 0.060);
+  color: @window_fg;
 }
 
 button.footer-action:disabled {
@@ -643,18 +623,18 @@ button.footer-action:disabled {
   min-height: 30px;
   padding: 0 12px;
   border-radius: 8px;
-  background: alpha(@window_fg_color, 0.060);
+  background: alpha(@window_fg, 0.060);
   border: none;
   box-shadow: none;
   font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   transition: background 120ms ease;
 }
 
 .action-bar-more:hover {
-  background: alpha(@window_fg_color, 0.100);
-  color: @window_fg_color;
+  background: alpha(@window_fg, 0.100);
+  color: @window_fg;
 }
 
 button.action-bar-more:disabled {
@@ -676,7 +656,7 @@ button.action-bar-more:disabled {
 
 .view-hint-label.primary {
   font-weight: 500;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -688,12 +668,12 @@ button:focus-visible,
 .action-bar-more:focus-visible,
 .widget-btn:focus-visible,
 .result-row:focus-visible {
-  outline: 2px solid @accent_color;
+  outline: 2px solid @accent_text;
   outline-offset: 1px;
 }
 
 entry.search-entry:focus-visible {
-  outline: 2px solid alpha(@accent_color, 0.60);
+  outline: 2px solid @accent_text;
   outline-offset: 1px;
 }
 
@@ -709,7 +689,7 @@ entry.search-entry:focus-visible {
 .status-time {
   font-size: __SUBTITLE_SIZE__px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
 }
 
 .status-date {
@@ -735,7 +715,7 @@ entry.search-entry:focus-visible {
 }
 
 .status-chip:hover {
-  background-color: alpha(@window_fg_color, 0.060);
+  background-color: alpha(@window_fg, 0.060);
 }
 
 /* Connected: a step brighter than idle, not the accent. */
@@ -758,7 +738,7 @@ entry.search-entry:focus-visible {
   font-size: __DASHBOARD_CLOCK_SIZE__px;
   font-weight: 300;
   letter-spacing: -0.04em;
-  color: alpha(@window_fg_color, 0.950);
+  color: alpha(@window_fg, 0.950);
   margin-top: -10px;
   margin-bottom: -12px;
 }
@@ -781,7 +761,7 @@ entry.search-entry:focus-visible {
 .stat-chip label.stat-chip-value {
   font-size: 16px;
   font-weight: 500;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .stat-chip .metric-label,
@@ -796,7 +776,7 @@ entry.search-entry:focus-visible {
 /* R2.10: highlighted by the dashboard arrow keys: a brighter fill and the
    amber key, never a border. */
 .stat-chip.chip-selected {
-  background-color: alpha(@window_fg_color, 0.100);
+  background-color: alpha(@window_fg, 0.100);
 }
 .stat-chip.chip-selected .metric-label {
   color: @accent_text;
@@ -809,7 +789,7 @@ entry.search-entry:focus-visible {
   box-shadow: none;
 }
 .stat-chip-button:hover {
-  background-color: alpha(@window_fg_color, 0.080);
+  background-color: alpha(@window_fg, 0.080);
 }
 .stat-chip-button:disabled {
   opacity: 1;
@@ -817,7 +797,7 @@ entry.search-entry:focus-visible {
 
 /* The default device's check: the one accent mark in the list. */
 .device-check {
-  color: @accent_color;
+  color: @accent_text;
 }
 
 /* A mute button is a 32px glyph tile, the slot a device row's icon fills. */
@@ -830,7 +810,7 @@ button.mute-tile {
   color: @fg_secondary;
 }
 button.mute-tile:hover {
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 /* ── Metric cards ── */
@@ -845,13 +825,13 @@ button.mute-tile:hover {
 }
 
 .metric-card:hover {
-  background-color: alpha(@window_fg_color, 0.070);
+  background-color: alpha(@window_fg, 0.070);
 }
 
 /* The focused card (R7.11): a brighter fill and the amber label, bar and
    graph — never a border (direction C). */
 .metric-card.card-selected {
-  background-color: alpha(@window_fg_color, 0.085);
+  background-color: alpha(@window_fg, __FOCUSED_CARD_ALPHA__);
 }
 
 .card-selected .metric-label {
@@ -872,11 +852,11 @@ button.mute-tile:hover {
 /* The graph is drawn in the CSS colour: neutral data, the accent when its
    card is focused (direction C: the CPU chart carries the accent). */
 .metric-graph {
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .card-selected .metric-graph {
-  color: @accent_color;
+  color: @accent_text;
 }
 
 .metric-card .metric-value {
@@ -903,7 +883,7 @@ button.mute-tile:hover {
 .metric-value {
   font-size: 26px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.930);
+  color: alpha(@window_fg, 0.930);
 }
 
 /* Units sit on the figure's baseline at body-small size. */
@@ -917,13 +897,13 @@ button.mute-tile:hover {
 .dashboard-metric-bar trough {
   min-height: 4px;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.080);
+  background: alpha(@window_fg, 0.080);
 }
 
 .dashboard-metric-bar progress {
   min-height: 4px;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.45);
+  background: alpha(@window_fg, 0.45);
   transition: background 300ms ease;
 }
 
@@ -938,7 +918,7 @@ button.mute-tile:hover {
 /* The focused card's bar carries the accent, like the selected row: the
    accent always means "selected", the other bars stay neutral. */
 .card-selected .dashboard-metric-bar:not(.warning):not(.danger) progress {
-  background: @accent_bg_color;
+  background: @accent_fill;
 }
 
 /* ── Control cards ── */
@@ -952,17 +932,17 @@ button.mute-tile:hover {
 }
 
 .control-card:hover {
-  background-color: alpha(@window_fg_color, 0.070);
+  background-color: alpha(@window_fg, 0.070);
 }
 
 .control-card.card-selected {
-  background-color: alpha(@window_fg_color, 0.085);
+  background-color: alpha(@window_fg, 0.085);
 }
 
 /* The card's glyph on a 36px tile, one step over the card. */
 .control-card-tile {
   border-radius: 10px;
-  background-color: alpha(@window_fg_color, 0.060);
+  background-color: alpha(@window_fg, 0.060);
 }
 
 .card-heading-icon {
@@ -983,7 +963,7 @@ button.mute-tile:hover {
 .control-card-value {
   font-size: 15px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.880);
+  color: alpha(@window_fg, 0.880);
 }
 
 /* Small buttons inside views, and the stock controls styled to match (R7.8):
@@ -993,31 +973,31 @@ dropdown > button,
 .linked > button {
   min-height: 32px;
   padding: 0 12px;
-  background: alpha(@window_fg_color, 0.070);
+  background: alpha(@window_fg, 0.070);
   border: 1px solid transparent;
   border-radius: 8px;
   box-shadow: none;
   font-size: 13px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   transition: background 100ms ease;
 }
 
 .widget-btn:hover,
 dropdown > button:hover,
 .linked > button:hover {
-  background: alpha(@window_fg_color, 0.120);
+  background: alpha(@window_fg, 0.120);
 }
 
 .widget-btn.active {
-  background: alpha(@accent_color, 0.160);
-  color: @accent_text;
+  background: @accent_tint;
+  color: @accent_on_tint;
 }
 
 /* A segmented choice: one shape, the chosen segment a step brighter. */
 .linked > button:checked {
-  background: alpha(@window_fg_color, 0.150);
-  color: @window_fg_color;
+  background: alpha(@window_fg, 0.150);
+  color: @window_fg;
 }
 .linked > button:not(:first-child) {
   border-top-left-radius: 0;
@@ -1032,15 +1012,15 @@ dropdown > button:hover,
   min-height: 24px;
   padding: 0 8px;
   border-radius: 8px;
-  background: alpha(@window_fg_color, 0.060);
+  background: alpha(@window_fg, 0.060);
   border: 1px solid transparent;
   font-size: __SUBTITLE_SIZE__px;
-  color: alpha(@window_fg_color, 0.760);
+  color: alpha(@window_fg, 0.760);
   transition: background 100ms ease;
 }
 
 .dashboard-button:hover {
-  background: alpha(@window_fg_color, 0.100);
+  background: alpha(@window_fg, 0.100);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1062,18 +1042,18 @@ dropdown > button:hover,
 }
 
 .ai-model-btn.active {
-  background: alpha(@accent_color, 0.160);
-  color: @accent_text;
+  background: @accent_tint;
+  color: @accent_on_tint;
 }
 
 
 .ai-message-user {
-  background-color: alpha(@accent_color, 0.16);
+  background-color: @accent_tint;
   border-radius: 10px;
   border-bottom-right-radius: 3px;
   padding: 8px 12px;
   font-size: 13px;
-  color: alpha(@window_fg_color, 0.930);
+  color: alpha(@window_fg, 0.930);
   margin-left: 40px;
 }
 
@@ -1083,7 +1063,7 @@ dropdown > button:hover,
   border-bottom-left-radius: 3px;
   padding: 8px 12px;
   font-size: 13px;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   margin-right: 40px;
 }
 
@@ -1096,20 +1076,20 @@ dropdown > button:hover,
   min-height: 26px;
   border-radius: 8px;
   border: none;
-  background: alpha(@window_fg_color, 0.070);
+  background: alpha(@window_fg, 0.070);
   color: @fg_tertiary;
   font-size: 13px;
   transition: background 140ms ease, color 140ms ease;
 }
 
 .ai-send-btn.ready {
-  background: @accent_bg_color;
+  background: @accent_fill;
   color: @on_accent;
 }
 
 /* Nothing to send or copy: a quiet surface, not a block of accent. */
 .ai-send-btn.ready:disabled {
-  background: alpha(@window_fg_color, 0.06);
+  background: alpha(@window_fg, 0.06);
   color: @fg_tertiary;
 }
 
@@ -1131,7 +1111,7 @@ button.ai-send-btn:disabled {
 }
 
 .emoji-btn:hover {
-  background: alpha(@window_fg_color, 0.10);
+  background: alpha(@window_fg, 0.10);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1140,7 +1120,7 @@ button.ai-send-btn:disabled {
 
 .clipboard-text {
   font-size: 13px;
-  color: alpha(@window_fg_color, 0.880);
+  color: alpha(@window_fg, 0.880);
 }
 
 .clipboard-text.code {
@@ -1218,11 +1198,11 @@ dropdown.clipboard-filter arrow {
 }
 
 .process-memory-bar trough {
-  background: alpha(@window_fg_color, 0.080);
+  background: alpha(@window_fg, 0.080);
 }
 
 .process-memory-bar progress {
-  background: alpha(@window_fg_color, 0.40);
+  background: alpha(@window_fg, 0.40);
 }
 
 .process-pid {
@@ -1250,14 +1230,14 @@ dropdown.clipboard-filter arrow {
   border-radius: 7px;
   border: none;
   box-shadow: none;
-  background: alpha(@ac_red, 0.160);
-  color: @ac_red;
+  background: alpha(@ac_red, __DANGER_TINT__);
+  color: @red_on_tint;
   font-size: 12px;
   font-weight: 500;
 }
 
 .row-terminate:hover {
-  background: alpha(@ac_red, 0.240);
+  background: alpha(@ac_red, __DANGER_TINT_HOVER__);
 }
 
 /* The system monitor's overview cards: smaller than the dashboard's. */
@@ -1278,7 +1258,7 @@ dropdown.clipboard-filter arrow {
 .stat-card-figure {
   font-size: 26px;
   font-weight: 500;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .stat-card-figure.small {
@@ -1297,7 +1277,7 @@ dropdown.clipboard-filter arrow {
   min-height: 22px;
   font-size: 12px;
   font-feature-settings: "tnum" 1;
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1307,7 +1287,7 @@ dropdown.clipboard-filter arrow {
 .media-title {
   font-size: 22px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.940);
+  color: alpha(@window_fg, 0.940);
 }
 
 .media-artist {
@@ -1351,17 +1331,17 @@ button.media-btn-seek {
 /* Play is the primary action only while a player is ready; otherwise it is
    as quiet as the rest. */
 button.media-btn-primary {
-  background: @accent_bg_color;
+  background: @accent_fill;
   color: @on_accent;
 }
 
 button.media-btn-primary:hover {
-  background: alpha(@accent_bg_color, 0.850);
+  background: alpha(@accent_fill, 0.850);
 }
 
 button.media-btn-primary:not(.ready) {
   background-image: none;
-  background-color: alpha(@window_fg_color, 0.08);
+  background-color: alpha(@window_fg, 0.08);
   color: @fg_secondary;
 }
 
@@ -1376,8 +1356,8 @@ button.media-btn-skip {
 }
 
 button.media-btn-skip:hover {
-  background: alpha(@window_fg_color, 0.080);
-  color: alpha(@window_fg_color, 0.760);
+  background: alpha(@window_fg, 0.080);
+  color: alpha(@window_fg, 0.760);
 }
 
 /* Inner seek buttons: bare glyphs like the skips (direction C); a circle
@@ -1388,8 +1368,8 @@ button.media-btn-seek {
 }
 
 button.media-btn-seek:hover {
-  background: alpha(@window_fg_color, 0.130);
-  color: alpha(@window_fg_color, 0.850);
+  background: alpha(@window_fg, 0.130);
+  color: alpha(@window_fg, 0.850);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1446,7 +1426,7 @@ button.media-btn-seek:hover {
 }
 
 .pref-sidebar-row:selected .pref-sidebar-label {
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .pref-content {
@@ -1461,7 +1441,7 @@ button.media-btn-seek:hover {
 .pref-field-label {
   font-size: 14px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.900);
+  color: alpha(@window_fg, 0.900);
 }
 
 .pref-entry,
@@ -1471,13 +1451,13 @@ button.media-btn-seek:hover {
   border-radius: 8px;
   padding: 5px 10px;
   font-size: 13px;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
   min-height: 0;
 }
 
 .pref-entry:focus,
 .pref-entry:focus-within {
-  border-color: alpha(@accent_color, 0.70);
+  border-color: @accent_text;
   box-shadow: none;
 }
 
@@ -1501,13 +1481,13 @@ button.pref-stepper-button {
 }
 
 button.pref-stepper-button:hover {
-  color: @window_fg_color;
+  color: @window_fg;
 }
 
 .pref-stepper-value {
   font-size: 13px;
   font-feature-settings: "tnum" 1;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1532,7 +1512,7 @@ scale trough highlight {
   border: none;
   box-shadow: none;
   border-radius: 2px;
-  background: alpha(@window_fg_color, 0.850);
+  background: alpha(@window_fg, 0.850);
 }
 
 /* 14px plus its 2px border is 18px; -7px top and bottom keeps the trough
@@ -1542,8 +1522,8 @@ scale slider {
   min-height: 14px;
   margin: -7px 0;
   border-radius: 50%;
-  background: @window_fg_color;
-  border: 2px solid @window_bg_color;
+  background: @window_fg;
+  border: 2px solid @window_bg;
   box-shadow: none;
 }
 
@@ -1554,20 +1534,20 @@ scale:disabled {
 
 switch {
   border-radius: 10px;
-  background: alpha(@window_fg_color, 0.180);
+  background: alpha(@window_fg, 0.180);
   border: 1px solid transparent;
   min-width: 34px;
   min-height: 18px;
 }
 
 switch:checked {
-  background: @accent_bg_color;
+  background: @accent_fill;
 }
 
 /* Off: a light knob on the grey track; on: the dark on-accent knob. */
 switch slider {
   border-radius: 50%;
-  background: alpha(@window_fg_color, 0.850);
+  background: alpha(@window_fg, 0.850);
   border: none;
   min-width: 14px;
   min-height: 14px;
@@ -1585,14 +1565,14 @@ scrollbar {
 }
 
 scrollbar slider {
-  background: alpha(@window_fg_color, 0.100);
+  background: alpha(@window_fg, 0.100);
   border-radius: 2px;
   min-width: 4px;
   min-height: 24px;
 }
 
 scrollbar slider:hover {
-  background: alpha(@window_fg_color, 0.180);
+  background: alpha(@window_fg, 0.180);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1632,24 +1612,24 @@ scrollbar slider:hover {
 }
 
 .network-connect-btn {
-  background: alpha(@window_fg_color, 0.060);
+  background: alpha(@window_fg, 0.060);
   border: 1px solid transparent;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
 }
 
 .network-connect-btn:hover {
-  background: alpha(@window_fg_color, 0.110);
+  background: alpha(@window_fg, 0.110);
 }
 
 .network-disconnect-btn {
-  background: alpha(@window_fg_color, 0.075);
+  background: alpha(@window_fg, 0.075);
   border: 1px solid transparent;
   color: @fg_secondary;
 }
 
 .network-disconnect-btn:hover {
-  background: alpha(@window_fg_color, 0.110);
-  color: alpha(@window_fg_color, 0.800);
+  background: alpha(@window_fg, 0.110);
+  color: alpha(@window_fg, 0.800);
 }
 
 /* ════════════════════════════════════════════════════════════
@@ -1665,8 +1645,8 @@ window.osd-window,
   margin: 34px;
   /* Opaque surface — a translucent fill would let the content behind
      bleed through and tint the pill. */
-  background-color: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.10);
+  background-color: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.10);
   border-radius: 16px;
   padding: 24px 44px;
   box-shadow: 0 6px 24px @shadow;
@@ -1676,13 +1656,13 @@ window.osd-window,
   font-size: 52px;
   font-weight: 500;
   letter-spacing: 2px;
-  color: alpha(@window_fg_color, 0.95);
+  color: alpha(@window_fg, 0.95);
 }
 
 .osd-toast-pill {
   margin: 24px;
-  background-color: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  background-color: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.12);
   border-radius: 16px;
   padding: 12px 24px;
   box-shadow: 0 4px 18px @shadow;
@@ -1691,7 +1671,7 @@ window.osd-window,
 .osd-toast-label {
   font-size: 15px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.95);
+  color: alpha(@window_fg, 0.95);
 }
 
 .osd-toast-label.success {
@@ -1709,12 +1689,12 @@ window.osd-window,
 /* ── Level OSD (volume, brightness): bottom center, a capsule ── */
 .osd-level {
   margin: 24px;
-  background-color: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  background-color: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.12);
   border-radius: 999px;
   padding: 12px 22px;
   box-shadow: 0 4px 18px @shadow;
-  color: @accent_color;
+  color: @accent_text;
   opacity: 0;
   transform: translateY(14px);
   transition: opacity 180ms ease-out, transform 180ms ease-out;
@@ -1724,7 +1704,7 @@ window.osd-window,
   transform: none;
 }
 .osd-level.muted { color: @fg_tertiary; }
-.osd-level-icon { color: @window_fg_color; }
+.osd-level-icon { color: @window_fg; }
 /* The bar is drawn in the pill's colour (accent, tertiary when muted). */
 .osd-level-bar {
   min-height: 8px;
@@ -1733,7 +1713,7 @@ window.osd-window,
   font-size: 13px;
   font-weight: 500;
   font-feature-settings: "tnum" 1;
-  color: alpha(@window_fg_color, 0.90);
+  color: alpha(@window_fg, 0.90);
 }
 
 /* ── Notification toast OSD (top-right corner) ── */
@@ -1741,8 +1721,8 @@ window.osd-window,
   /* Must exceed the shadow's reach (8px offset + 28px blur) or it is clipped. */
   margin: 40px;
   min-width: 320px;
-  background-color: @window_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  background-color: @window_bg;
+  border: 1px solid alpha(@window_fg, 0.12);
   border-radius: 16px;
   padding: 12px 14px;
   box-shadow: 0 8px 28px @shadow;
@@ -1750,7 +1730,7 @@ window.osd-window,
 }
 
 .osd-notification:hover {
-  border-color: alpha(@window_fg_color, 0.22);
+  border-color: alpha(@window_fg, 0.22);
 }
 
 /* R3.7: critical is the whole 1px border in red — no wider edge, which bent
@@ -1766,7 +1746,7 @@ window.osd-window,
   font-weight: 500;
   padding: 1px 6px;
   border-radius: 5px;
-  background-color: alpha(@window_fg_color, 0.10);
+  background-color: alpha(@window_fg, 0.10);
   color: @fg_secondary;
   font-feature-settings: "tnum" 1;
 }
@@ -1790,19 +1770,19 @@ window.osd-window,
 }
 
 .osd-notification-close:hover {
-  background-color: alpha(@window_fg_color, 0.12);
-  color: alpha(@window_fg_color, 0.95);
+  background-color: alpha(@window_fg, 0.12);
+  color: alpha(@window_fg, 0.95);
 }
 
 .osd-notification-title {
   font-size: 13px;
   font-weight: 500;
-  color: alpha(@window_fg_color, 0.95);
+  color: alpha(@window_fg, 0.95);
 }
 
 .osd-notification-body {
   font-size: 13px;
-  color: alpha(@window_fg_color, 0.72);
+  color: alpha(@window_fg, 0.72);
   margin-top: 2px;
 }
 
@@ -1825,15 +1805,15 @@ window.osd-window,
   min-height: 34px;
   background: transparent;
   font-size: 14px;
-  color: alpha(@window_fg_color, 0.850);
+  color: alpha(@window_fg, 0.850);
 }
 
 .grid-hints-box button.dashboard-button:hover {
-  background: alpha(@window_fg_color, 0.070);
+  background: alpha(@window_fg, 0.070);
 }
 
 /* The current target's cell: the one fill step, its key the accent one. */
 .grid-hints-box button.dashboard-button.grid-hint-current {
   background: @row_selected;
-  color: @window_fg_color;
+  color: @window_fg;
 }

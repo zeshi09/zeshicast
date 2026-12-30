@@ -357,7 +357,9 @@ fn draw_grid(cr: &cairo::Context, theme: &ThemeColors, w: f64, h: f64, pos: Wind
             hx + (hw - extents.width()) / 2.0 - extents.x_bearing(),
             hy + (hh - extents.height()) / 2.0 - extents.y_bearing(),
         );
-        cr.set_source_rgba(ar, ag, ab, 1.0);
+        // The accent on its own tint is too close to it to read.
+        let (r, g, b, a) = theme.fg_alpha(1.0);
+        cr.set_source_rgba(r, g, b, a);
         cr.show_text(name).ok();
     }
     cr.restore().ok();

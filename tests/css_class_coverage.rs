@@ -97,7 +97,7 @@ fn code_classes(source: &str) -> BTreeSet<String> {
     for call in CALLS {
         for (at, _) in source.match_indices(call) {
             for literal in literals_in_call(&source[at + call.len()..]) {
-                // `format!("row-stagger-{n}")`: keep the fixed prefix.
+                // `format!("level-{n}")`: keep the fixed prefix.
                 let name = literal.split('{').next().unwrap_or_default();
                 if is_class_name(name.trim_end_matches('-')) {
                     classes.insert(name.to_string());
@@ -239,13 +239,13 @@ fn every_class_the_stylesheet_styles_is_used() {
 fn the_scanners_read_what_they_should() {
     let code = r#"
         row.add_css_class("result-row");
-        row.add_css_class(&format!("row-stagger-{n}"));
+        row.add_css_class(&format!("level-{n}"));
         dot.add_css_class(if active { "radio-dot-active" } else { "radio-dot-inactive" });
         label.set_tooltip_text(Some("Not a class"));
     "#;
     let found = code_classes(code);
     assert!(found.contains("result-row"));
-    assert!(found.contains("row-stagger-"));
+    assert!(found.contains("level-"));
     assert!(found.contains("radio-dot-active") && found.contains("radio-dot-inactive"));
     assert!(!found.iter().any(|class| class.contains(' ')));
 

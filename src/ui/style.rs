@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
 
-use gio::prelude::*;
+use gtk::prelude::*;
 use gtk::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, gdk};
+
+use super::theme_colors::{self, Rgba, ThemeSource};
 
 use crate::config::{home_dir, load_preferences_or_default};
 
@@ -9,11 +11,9 @@ thread_local! {
     /// The provider currently installed on the display, so a re-install
     /// replaces it instead of stacking a second stylesheet on top.
     static INSTALLED_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
-    /// What is known of the portal's colour scheme: `None` before it was
-    /// asked, `Some(None)` when it had no answer.
-    static PORTAL_SCHEME: Cell<Option<Option<u32>>> = const { Cell::new(None) };
-    /// Keeps the portal subscription alive (and makes it a one-time setup).
-    static PORTAL_WATCH: RefCell<Option<gio::SignalSubscription>> = const { RefCell::new(None) };
+    /// The theme colours the installed stylesheet was derived from.
+    static INSTALLED_SOURCE: Cell<Option<ThemeSource>> = const { Cell::new(None) };
+    static THEME_WATCHED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Put `new` in the slot and return what it held: the caller removes the old
@@ -23,7 +23,7 @@ fn replace_slot<T>(slot: &mut Option<T>, new: T) -> Option<T> {
 }
 
 pub fn install_css() {
-    watch_portal_color_scheme();
+    watch_theme();
     super::fonts::ensure_fonts();
     // Fonts are cosmetic: a corrupt preferences.toml must not stop the UI.
     let preferences =
@@ -51,8 +51,9 @@ pub fn install_css() {
         .unwrap_or("system");
     apply_gtk_theme(theme);
 
-    let is_dark = resolve_is_dark(theme);
-    let palette = ThemePalette::for_theme(is_dark);
+    let source = theme_source();
+    INSTALLED_SOURCE.with(|installed| installed.set(Some(source)));
+    let palette = ThemePalette::derive(&source);
     let css = render_css(
         include_str!("../../resources/style.css"),
         &palette,
@@ -77,49 +78,57 @@ pub fn install_css() {
     }
 }
 
-/// Follow a day/night switch: the per-theme tokens are baked into the CSS, so
-/// a `SettingChanged` for the colour scheme re-installs the stylesheet.
-fn watch_portal_color_scheme() {
-    if PORTAL_WATCH.with(|watch| watch.borrow().is_some()) {
+/// Follow a day/night switch or another GTK theme: the tokens are computed
+/// from the theme's colours and baked into the CSS. GTK tracks the desktop's
+/// colour scheme itself and says so through its settings.
+fn watch_theme() {
+    if THEME_WATCHED.with(|watched| watched.replace(true)) {
         return;
     }
-    gio::bus_get(
-        gio::BusType::Session,
-        gio::Cancellable::NONE,
-        |connection| {
-            let Ok(connection) = connection else { return };
-            let subscription = connection.subscribe_to_signal(
-                Some("org.freedesktop.portal.Desktop"),
-                Some("org.freedesktop.portal.Settings"),
-                Some("SettingChanged"),
-                Some("/org/freedesktop/portal/desktop"),
-                None,
-                gio::DBusSignalFlags::NONE,
-                |signal| {
-                    if let Some(scheme) = color_scheme_from_signal(signal.parameters) {
-                        PORTAL_SCHEME.with(|cell| cell.set(Some(Some(scheme))));
-                        install_css();
-                    }
-                },
-            );
-            PORTAL_WATCH.with(|watch| *watch.borrow_mut() = Some(subscription));
-        },
-    );
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    for property in [
+        "gtk-interface-color-scheme",
+        "gtk-application-prefer-dark-theme",
+        "gtk-theme-name",
+    ] {
+        // GTK before 4.20 has no `gtk-interface-color-scheme`.
+        if settings.find_property(property).is_some() {
+            settings.connect_notify_local(Some(property), |_, _| {
+                glib::idle_add_local_once(reinstall_for_new_colors);
+            });
+        }
+    }
 }
 
-/// The colour scheme in a `SettingChanged (namespace, key, value)` payload,
-/// `None` for any other setting.
-fn color_scheme_from_signal(params: &glib::Variant) -> Option<u32> {
-    let (namespace, key, value): (String, String, glib::Variant) = params.get()?;
-    if namespace != "org.freedesktop.appearance" || key != "color-scheme" {
-        return None;
+/// `install_css` sets these settings too, so only a real change of the
+/// colours installs again.
+fn reinstall_for_new_colors() {
+    let source = theme_source();
+    if INSTALLED_SOURCE.with(Cell::get) != Some(source) {
+        install_css();
     }
-    value.as_variant().unwrap_or(value).get::<u32>()
+}
+
+/// The colours the theme (with the user's `gtk.css`) gives right now.
+fn theme_source() -> ThemeSource {
+    let probe = gtk::Label::new(None);
+    #[allow(deprecated)] // `StyleContext` colour lookup is the GTK 4 way to read theme colours
+    let lookup = |name: &str| {
+        probe.style_context().lookup_color(name).map(|c| Rgba {
+            rgb: [c.red(), c.green(), c.blue()].map(f64::from),
+            alpha: f64::from(c.alpha()),
+        })
+    };
+    ThemeSource::from_lookup(lookup)
 }
 
 // Per-theme tokens, [dark, light]. scripts/contrast-check.py parses these
 // constants: every text token must stay >= 4.5:1 on the base, selected and
 // card surfaces in both themes. Dark uses vibrant tones, light deep ones.
+// They are starting points: `ThemePalette::derive` raises what a theme with
+// less contrast needs (theme_colors.rs).
 const SEMANTIC_COLORS: [(&str, &str, &str); 2] = [
     ("#F5A623", "#4BD98A", "#FF867B"),
     ("#A14A08", "#137537", "#C81E1E"),
@@ -134,39 +143,90 @@ const FG_TERTIARY_ALPHA: [&str; 2] = ["0.60", "0.72"];
 const SELECTED_ALPHA: [&str; 2] = ["0.08", "0.07"];
 /// The one fill step over the window (cards, tiles, controls): never nested.
 const FILL_ALPHA: [&str; 2] = ["0.045", "0.055"];
+/// The focused dashboard card, whose label is the accent.
+const FOCUSED_CARD_ALPHA: &str = "0.085";
 /// Drop shadows under the OSD cards: a light surface needs far less.
 const SHADOW_ALPHA: [&str; 2] = ["0.45", "0.18"];
 /// The unfilled part of a slider: at least 3:1 against the surface (a
 /// non-text control part), which a light surface needs far more alpha for.
 const TROUGH_ALPHA: [&str; 2] = ["0.40", "0.58"];
 
+/// The tint under the selected process's Terminate, at rest and hovered.
+const DANGER_TINT_ALPHA: [&str; 2] = ["0.10", "0.16"];
+/// The accent tint under an active chip or the mode badge.
+const ACCENT_TINT_ALPHA: &str = "0.16";
+
+/// Every colour token of the stylesheet, computed for one theme.
 #[derive(Debug, PartialEq, Eq)]
 struct ThemePalette {
-    amber: &'static str,
-    green: &'static str,
-    red: &'static str,
-    fg_secondary_alpha: &'static str,
-    fg_tertiary_alpha: &'static str,
+    window: String,
+    fg: String,
+    accent: String,
+    amber: String,
+    green: String,
+    red: String,
+    /// Red text on its own tint (Terminate).
+    red_on_tint: String,
+    accent_text: String,
+    accent_on_tint: String,
+    accent_fill: String,
+    on_accent: String,
+    fg_secondary_alpha: String,
+    fg_tertiary_alpha: String,
     selected_alpha: &'static str,
     fill_alpha: &'static str,
     shadow_alpha: &'static str,
-    trough_alpha: &'static str,
+    trough_alpha: String,
+}
+
+/// The per-theme constants above are written as they appear in the CSS.
+fn number(value: &str) -> f64 {
+    value.parse().unwrap_or(1.0)
 }
 
 impl ThemePalette {
-    fn for_theme(is_dark: bool) -> Self {
-        let i = if is_dark { 0 } else { 1 };
+    fn derive(source: &ThemeSource) -> Self {
+        use theme_colors::{TEXT_CONTRAST, hex, over, readable, strong_enough};
+
+        let i = if source.is_dark() { 0 } else { 1 };
+        let (window, fg) = (source.window, source.fg);
+        let row = fg.over(window, number(SELECTED_ALPHA[i]));
+        let card = fg.over(window, number(FILL_ALPHA[i]));
+        let focused_card = fg.over(window, number(FOCUSED_CARD_ALPHA));
+        let text = |color: [f64; 3]| readable(color, source, &[window, row, focused_card]);
+
         let (amber, green, red) = SEMANTIC_COLORS[i];
+        let [amber, green, red] = [amber, green, red].map(|name| text(theme_colors::parse(name)));
+        let danger_tints = DANGER_TINT_ALPHA.map(|alpha| over(red, row, number(alpha)));
+        let accent_tint = over(source.accent, card, number(ACCENT_TINT_ALPHA));
+        let accent_text = text(source.accent);
+        let (accent_fill, on_accent) =
+            theme_colors::fill_pair(source.accent_fill, source.on_accent);
+
+        let tier = |alpha: &str| strong_enough(number(alpha), fg, row, TEXT_CONTRAST);
         Self {
-            amber,
-            green,
-            red,
-            fg_secondary_alpha: FG_SECONDARY_ALPHA[i],
-            fg_tertiary_alpha: FG_TERTIARY_ALPHA[i],
+            window: hex(window),
+            fg: fg.css(),
+            accent: hex(source.accent),
+            amber: hex(amber),
+            green: hex(green),
+            red: hex(red),
+            red_on_tint: hex(readable(red, source, &danger_tints)),
+            accent_text: hex(accent_text),
+            accent_on_tint: hex(readable(accent_text, source, &[accent_tint])),
+            accent_fill: hex(accent_fill),
+            on_accent: hex(on_accent),
+            fg_secondary_alpha: tier(FG_SECONDARY_ALPHA[i]),
+            fg_tertiary_alpha: tier(FG_TERTIARY_ALPHA[i]),
             selected_alpha: SELECTED_ALPHA[i],
             fill_alpha: FILL_ALPHA[i],
             shadow_alpha: SHADOW_ALPHA[i],
-            trough_alpha: TROUGH_ALPHA[i],
+            trough_alpha: strong_enough(
+                number(TROUGH_ALPHA[i]),
+                fg,
+                window,
+                theme_colors::PART_CONTRAST,
+            ),
         }
     }
 }
@@ -216,14 +276,26 @@ fn render_css(
 ) -> String {
     let dashboard_clock_size = 72u32;
     template
+        .replace("__WINDOW_BG__", &palette.window)
+        .replace("__WINDOW_FG__", &palette.fg)
+        .replace("__ACCENT__", &palette.accent)
         .replace("__FILL_ALPHA__", palette.fill_alpha)
-        .replace("__COLOR_AMBER__", palette.amber)
-        .replace("__COLOR_GREEN__", palette.green)
-        .replace("__COLOR_RED__", palette.red)
-        .replace("__FG_SECONDARY_ALPHA__", palette.fg_secondary_alpha)
-        .replace("__FG_TERTIARY_ALPHA__", palette.fg_tertiary_alpha)
+        .replace("__COLOR_AMBER__", &palette.amber)
+        .replace("__COLOR_GREEN__", &palette.green)
+        .replace("__COLOR_RED__", &palette.red)
+        .replace("__RED_ON_TINT__", &palette.red_on_tint)
+        .replace("__DANGER_TINT__", DANGER_TINT_ALPHA[0])
+        .replace("__DANGER_TINT_HOVER__", DANGER_TINT_ALPHA[1])
+        .replace("__ACCENT_TEXT__", &palette.accent_text)
+        .replace("__ACCENT_ON_TINT__", &palette.accent_on_tint)
+        .replace("__ACCENT_TINT__", ACCENT_TINT_ALPHA)
+        .replace("__ACCENT_FILL__", &palette.accent_fill)
+        .replace("__ON_ACCENT__", &palette.on_accent)
+        .replace("__FG_SECONDARY_ALPHA__", &palette.fg_secondary_alpha)
+        .replace("__FG_TERTIARY_ALPHA__", &palette.fg_tertiary_alpha)
+        .replace("__FOCUSED_CARD_ALPHA__", FOCUSED_CARD_ALPHA)
         .replace("__SELECTED_ALPHA__", palette.selected_alpha)
-        .replace("__TROUGH_ALPHA__", palette.trough_alpha)
+        .replace("__TROUGH_ALPHA__", &palette.trough_alpha)
         .replace("__SHADOW_ALPHA__", palette.shadow_alpha)
         .replace("__FONT_FAMILY__", font_family)
         .replace("__FONT_SIZE__", &metrics.font_size.to_string())
@@ -239,77 +311,6 @@ fn render_css(
         )
         .replace("__ROW_HEIGHT__", &metrics.row_min_height().to_string())
         .replace("__ROW_PADDING__", &metrics.row_padding.to_string())
-}
-
-/// Whether the UI is dark. `system` asks the desktop portal first.
-fn resolve_is_dark(theme: &str) -> bool {
-    match theme {
-        "light" => false,
-        "dark" => true,
-        _ => {
-            let fallback = gtk::Settings::default()
-                .map(|s| s.is_gtk_application_prefer_dark_theme())
-                .unwrap_or(true);
-            let scheme = PORTAL_SCHEME.with(|known| remembered_scheme(known, portal_color_scheme));
-            dark_from_portal(scheme, fallback)
-        }
-    }
-}
-
-/// Ask the portal once: the read blocks the main thread for up to 500 ms, and
-/// every saved appearance preference re-installs the stylesheet. Later changes
-/// arrive through `SettingChanged`.
-fn remembered_scheme(
-    known: &Cell<Option<Option<u32>>>,
-    read: impl FnOnce() -> Option<u32>,
-) -> Option<u32> {
-    if let Some(scheme) = known.get() {
-        return scheme;
-    }
-    let scheme = read();
-    // A failed read (the portal is still starting) is tried again next time.
-    if scheme.is_some() {
-        known.set(Some(scheme));
-    }
-    scheme
-}
-
-/// `org.freedesktop.appearance color-scheme`: 0 no preference, 1 dark, 2 light.
-fn dark_from_portal(scheme: Option<u32>, fallback: bool) -> bool {
-    match scheme {
-        Some(1) => true,
-        Some(2) => false,
-        _ => fallback,
-    }
-}
-
-fn portal_color_scheme() -> Option<u32> {
-    let proxy = gio::DBusProxy::for_bus_sync(
-        gio::BusType::Session,
-        // DO_NOT_AUTO_START: a portal that is not running must not be
-        // activated (up to 25 s) while the window waits to appear.
-        gio::DBusProxyFlags::DO_NOT_AUTO_START
-            | gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES
-            | gio::DBusProxyFlags::DO_NOT_CONNECT_SIGNALS,
-        None,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-        gio::Cancellable::NONE,
-    )
-    .ok()?;
-    let reply = proxy
-        .call_sync(
-            "Read",
-            Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
-            gio::DBusCallFlags::NONE,
-            500,
-            gio::Cancellable::NONE,
-        )
-        .ok()?;
-    // Read returns (v), and the value itself is a variant: unwrap both.
-    let (value,): (glib::Variant,) = reply.get()?;
-    value.as_variant().unwrap_or(value).get::<u32>()
 }
 
 fn apply_gtk_theme(theme: &str) {
@@ -399,43 +400,6 @@ mod theme_tests {
     use super::*;
 
     #[test]
-    fn the_portal_is_asked_for_the_scheme_only_once() {
-        let known = Cell::new(None);
-        // No answer is not remembered: the portal may still be starting.
-        assert_eq!(remembered_scheme(&known, || None), None);
-        assert_eq!(remembered_scheme(&known, || Some(1)), Some(1));
-        assert_eq!(remembered_scheme(&known, || panic!("asked again")), Some(1));
-    }
-
-    #[test]
-    fn portal_color_scheme_decides_system_theme_with_a_fallback() {
-        assert!(dark_from_portal(Some(1), false));
-        assert!(!dark_from_portal(Some(2), true));
-        // 0 = no preference, None = no portal: keep the GTK setting.
-        assert!(dark_from_portal(Some(0), true));
-        assert!(!dark_from_portal(None, false));
-    }
-
-    #[test]
-    fn setting_changed_payload_yields_only_the_color_scheme() {
-        let v = |ns: &str, key: &str, n: u32| {
-            (ns, key, glib::Variant::from(n).to_variant()).to_variant()
-        };
-        assert_eq!(
-            color_scheme_from_signal(&v("org.freedesktop.appearance", "color-scheme", 1)),
-            Some(1)
-        );
-        assert_eq!(
-            color_scheme_from_signal(&v("org.freedesktop.appearance", "accent-color", 1)),
-            None
-        );
-        assert_eq!(
-            color_scheme_from_signal(&v("org.gnome.desktop", "color-scheme", 1)),
-            None
-        );
-    }
-
-    #[test]
     fn replacing_the_provider_slot_returns_the_old_one_and_keeps_one() {
         let mut slot = None;
         assert_eq!(replace_slot(&mut slot, 1), None);
@@ -445,12 +409,41 @@ mod theme_tests {
 
     #[test]
     fn palettes_differ_per_theme_and_light_text_is_more_opaque() {
-        let dark = ThemePalette::for_theme(true);
-        let light = ThemePalette::for_theme(false);
+        let dark = ThemePalette::derive(&ThemeSource::stock(true));
+        let light = ThemePalette::derive(&ThemeSource::stock(false));
         assert_ne!(dark.red, light.red);
         let alpha = |s: &str| s.parse::<f64>().unwrap();
-        assert!(alpha(light.fg_secondary_alpha) > alpha(dark.fg_secondary_alpha));
-        assert!(alpha(light.fg_tertiary_alpha) > alpha(dark.fg_tertiary_alpha));
+        assert!(alpha(&light.fg_secondary_alpha) > alpha(&dark.fg_secondary_alpha));
+        assert!(alpha(&light.fg_tertiary_alpha) > alpha(&dark.fg_tertiary_alpha));
+    }
+
+    #[test]
+    fn stock_themes_keep_their_own_accent_and_tiers() {
+        for (i, dark) in [(0, true), (1, false)] {
+            let source = ThemeSource::stock(dark);
+            let palette = ThemePalette::derive(&source);
+            assert_eq!(palette.accent_text, theme_colors::hex(source.accent));
+            assert_eq!(palette.fg_secondary_alpha, FG_SECONDARY_ALPHA[i]);
+            assert_eq!(palette.fg_tertiary_alpha, FG_TERTIARY_ALPHA[i]);
+            assert_eq!(palette.trough_alpha, TROUGH_ALPHA[i]);
+            assert_eq!(palette.red, SEMANTIC_COLORS[i].2.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn a_dark_window_gets_dark_tokens_whatever_the_scheme_setting_says() {
+        // Stylix writes a fixed dark palette; the scheme setting may be light.
+        let stylix = ThemeSource {
+            window: theme_colors::parse("#181818"),
+            fg: Rgba::opaque(theme_colors::parse("#d8d8d8")),
+            accent: theme_colors::parse("#7cafc2"),
+            accent_fill: theme_colors::parse("#7cafc2"),
+            on_accent: theme_colors::parse("#181818"),
+        };
+        let palette = ThemePalette::derive(&stylix);
+        assert_eq!(palette.red, "#ff867b");
+        assert_eq!(palette.accent_text, "#7cafc2");
+        assert_eq!(palette.accent_fill, "#7cafc2");
     }
 
     #[test]
@@ -484,8 +477,8 @@ mod theme_tests {
 
     #[test]
     fn selection_and_shadows_are_per_theme() {
-        let dark = ThemePalette::for_theme(true);
-        let light = ThemePalette::for_theme(false);
+        let dark = ThemePalette::derive(&ThemeSource::stock(true));
+        let light = ThemePalette::derive(&ThemeSource::stock(false));
         assert_eq!(
             (dark.selected_alpha, light.selected_alpha),
             ("0.08", "0.07")
@@ -498,7 +491,7 @@ mod theme_tests {
     fn the_rendered_stylesheet_has_no_tokens_left() {
         let css = render_css(
             include_str!("../../resources/style.css"),
-            &ThemePalette::for_theme(false),
+            &ThemePalette::derive(&ThemeSource::stock(false)),
             &Metrics::new(15, "compact"),
             "Outfit",
         );
@@ -511,9 +504,20 @@ mod theme_tests {
         // Every `__NAME__` token in style.css must be handled by install_css.
         let css = include_str!("../../resources/style.css");
         let known = [
+            "__WINDOW_BG__",
+            "__WINDOW_FG__",
+            "__ACCENT__",
             "__COLOR_AMBER__",
             "__COLOR_GREEN__",
             "__COLOR_RED__",
+            "__RED_ON_TINT__",
+            "__DANGER_TINT__",
+            "__DANGER_TINT_HOVER__",
+            "__ACCENT_TEXT__",
+            "__ACCENT_ON_TINT__",
+            "__ACCENT_TINT__",
+            "__ACCENT_FILL__",
+            "__ON_ACCENT__",
             "__FG_SECONDARY_ALPHA__",
             "__FG_TERTIARY_ALPHA__",
             "__FONT_FAMILY__",
@@ -525,6 +529,7 @@ mod theme_tests {
             "__ROW_HEIGHT__",
             "__ROW_PADDING__",
             "__SELECTED_ALPHA__",
+            "__FOCUSED_CARD_ALPHA__",
             "__TROUGH_ALPHA__",
             "__SHADOW_ALPHA__",
             "__FILL_ALPHA__",

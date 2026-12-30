@@ -510,8 +510,8 @@ fn attempt_error(
 
 /// R3.4: connects to `ssid` and returns once NetworkManager says whether it
 /// worked, so call it off the main thread. With a password it replaces the one
-/// in the saved profile, or creates a profile if there is none; without one it activates the saved profile or joins an open
-/// network. The password goes over D-Bus only, never argv, a file or the log.
+/// in the saved profile, or creates a profile if there is none; without one it
+/// activates the saved profile or joins an open network. The password goes over D-Bus only, never argv, a file or the log.
 pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<(), WifiConnectError> {
     // Tests must not touch the machine's network.
     if cfg!(test) {

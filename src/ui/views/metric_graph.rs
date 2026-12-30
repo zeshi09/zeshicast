@@ -36,7 +36,7 @@ impl ThemeColors {
         };
         Self {
             fg,
-            accent: lookup("accent_color", fg),
+            accent: lookup("accent_text", fg),
             amber: lookup("ac_amber", (0.96, 0.65, 0.14)),
             red: lookup("ac_red", (1.0, 0.42, 0.37)),
         }

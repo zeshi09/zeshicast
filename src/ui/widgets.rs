@@ -702,35 +702,20 @@ pub fn section_header(title: &str) -> ListBoxRow {
 }
 
 pub fn secondary_action_row(icon_name: &str, title: &str) -> ListBoxRow {
-    secondary_action_row_with_shortcut(icon_name, title, None)
-}
-
-pub fn secondary_action_row_with_shortcut(
-    icon_name: &str,
-    title: &str,
-    shortcut: Option<&str>,
-) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 10);
+    let layout = GtkBox::new(Orientation::Horizontal, 12);
     layout.set_margin_start(GUTTER);
     layout.set_margin_end(GUTTER);
-
-    let icon = super::icons::fa_icon(icon_name, 20);
 
     let label = Label::new(Some(title));
     label.add_css_class("result-title");
     label.set_xalign(0.0);
     label.set_hexpand(true);
-    label.set_margin_top(1);
-    label.set_margin_bottom(1);
 
-    layout.append(&icon);
+    layout.append(&row_icon(icon_name, title, ICON_SLOT));
     layout.append(&label);
-    if let Some(shortcut) = shortcut {
-        layout.append(&keycaps(shortcut, false));
-    }
     row.set_child(Some(&layout));
     row
 }

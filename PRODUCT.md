@@ -53,7 +53,7 @@ linux
 - **Tone & Voice:** "Quiet Linux Cockpit" — dense, calm, precise, utilitarian, and distraction-free.
 - **Visual References:** Raycast v2 layout density and handoff styling (`design_handoff_zeshicast/zeshicast-gtk4.css`, `design_handoff_zeshicast/zeshicast.html`).
 - **Typography Identity:** `Outfit` (fallback `Inter`, `Noto Sans`) for all UI text including keycaps, on an 11/13/15/17px scale with an 11px floor, weight 500 for titles and labels, sentence case; `JetBrains Mono` only for identifiers, paths and typed values.
-- **System Theme Harmony:** Follows the active GTK theme colors (`@window_bg_color`, `@window_fg_color`) and the system `@accent_color`; three semantic tokens per theme (`ac_amber`, `ac_green`, `ac_red`) and two text tiers (`fg_secondary`, `fg_tertiary`). Data is neutral: the accent marks only the selection, the primary action and an active state. Full token table in `docs/DESIGN.md`.
+- **System Theme Harmony:** Follows the active GTK theme colors (window background and foreground) and the system accent; three semantic tokens per theme (`ac_amber`, `ac_green`, `ac_red`) and two text tiers (`fg_secondary`, `fg_tertiary`). Data is neutral: the accent marks only the selection, the primary action and an active state. Full token table in `docs/DESIGN.md`.
 
 ## Evidence on Hand
 
