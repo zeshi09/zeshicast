@@ -423,6 +423,8 @@ fn status_chip() -> Chip {
     let icon = gtk::Image::new();
     icon.set_pixel_size(12);
     let text = Label::new(None);
+    // At a large font size the chip gives way, not the window's width.
+    text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     root.append(&icon);
     root.append(&text);
     Chip {

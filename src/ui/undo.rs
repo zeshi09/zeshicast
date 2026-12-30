@@ -124,6 +124,18 @@ pub(crate) fn clear() {
     LAST_UNDO.with(|cell| *cell.borrow_mut() = None);
 }
 
+/// The undo for a deleted clipboard entry. `None` for an image: its cached
+/// file goes with the entry, so there is nothing to bring back. Told by the
+/// prefix, because the file is already gone when this is asked.
+pub(crate) fn clipboard_restore(value: &str) -> Option<UndoAction> {
+    if value.starts_with(crate::services::clipboard_store::CLIPBOARD_IMAGE_PREFIX) {
+        return None;
+    }
+    Some(UndoAction::RestoreClipboard {
+        value: value.to_string(),
+    })
+}
+
 /// Apply `action` to `launcher`. Returns the toast line on success, or the
 /// reason it failed.
 pub(crate) fn apply(action: UndoAction, launcher: &mut Zeshicast) -> Result<String, String> {
@@ -144,10 +156,15 @@ pub(crate) fn apply(action: UndoAction, launcher: &mut Zeshicast) -> Result<Stri
                 })
                 .map_err(|error| format!("Could not undo pin: {error}"))
         }
-        UndoAction::RestoreClipboard { value } => launcher
-            .add_clipboard_text(&value)
-            .map(|_| "Clipboard entry restored".to_string())
-            .map_err(|error| format!("Could not restore the clipboard entry: {error}")),
+        UndoAction::RestoreClipboard { value } => match launcher.add_clipboard_text(&value) {
+            Ok(true) => Ok("Clipboard entry restored".to_string()),
+            // Private mode or a history switched off keeps it out.
+            Ok(false) => Err(
+                "Could not restore the clipboard entry: clipboard history is not recording"
+                    .to_string(),
+            ),
+            Err(error) => Err(format!("Could not restore the clipboard entry: {error}")),
+        },
         UndoAction::RestoreSnippet {
             title,
             prefix,
@@ -235,6 +252,25 @@ mod tests {
 
         assert_eq!(app.list_clipboard_history()[0].value, "bold");
         assert!(app.clipboard_format("bold").is_none());
+    }
+
+    #[test]
+    fn a_deleted_image_offers_no_undo() {
+        let image = format!(
+            "{}/cache/shot.png",
+            crate::services::clipboard_store::CLIPBOARD_IMAGE_PREFIX
+        );
+        assert!(clipboard_restore(&image).is_none());
+        assert!(clipboard_restore("text").is_some());
+    }
+
+    #[test]
+    fn an_entry_kept_out_by_private_mode_is_not_called_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = [("clipboard_private_mode".to_string(), "true".to_string())];
+        let mut app = crate::app::tests::test_app(dir.path().into(), private.into());
+        assert!(apply(clipboard_undo("x"), &mut app).is_err());
+        assert!(app.list_clipboard_history().is_empty());
     }
 
     /// UI3-11: why deleting a snippet still asks first. Undo saves a new

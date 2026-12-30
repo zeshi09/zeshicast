@@ -136,6 +136,8 @@ the section under a version heading and tags it `vX.Y.Z`.
 - "No results" no longer comes with a result count.
 - Privacy shows the real clipboard retention instead of "100".
 - Every success message carries the ✓ mark.
+- Deleting an image from the clipboard history no longer offers an undo that
+  could not bring it back, and an undo that private mode blocks says so.
 
 ## [0.7.2] — 2026-12-24
 

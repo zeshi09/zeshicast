@@ -892,8 +892,13 @@ fn delete_clipboard_item(ctx: &LauncherContext, state: gdk::ModifierType) {
                 // R3.1: only offer the undo when the row really left
                 // the history.
                 if !clipboard_items.borrow().iter().any(|it| it.value == value) {
-                    let undo = crate::ui::undo::UndoAction::RestoreClipboard {
-                        value: value.clone(),
+                    let Some(undo) = crate::ui::undo::clipboard_restore(&value) else {
+                        crate::ui::show_toast_osd(
+                            None,
+                            crate::ui::ToastKind::Success,
+                            "Deleted from clipboard history",
+                        );
+                        return;
                     };
                     let toast = undo.toast_label();
                     crate::ui::undo::remember(undo);

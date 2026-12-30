@@ -609,7 +609,8 @@ fn detail_cards(metrics: &crate::services::system_metrics::MetricsSnapshot) -> V
     if !metrics.disks.is_empty() {
         cards.push(DetailCard {
             title: "Disk I/O",
-            detail: String::new(),
+            // Over the last column, which holds only the percentage.
+            detail: "busy".to_string(),
             span: 2,
             figure: None,
             level: None,
@@ -621,7 +622,7 @@ fn detail_cards(metrics: &crate::services::system_metrics::MetricsSnapshot) -> V
                         disk.name.clone(),
                         format!("R {}", rate(disk.read_bytes_per_sec)),
                         format!("W {}", rate(disk.write_bytes_per_sec)),
-                        format!("{:.0}% busy", disk.busy_percent),
+                        format!("{:.0}%", disk.busy_percent),
                     ]
                 })
                 .collect(),
@@ -710,9 +711,11 @@ fn card_table(rows: &[Vec<String>], labels: &mut Vec<Label>) -> gtk::Grid {
             } else {
                 cell.add_css_class("metric-table-cell");
                 cell.set_xalign(1.0);
-                // Wide enough for "R 999 KB/s": the columns do not jump.
+                // Wide enough for "R 999 KB/s" and "100%": the columns do not
+                // jump, and leave room for the name at a large font size.
                 if cells.len() > 2 {
-                    cell.set_width_chars(11);
+                    let last = column == cells.len() - 1;
+                    cell.set_width_chars(if last { 4 } else { 9 });
                 }
             }
             table.attach(&cell, column as i32, line as i32, 1, 1);
@@ -1212,10 +1215,7 @@ mod tests {
         assert_eq!(titles, ["Pressure", "GPU", "Disk I/O"]);
         assert_eq!(cards.iter().map(|c| c.span).sum::<i32>(), CARD_COLUMNS);
         assert_eq!(cards[0].rows, [["CPU", "1.5%"]]);
-        assert_eq!(
-            cards[2].rows,
-            [["nvme0n1", "R 2 KB/s", "W 10 B/s", "3% busy"]]
-        );
+        assert_eq!(cards[2].rows, [["nvme0n1", "R 2 KB/s", "W 10 B/s", "3%"]]);
         assert_eq!(cards[1].figure.as_deref(), Some("4%"));
         assert_eq!(cards[1].level, Some(0.25));
         assert_eq!(cards[1].rows, [["VRAM", "4.0 of 16.0 GiB"]]);
