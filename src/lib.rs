@@ -1,7 +1,9 @@
 mod action;
 mod app;
 mod audit;
+mod busy;
 mod calc;
+mod child_env;
 pub mod cli;
 mod clock;
 mod config;
@@ -20,6 +22,11 @@ mod services;
 pub mod trace;
 #[cfg(feature = "gui")]
 pub mod ui;
+
+/// For the GUI binary: its one-shot modes wait for background work too.
+pub use busy::background_work_running;
+/// For the GUI binary: the renderer it picks for itself stays its own.
+pub use child_env::set_own_renderer;
 
 /// Sweep finished fire-and-forget children (M-9). Safe to call from any loop.
 pub fn reap_finished_children() -> usize {

@@ -43,7 +43,7 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildFeatures = [ "gui" "layer-shell" ];
-          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
+          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeWrapper ];
           # `setsid` for the run_capped test of a pipe holder outside the group.
           nativeCheckInputs = with pkgs; [ util-linux ];
           buildInputs = with pkgs; [
@@ -63,6 +63,28 @@
           # (niri, wpctl, nmcli, …) come from the user's graphical session.
           preFixup = ''
             gappsWrapperArgs+=(--prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.wl-clipboard pkgs.wtype ]})
+          '';
+          # Wrapped by hand, as a shell script: before the wrapper changes a
+          # variable it saves the old value (`+value`, `-` when unset) so the
+          # launcher can give it back to the programs it starts.
+          dontWrapGApps = true;
+          postFixup = ''
+            save=""
+            seen=" "
+            for ((i = 0; i < ''${#gappsWrapperArgs[@]}; i++)); do
+              case "''${gappsWrapperArgs[i]}" in
+                --set | --set-default | --prefix | --suffix)
+                  name="''${gappsWrapperArgs[i + 1]}"
+                  [[ $seen == *" $name "* ]] && continue
+                  seen+="$name "
+                  save+="if [ -n \"\''${$name+x}\" ]; then export ZESHICAST_ORIG_$name=\"+\''$$name\"; "
+                  save+="else export ZESHICAST_ORIG_$name=-; fi"$'\n'
+                  ;;
+              esac
+            done
+            for bin in $out/bin/*; do
+              wrapProgramShell "$bin" --inherit-argv0 --run "$save" "''${gappsWrapperArgs[@]}"
+            done
           '';
           # The launcher's desktop entry: an app-menu entry and the handler
           # for `zeshicast://` links (MimeType=x-scheme-handler/zeshicast, Q1.5).

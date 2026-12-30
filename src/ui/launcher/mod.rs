@@ -140,7 +140,8 @@ pub(crate) enum AfterClose {
     /// The palette is back on screen, or a `--daemon` call made this process
     /// the daemon: nothing to do.
     Stay,
-    /// Still within the linger, or a toast/OSD is on screen: check again.
+    /// Still within the linger, a toast/OSD is on screen, or background work
+    /// is unfinished: check again.
     Wait,
     /// Nothing is shown and the linger is over: quit.
     Quit,
@@ -151,10 +152,11 @@ pub(crate) fn after_close_decision(
     palette_visible: bool,
     other_window_visible: bool,
     linger_over: bool,
+    busy: bool,
 ) -> AfterClose {
     if held || palette_visible {
         AfterClose::Stay
-    } else if other_window_visible || !linger_over {
+    } else if other_window_visible || !linger_over || busy {
         AfterClose::Wait
     } else {
         AfterClose::Quit
@@ -224,18 +226,25 @@ fn arm_exit_check(
     if let Some(previous) = timer.borrow_mut().take() {
         previous.remove();
     }
-    let deadline = crate::ui::exit_deadline(std::time::Instant::now());
+    let mut deadline = crate::ui::exit_deadline(std::time::Instant::now());
     let app = app.clone();
     let window = window.clone();
     let hold = Rc::clone(hold);
     let slot = Rc::clone(timer);
     let id = glib::timeout_add_local(EXIT_POLL, move || {
         let palette = window.upgrade();
+        let busy = crate::busy::background_work_running();
+        if busy {
+            // The linger starts over once the work ends, so that what it
+            // reports has time to appear.
+            deadline = crate::ui::exit_deadline(std::time::Instant::now());
+        }
         let decision = after_close_decision(
             hold.borrow().is_some(),
             palette.as_ref().is_some_and(|palette| palette.is_visible()),
             other_window_visible(palette.as_ref()),
             crate::ui::exit_is_due(deadline, std::time::Instant::now()),
+            busy,
         );
         match decision {
             AfterClose::Wait => glib::ControlFlow::Continue,
@@ -510,25 +519,30 @@ mod tests {
         use super::{AfterClose, after_close_decision};
         // A failed action's toast is on screen: it must be readable.
         assert_eq!(
-            after_close_decision(false, false, true, true),
+            after_close_decision(false, false, true, true, false),
             AfterClose::Wait
         );
         // Within the linger an invocation may still reuse the palette.
         assert_eq!(
-            after_close_decision(false, false, false, false),
+            after_close_decision(false, false, false, false, false),
             AfterClose::Wait
         );
         assert_eq!(
-            after_close_decision(false, false, false, true),
+            after_close_decision(false, false, false, true, false),
             AfterClose::Quit
+        );
+        // An AI answer or a script is still on its way.
+        assert_eq!(
+            after_close_decision(false, false, false, true, true),
+            AfterClose::Wait
         );
         // Shown again by a later invocation, or turned into the daemon.
         assert_eq!(
-            after_close_decision(false, true, false, true),
+            after_close_decision(false, true, false, true, false),
             AfterClose::Stay
         );
         assert_eq!(
-            after_close_decision(true, false, false, true),
+            after_close_decision(true, false, false, true, false),
             AfterClose::Stay
         );
     }

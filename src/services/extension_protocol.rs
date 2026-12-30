@@ -107,17 +107,20 @@ pub fn call_json_rpc_with_args(
     params: Value,
     timeout_ms: u64,
 ) -> Result<Value, String> {
-    let child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         // Its own process group so a timeout can kill grandchildren that
         // inherited stdout (N-5).
-        .process_group(0)
+        .process_group(0);
+    // From here on every exit path goes through the guard (see `crate::process`).
+    crate::child_env::scrub(&mut command);
+    let child = command
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", executable.display(), e))?;
-    // From here on every exit path goes through the guard (see `crate::process`).
     let mut child = ChildGuard::new(child);
 
     let request = JsonRpcRequest::new(1, method, params);

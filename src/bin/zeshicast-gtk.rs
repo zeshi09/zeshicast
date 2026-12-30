@@ -98,7 +98,8 @@ fn main() -> glib::ExitCode {
     if std::env::var_os("GSK_RENDERER").is_none() {
         let renderer = zeshicast::ui::preferred_renderer();
         // Safe: runs at the very start of main, before any threads or GTK init.
-        unsafe { std::env::set_var("GSK_RENDERER", renderer) };
+        // Launched programs do not inherit it.
+        unsafe { zeshicast::set_own_renderer(renderer) };
     }
 
     // Q1.4: `--dmenu` is a separate, short-lived picker process. It is
@@ -222,13 +223,22 @@ fn main() -> glib::ExitCode {
                     let state = Rc::clone(&state);
                     let exit_deadline = Rc::clone(&exit_deadline);
                     let linger = deadline.saturating_duration_since(std::time::Instant::now());
-                    glib::timeout_add_local_once(linger, move || {
+                    // Until then nothing else may hold the application (the
+                    // OSD can appear only once `wpctl` answered), and without
+                    // a hold the process would leave at once.
+                    let hold = app.hold();
+                    glib::timeout_add_local(linger, move || {
+                        let _held_until_removed = &hold;
                         let due = exit_deadline.get().is_none_or(|deadline| {
                             zeshicast::ui::exit_is_due(deadline, std::time::Instant::now())
                         });
                         if due && state.borrow().is_none() {
+                            if zeshicast::background_work_running() {
+                                return glib::ControlFlow::Continue;
+                            }
                             app.quit();
                         }
+                        glib::ControlFlow::Break
                     });
                 }
                 return glib::ExitCode::SUCCESS;

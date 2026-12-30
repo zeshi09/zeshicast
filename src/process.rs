@@ -172,9 +172,13 @@ pub(crate) fn command_exists(program: &str) -> bool {
 
 /// `Command::spawn` with a bounded retry on `ETXTBSY`.
 ///
+/// Every program started for the user goes through here (detached launches and
+/// [`run_capped`]), so this is also where its environment is cleaned.
+///
 /// `pub(crate)` so the tests that run a just-written script use the same
 /// retrying exec as production instead of a second copy of the loop.
 pub(crate) fn spawn_retrying_text_file_busy(command: &mut Command) -> io::Result<Child> {
+    crate::child_env::scrub(command);
     let deadline = Instant::now() + EXEC_BUSY_GRACE;
     loop {
         match command.spawn() {

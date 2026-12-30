@@ -40,53 +40,91 @@ pub(crate) enum ScriptCaptureOutcome {
     Ran(ScriptCapture),
 }
 
+/// Where the result of a finished FullOutput/Inline run goes (P5-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultRoute {
+    /// The user still looks at this run: show it in the view.
+    View,
+    /// The run succeeded silently in front of the user: leave the palette.
+    Close,
+    /// The user moved on: tell them without touching the palette.
+    Announce,
+}
+
+fn result_route(watched: bool, capture: &ScriptCapture) -> ResultRoute {
+    if !watched {
+        ResultRoute::Announce
+    } else if !capture.failed() && capture.stdout.trim().is_empty() {
+        ResultRoute::Close
+    } else {
+        ResultRoute::View
+    }
+}
+
+/// Report a run nobody is watching: a failure as a toast, output as a
+/// notification, silence when there is nothing to say.
+fn announce_script_result(title: String, capture: ScriptCapture, busy: crate::busy::BusyGuard) {
+    glib::idle_add_once(move || {
+        let _busy = busy;
+        if capture.failed() {
+            let message = script_failure_message(&title, &capture);
+            crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
+            return;
+        }
+        let text = capture.stdout.trim();
+        if text.is_empty() {
+            return;
+        }
+        crate::services::notifications::push_notification(&title, text, "", 0);
+        if !crate::services::notifications::is_dnd_enabled() {
+            crate::ui::show_notification_osd(None, &title, text, "", "", 4500);
+        }
+    });
+}
+
 /// Apply the outcome of an off-thread script capture run. Only the run that
-/// still owns the view may change it or close the window (R3.5 token).
+/// is still on screen may change the view or close the window (R3.5 token,
+/// P5-1): after Esc or a hide the result is announced instead.
 fn finish_script_run(
     outcome: ScriptCaptureOutcome,
     token: u64,
-    script_output_view: &crate::ui::ScriptOutputView,
+    ctx: &LauncherContext,
     action: &Action,
-    launcher: &Rc<RefCell<Zeshicast>>,
-    window: &ApplicationWindow,
-    hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
+    busy: crate::busy::BusyGuard,
 ) {
-    match outcome {
-        ScriptCaptureOutcome::Ran(capture) => {
-            let owned = if capture.failed() {
-                crate::ui::fail_script_output(
-                    script_output_view,
-                    token,
-                    &action.title,
-                    capture.exit_code,
-                    capture.timed_out,
-                    &capture.stderr,
-                    &capture.stdout,
-                )
-            } else if capture.stdout.trim().is_empty() {
-                // The script already executed once; spawning it again would
-                // run it twice. Close only when this run still owns the view.
-                if !crate::ui::script_output_run_is(script_output_view, token) {
-                    return;
-                }
-                finish_interaction(window, hold);
-                true
-            } else {
-                crate::ui::finish_script_output(
-                    script_output_view,
-                    token,
-                    &action.title,
-                    &capture.stdout,
-                )
-            };
-            let _ = owned;
-        }
+    let view = &ctx.views.script_output_view;
+    let watched = crate::ui::script_output_run_is(view, token)
+        && ctx.navigation.current() == crate::ui::LauncherView::ScriptOutput
+        && ctx.window.is_visible();
+    let capture = match outcome {
+        ScriptCaptureOutcome::Ran(capture) => capture,
         ScriptCaptureOutcome::NotCapturable => {
             // The script vanished after the check in `dispatch_script_run`.
-            run_uncaptured(launcher, action);
-            if crate::ui::script_output_run_is(script_output_view, token) {
-                finish_interaction(window, hold);
+            run_uncaptured(&ctx.launcher, action);
+            if watched {
+                finish_interaction(&ctx.window, &ctx.hold);
             }
+            return;
+        }
+    };
+    match result_route(watched, &capture) {
+        // The script already executed once; spawning it again would run it
+        // twice.
+        ResultRoute::Close => finish_interaction(&ctx.window, &ctx.hold),
+        ResultRoute::Announce => announce_script_result(action.title.clone(), capture, busy),
+        ResultRoute::View if capture.failed() => {
+            crate::ui::fail_script_output(
+                view,
+                token,
+                &action.title,
+                capture.exit_code,
+                capture.timed_out,
+                &capture.stderr,
+                &capture.stdout,
+            );
+        }
+        ResultRoute::View => {
+            crate::ui::finish_script_output(view, token, &action.title, &capture.stdout);
         }
     }
 }
@@ -220,53 +258,22 @@ fn dispatch_script_run(
     // Scripts run here rather than through `action::execute`; log them here.
     action.audit_ran();
 
+    // P5-3: the process must not leave before the result is reported.
+    let busy = crate::busy::busy();
     match mode {
-        crate::action::ScriptMode::Silent => {
+        crate::action::ScriptMode::Silent | crate::action::ScriptMode::Compact => {
             let worker_action = action.clone();
             let worker_args = args.to_vec();
-            let script_title = action.title.clone();
-            std::thread::spawn(move || {
-                if let ScriptCaptureOutcome::Ran(capture) =
-                    run_script_capture_with_args(&worker_action, &worker_args)
-                    && capture.failed()
-                {
-                    // Silent scripts still owe the user a reason for a
-                    // non-zero exit (R3.5).
-                    let message = script_failure_message(&script_title, &capture);
-                    glib::idle_add_once(move || {
-                        crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
-                    });
-                }
-            });
-            finish_interaction(window, hold);
-        }
-        crate::action::ScriptMode::Compact => {
-            let worker_action = action.clone();
-            let worker_args = args.to_vec();
-            let script_title = action.title.clone();
             std::thread::spawn(move || {
                 let outcome = run_script_capture_with_args(&worker_action, &worker_args);
                 let ScriptCaptureOutcome::Ran(capture) = outcome else {
                     return;
                 };
-                if capture.failed() {
-                    let message = script_failure_message(&script_title, &capture);
-                    glib::idle_add_once(move || {
-                        crate::ui::show_toast_osd(None, crate::ui::ToastKind::Error, &message);
-                    });
-                    return;
+                // Silent scripts still owe the user a reason for a non-zero
+                // exit (R3.5); their output is not shown.
+                if mode == crate::action::ScriptMode::Compact || capture.failed() {
+                    announce_script_result(worker_action.title, capture, busy);
                 }
-                let trimmed = capture.stdout.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let text = trimmed.to_string();
-                glib::idle_add_once(move || {
-                    crate::services::notifications::push_notification(&script_title, &text, "", 0);
-                    if !crate::services::notifications::is_dnd_enabled() {
-                        crate::ui::show_notification_osd(None, &script_title, &text, "", "", 4500);
-                    }
-                });
             });
             finish_interaction(window, hold);
         }
@@ -282,23 +289,15 @@ fn dispatch_script_run(
                 script_output_view,
                 &action.title,
             );
-            let script_output_view = script_output_view.clone();
+            let run_ctx = ctx.clone();
             let action = action.clone();
-            let launcher = Rc::clone(launcher);
-            let window = window.clone();
-            let hold = Rc::clone(hold);
             crate::ui::worker::spawn_blocking_then(
-                move || run_script_capture_with_args(&worker_action, &worker_args),
-                move |outcome| {
-                    finish_script_run(
-                        outcome,
-                        token,
-                        &script_output_view,
-                        &action,
-                        &launcher,
-                        &window,
-                        &hold,
-                    );
+                move || {
+                    let outcome = run_script_capture_with_args(&worker_action, &worker_args);
+                    (outcome, busy)
+                },
+                move |(outcome, busy)| {
+                    finish_script_run(outcome, token, &run_ctx, &action, busy);
                 },
             );
         }
@@ -350,6 +349,22 @@ mod confirmation_tests {
             0,
         );
         assert!(capture_target(&journal).is_some(), "found on PATH");
+    }
+
+    #[test]
+    fn a_result_nobody_watches_leaves_the_palette_alone() {
+        let run = |stdout: &str, exit_code| ScriptCapture {
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            exit_code: Some(exit_code),
+            timed_out: false,
+        };
+        for capture in [run("", 0), run("done", 0), run("", 1)] {
+            assert_eq!(result_route(false, &capture), ResultRoute::Announce);
+        }
+        assert_eq!(result_route(true, &run(" \n", 0)), ResultRoute::Close);
+        assert_eq!(result_route(true, &run("done", 0)), ResultRoute::View);
+        assert_eq!(result_route(true, &run("", 1)), ResultRoute::View);
     }
 
     #[test]

@@ -1436,7 +1436,9 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) -> Ou
             // seconds. Run them off the caller's thread so the GUI never
             // freezes; `copy_to_clipboard` shells out to wl-copy/xclip and is
             // safe to call from a worker thread.
+            let busy = crate::busy::busy();
             std::thread::spawn(move || {
+                let _busy = busy;
                 if let Some(result) = execute_http_request(&req) {
                     if let Outcome::Failed(reason) | Outcome::Denied(reason) =
                         copy_to_clipboard(&result)
@@ -1468,7 +1470,11 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) -> Ou
             // Seconds of model time: off the caller's thread. By the time it
             // answers, the palette is gone and the window with the selection
             // has focus again, so the paste lands there.
-            std::thread::spawn(move || run_quick_ai(&task, &request));
+            let busy = crate::busy::busy();
+            std::thread::spawn(move || {
+                let _busy = busy;
+                run_quick_ai(&task, &request);
+            });
             Outcome::Ok("Asking the AI…".to_string())
         }
         ExecutionRequest::ExtensionExec {
@@ -1478,7 +1484,9 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) -> Ou
         } => {
             // A JSON-RPC round trip with its own timeout: keep it off the
             // caller's thread, like the HTTP round trips above.
+            let busy = crate::busy::busy();
             std::thread::spawn(move || {
+                let _busy = busy;
                 run_extension_item(&binary, &id, &granted, origin.as_deref())
             });
             Outcome::Ok("Running extension item".to_string())
