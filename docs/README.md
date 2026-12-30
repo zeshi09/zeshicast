@@ -4,42 +4,58 @@
 
 ---
 
-## 📚 Актуальная документация (Active Documentation)
+## 📚 Действующие документы
 
-### 🏗 Архитектура и Разработка
+### Разработка и дизайн
 
-- [📄 Master Plan (`MASTER_PLAN.md`)](MASTER_PLAN.md) — Общий продуктовый план: командный центр для Wayland/GTK4, стек и вехи.
-- [📄 Architecture & UI Design (`DESIGN.md`)](DESIGN.md) — Описание архитектурных решений ядра лаунчера, обработчиков действий и GTK4 UI.
-- [📄 Developer Guide (`development.md`)](development.md) — Инструкция по сборке, тестированию (`cargo test --features gui`), линтингу и локальной разработке.
-- [📄 GTK4 Design System (`design-system-plan.md`)](design-system-plan.md) — Полный план дизайн-системы, токенов CSS и компонентов UI.
+- [📄 Developer Guide (`development.md`)](development.md) — сборка, тесты (`cargo test --features gui`), линтинг, локальная разработка.
+- [📄 Design Brief (`DESIGN.md`)](DESIGN.md) — дизайн-бриф направления C: токены, выделение, футер, акцент.
 
-### 🔒 Безопасность и Приватность
+### Расширения
 
-- [📄 Security Policy & Threat Model (`security.md`)](security.md) — Модель угроз, безопасное ограничение прав расширений и защита атомарных файлов.
-- [📄 Writing Extensions (`extensions.md`)](extensions.md) — Руководство автора расширений: манифест, права, JSON-RPC-протокол, лимиты, шаблон; схема `resources/extension.schema.json`.
-- [📄 Extension Registry (`extensions-registry.md`)](extensions-registry.md) — Формат записи реестра, проверки `--extension-install` (sha256, права, распаковка только в `extensions/`), `mkZeshicastExtension` для Nix.
-- [📄 Privacy & Data Retention (`privacy.md`)](privacy.md) — Политики сохранения истории буфера обмена, фильтрация приватного режима и маскирование секрета.
+- [📄 Writing Extensions (`extensions.md`)](extensions.md) — манифест, права, JSON-RPC-протокол, лимиты, шаблон; схема `resources/extension.schema.json`.
+- [📄 Extension Registry (`extensions-registry.md`)](extensions-registry.md) — формат записи реестра, проверки `--extension-install` (sha256, права, распаковка только в `extensions/`), `mkZeshicastExtension` для Nix.
 
-### 🗺 План развития (Roadmaps & Features)
+### Безопасность и приватность
 
-- [📄 Product Plan 2026-11-02 (`product-plan-2026-11-02.md`)](product-plan-2026-11-02.md) — **Актуальный** пошаговый план: фазы Q0–Q8, гейты владельца, метрики успеха, перенос шагов из плана 2026-09-19.
-- [📄 Product Review 2026-11-02 (`product-review-2026-11-02.md`)](product-review-2026-11-02.md) — Ревью кода и продуктовое сравнение с Raycast 2.0 и Vicinae v0.29.2; основание плана 2026-11-02.
-- [📄 Product Plan 2026-09-19 (`product-plan-2026-09-19.md`)](product-plan-2026-09-19.md) — План развития по итогам сравнения: фазы P0–P5 (заменён планом 2026-11-02).
-- [📄 Vicinae Product Comparison 2026-09-19 (`vicinae-comparison-2026-09-19.md`)](vicinae-comparison-2026-09-19.md) — Продуктовое сравнение с Vicinae v0.29.0: матрица возможностей, где мы сильнее, цены догоняния, три стратегии и приоритизированный бэклог.
-- [📄 Vicinae Parity Roadmap (`vicinae-parity-roadmap.md`)](vicinae-parity-roadmap.md) — Дорожная карта паритета с командными центрами (Vicinae/Raycast), метрики покрытия тестами.
-- [📄 Linux Command Center Vision (`linux-command-center-plan.md`)](linux-command-center-plan.md) — Концепция превращения Zeshicast в полноценный системный командный центр.
-- [📄 Raycast Linux Feature Matrix (`raycast-linux-features.md`)](raycast-linux-features.md) — Сравнительная матрица возможностей Zeshicast и Raycast.
-- [📄 Action Plan 2026-08-23 (`ACTION_PLAN_2026-08-23.md`)](ACTION_PLAN_2026-08-23.md) — Текущий план действий по устранению замечаний аудита и рефакторингу P3.
-- [📄 Full Review 2026-08-23 (`full-review-2026-08-23.md`)](full-review-2026-08-23.md) — Полный отчет комплексного аудита архитектуры, безопасности и тестов.
-- [📄 Full Review 2026-09-11 (`full-review-2026-09-11.md`)](full-review-2026-09-11.md) — Ревью-основание плана исправлений (B-1…M-18).
-- [📄 Remediation Plan 2026-09-11 (`remediation-plan-2026-09-11.md`)](remediation-plan-2026-09-11.md) — Исполнительный план по итогам ревью (выполнен).
-- [📄 Remediation Acceptance (`remediation-acceptance.md`)](remediation-acceptance.md) — Приёмка плана: находка → шаг → коммит → тест, что осталось за человеком.
+- [📄 Security Policy & Threat Model (`security.md`)](security.md) — модель угроз, права расширений, атомарная запись файлов.
+- [📄 Privacy & Data Retention (`privacy.md`)](privacy.md) — что хранится, как долго, приватный режим, маскирование секретов.
+
+### Планы
+
+- [📄 Product Plan 2026-11-02 (`product-plan-2026-11-02.md`)](product-plan-2026-11-02.md) — действующий продуктовый план: фазы Q0–Q8, гейты владельца, метрики.
+- [📄 Remediation Plan 2026-12-15 (`remediation-plan-2026-12-15.md`)](remediation-plan-2026-12-15.md) — план исправлений по ревью v0.4.0.
 
 ---
 
-## 🗄 Архив проверок и аудитов (Archive & Completed Audits)
+## 🗄 История
 
-Все исторические отчеты, аудиты кода, планы рефакторинга и проверки безопасности были на 100% выполнены в коде и перенесены в архив `docs/archive/`:
+Старые ревью, планы и сравнения. Они описывают состояние на свою дату и не обновляются; статусы внутри них могли устареть.
+
+### Ревью и приёмка
+
+- [`full-review-2026-08-23.md`](full-review-2026-08-23.md) — аудит архитектуры, безопасности и тестов.
+- [`full-review-2026-09-11.md`](full-review-2026-09-11.md) — ревью-основание плана исправлений (B-1…M-18).
+- [`remediation-acceptance.md`](remediation-acceptance.md) — приёмка плана 2026-09-11: находка → шаг → коммит → тест.
+- [`full-review-2026-10-04.md`](full-review-2026-10-04.md) — полное ревью перед планом 2026-10-04.
+- [`ui-ux-review-2026-10-05.md`](ui-ux-review-2026-10-05.md) — ревью интерфейса; часть пунктов не подтвердилась (см. план 2026-12-15).
+- [`product-review-2026-11-02.md`](product-review-2026-11-02.md) — ревью и сравнение с Raycast 2.0 и Vicinae v0.29.2, основание плана 2026-11-02.
+- [`vicinae-comparison-2026-09-19.md`](vicinae-comparison-2026-09-19.md) — сравнение с Vicinae v0.29.0.
+
+### Прежние планы и идеи
+
+- [`MASTER_PLAN.md`](MASTER_PLAN.md) — первый продуктовый план: стек и вехи.
+- [`ACTION_PLAN_2026-08-23.md`](ACTION_PLAN_2026-08-23.md) — план по замечаниям аудита 2026-08-23.
+- [`remediation-plan-2026-09-11.md`](remediation-plan-2026-09-11.md) — выполнен.
+- [`remediation-plan-2026-10-04.md`](remediation-plan-2026-10-04.md) — план по ревью 2026-10-04.
+- [`product-plan-2026-09-19.md`](product-plan-2026-09-19.md) — заменён планом 2026-11-02.
+- [`live-updates-osd-plan-2026-11-03.md`](live-updates-osd-plan-2026-11-03.md) — живые данные и OSD громкости/яркости.
+- [`design-system-plan.md`](design-system-plan.md) — дизайн-система до направления C (заменена `DESIGN.md`).
+- [`vicinae-parity-roadmap.md`](vicinae-parity-roadmap.md) — дорожная карта паритета с Vicinae/Raycast.
+- [`linux-command-center-plan.md`](linux-command-center-plan.md) — концепция командного центра.
+- [`raycast-linux-features.md`](raycast-linux-features.md) — матрица возможностей Zeshicast и Raycast.
+
+### Архив (`archive/`)
 
 - [📁 docs/archive/ai_audits/](archive/ai_audits/README.md) — **Завершённые AI-аудиты**
   - [📄 code_review.md](archive/ai_audits/code_review.md) — Исправление TOCTOU, `statvfs`, двойного экранирования и дрифта таймера.

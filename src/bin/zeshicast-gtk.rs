@@ -38,6 +38,67 @@ const G_SOURCE_CONTINUE: i32 = 1;
 const SIGINT: i32 = 2;
 /// POSIX SIGTERM (`systemctl --user stop`, plain `kill`).
 const SIGTERM: i32 = 15;
+/// `--daemon` while a daemon is running: nothing was started.
+const EXIT_DAEMON_RUNNING: u8 = 3;
+/// `--daemon` while a launcher without a daemon is running (EX_TEMPFAIL): that
+/// process is on its way out, so the start has to be tried again.
+const EXIT_RETRY_DAEMON: u8 = 75;
+
+/// How often a process started by a volume key checks whether it may go.
+const OSD_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What that process does at each check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsdExit {
+    Wait,
+    /// A palette was opened meanwhile; its own exit check takes over.
+    Stay,
+    Quit,
+}
+
+fn osd_exit_step(has_palette: bool, linger_over: bool, busy: bool) -> OsdExit {
+    if has_palette {
+        OsdExit::Stay
+    } else if !linger_over || busy {
+        OsdExit::Wait
+    } else {
+        OsdExit::Quit
+    }
+}
+
+/// What a `--daemon` command line does to the process that received it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonRequest {
+    /// Our own command line: this process becomes the daemon.
+    Start,
+    /// Sent by another process to the running daemon.
+    AlreadyRunning,
+    /// Sent to a process without a daemon. It must not be adopted: it lives
+    /// outside the service unit, which would see its own process leave with
+    /// success and consider the daemon stopped.
+    Retry,
+}
+
+fn daemon_request(is_remote: bool, daemon_held: bool) -> DaemonRequest {
+    match (is_remote, daemon_held) {
+        (false, _) => DaemonRequest::Start,
+        (true, true) => DaemonRequest::AlreadyRunning,
+        (true, false) => DaemonRequest::Retry,
+    }
+}
+
+/// The exit status of a refused `--daemon`; it is not 0, so that
+/// `Restart=on-failure` starts the sender again.
+fn daemon_refusal(request: DaemonRequest) -> Option<(u8, &'static str)> {
+    match request {
+        DaemonRequest::Start => None,
+        DaemonRequest::AlreadyRunning => Some((EXIT_DAEMON_RUNNING, "a daemon is already running")),
+        DaemonRequest::Retry => Some((
+            EXIT_RETRY_DAEMON,
+            "a launcher without a daemon is still open; start the daemon again once it has left",
+        )),
+    }
+}
 
 /// Run `handler` on the default main context every time `signum` is delivered.
 /// The source lives until the process exits; the boxed closure is released by
@@ -215,36 +276,49 @@ fn main() -> glib::ExitCode {
                 if state.borrow().is_none() {
                     // No daemon was running, so this process is the app:
                     // leave once the OSD is gone instead of staying resident.
-                    // Every key press pushes the deadline back; the timers of
-                    // earlier presses find it in the future and do nothing.
+                    // Every key press pushes the deadline back.
                     let deadline = zeshicast::ui::exit_deadline(std::time::Instant::now());
                     exit_deadline.set(Some(deadline));
                     let app = app.clone();
                     let state = Rc::clone(&state);
                     let exit_deadline = Rc::clone(&exit_deadline);
-                    let linger = deadline.saturating_duration_since(std::time::Instant::now());
                     // Until then nothing else may hold the application (the
                     // OSD can appear only once `wpctl` answered), and without
                     // a hold the process would leave at once.
                     let hold = app.hold();
-                    glib::timeout_add_local(linger, move || {
+                    // Polled, not one shot: a timer may fire a little before
+                    // the deadline, and the cached OSD window would then keep
+                    // the process for good.
+                    glib::timeout_add_local(OSD_EXIT_POLL, move || {
                         let _held_until_removed = &hold;
                         let due = exit_deadline.get().is_none_or(|deadline| {
                             zeshicast::ui::exit_is_due(deadline, std::time::Instant::now())
                         });
-                        if due && state.borrow().is_none() {
-                            if zeshicast::background_work_running() {
-                                return glib::ControlFlow::Continue;
+                        let busy = zeshicast::background_work_running();
+                        match osd_exit_step(state.borrow().is_some(), due, busy) {
+                            OsdExit::Wait => glib::ControlFlow::Continue,
+                            OsdExit::Stay => glib::ControlFlow::Break,
+                            OsdExit::Quit => {
+                                app.quit();
+                                glib::ControlFlow::Break
                             }
-                            app.quit();
                         }
-                        glib::ControlFlow::Break
                     });
                 }
                 return glib::ExitCode::SUCCESS;
             }
 
             let daemon = args.iter().any(|arg| arg == "--daemon");
+            if daemon {
+                let request = daemon_request(command_line.is_remote(), hold.borrow().is_some());
+                // Nothing is touched: an open palette stays, and a process
+                // without a daemon leaves by itself once it is closed and its
+                // background work is done.
+                if let Some((code, reason)) = daemon_refusal(request) {
+                    log::info!("refused a second --daemon: {reason}");
+                    return glib::ExitCode::from(code);
+                }
+            }
             if !daemon {
                 // Q2.1: closed by the first frame after the window maps.
                 zeshicast::trace::begin("show");
@@ -300,7 +374,18 @@ fn main() -> glib::ExitCode {
         zeshicast::trace::summary();
     });
 
-    app.run()
+    let code = app.run();
+    // The refusal was decided in the other process; tell this terminal too.
+    if args.iter().any(|arg| arg == "--daemon") {
+        let refused = [DaemonRequest::AlreadyRunning, DaemonRequest::Retry]
+            .into_iter()
+            .filter_map(daemon_refusal)
+            .find(|(status, _)| code == glib::ExitCode::from(*status));
+        if let Some((_, reason)) = refused {
+            eprintln!("zeshicast-gtk: {reason}");
+        }
+    }
+    code
 }
 
 fn wants_help(args: &[String]) -> bool {
@@ -431,6 +516,12 @@ In the window:
   Ctrl+S                  Open snippet manager
   Delete                  In snippet manager: delete selected snippet
   Ctrl+D                  Open dashboard
+  Ctrl+T                  Open system monitor
+  Ctrl+U                  Open notifications
+  Ctrl+E                  Open emoji picker (in the snippet manager: edit)
+  Ctrl+F                  Open fonts
+  Ctrl+P                  Pin or unpin the selected result
+  Ctrl+Z                  Undo
   Ctrl+I                  Open local AI chat
   Ctrl+M                  Open media status
   Ctrl+O                  Open audio mixer (output/input devices and volumes)
@@ -458,6 +549,27 @@ In the window:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_key_process_keeps_checking_until_it_may_leave() {
+        // A timer that fired early must not be the last one.
+        assert_eq!(osd_exit_step(false, false, false), OsdExit::Wait);
+        assert_eq!(osd_exit_step(false, true, true), OsdExit::Wait);
+        assert_eq!(osd_exit_step(false, true, false), OsdExit::Quit);
+        assert_eq!(osd_exit_step(true, true, false), OsdExit::Stay);
+    }
+
+    #[test]
+    fn only_a_process_s_own_command_line_makes_it_the_daemon() {
+        assert_eq!(daemon_request(false, false), DaemonRequest::Start);
+        assert_eq!(daemon_request(true, true), DaemonRequest::AlreadyRunning);
+        assert_eq!(daemon_request(true, false), DaemonRequest::Retry);
+        assert_eq!(daemon_refusal(DaemonRequest::Start), None);
+        for request in [DaemonRequest::AlreadyRunning, DaemonRequest::Retry] {
+            let (status, _) = daemon_refusal(request).expect("refused");
+            assert_ne!(status, 0, "systemd must see a failure");
+        }
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 

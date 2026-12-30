@@ -36,8 +36,7 @@ For contributor workflows, read [docs/development.md](docs/development.md).
 
 [Vicinae](https://github.com/vicinae/vicinae) is the closest project and the
 better pick if you want breadth today: Raycast-compatible React extensions
-and both stores, a browser tab switcher, snippet expansion, emoji and font
-pickers, more polish. zeshicast trades that breadth for a built-in service
+and both stores, a browser tab switcher, snippet expansion, more polish. zeshicast trades that breadth for a built-in service
 layer and a smaller, auditable extension model. Raycast itself does not run on
 Linux. The full comparison, including where zeshicast is behind, is in
 [docs/product-review-2026-11-02.md](docs/product-review-2026-11-02.md)
@@ -273,6 +272,10 @@ Enter        Run selected result (opens form panel for commands with missing arg
              on a clipboard or snippet row: paste it into the previous window
              (Preferences → General → "Enter on clipboard & snippets": Paste/Copy)
 Ctrl+Enter   Copy selected value
+Ctrl+P       Pin / unpin the selected result
+Ctrl+Shift+F Show the selected file in the file manager
+Ctrl+Z       Undo
+Ctrl+S       Snippet manager — add, edit (Ctrl+E), delete
 Ctrl+K       Action panel — pin, unpin, set alias, secondary actions
 Ctrl+B       Extension browser — list custom commands, switch them on or off (Space)
 Ctrl+,       Preferences editor — UI, privacy, AI, translate, integration settings
@@ -283,7 +286,9 @@ Ctrl+M       Media view — MPRIS over D-Bus, album art, scrubber, controls
 Ctrl+O       Audio mixer — output/input devices and volumes
 Ctrl+U       Notifications view — history, DND, clear all, per-item dismiss
 Ctrl+I       AI Chat — local prompt/answer view
-Ctrl+H       Clipboard history — text + images, copy, delete, clear
+Ctrl+H       Clipboard history — text + images, copy, delete, clear (Ctrl+Delete)
+Ctrl+E       Emoji picker
+Ctrl+F       Fonts
 Esc          Hide (daemon mode) or quit
 Up/Down      Move selection
 ```
@@ -343,9 +348,13 @@ so it works with or without the daemon.
 ```bash
 zeshicast                       Start interactive REPL
 zeshicast firefox               Print matching actions and exit
+zeshicast -- --foo              Search for text that starts with a dash
+zeshicast --help | --version    Print the usage or the version (-h, -V)
 zeshicast --export [file]       Export config to tar.gz, excluding API keys by default
-zeshicast --export [file] --include-secrets
+zeshicast --export [file] --include-secrets[=true|false]
                                 Export config including API keys and secret-like preferences
+zeshicast --export [file] --include-history[=true|false]
+                                Also export clipboard and usage history
 zeshicast --import file.tar.gz  Import config from tar.gz
 zeshicast --extension-lint DIR [--json] [--allow cap1,cap2]
                                 Check an extension; exit 1 on errors
@@ -353,7 +362,14 @@ zeshicast --extension-install ID [--registry FILE|URL] [--root DIR] [--yes]
                                 Install an extension from the registry after
                                 checking its sha256 and permissions
                                 (docs/extensions-registry.md)
+zeshicast --reset-encrypted-data [--yes]
+                                Delete history, snippets and their key when the
+                                key is lost (docs/privacy.md)
 ```
+
+Options are read only as the first argument, so `zeshicast shell ls -h` is a
+query. An unknown option, a missing value or an extra argument is an error on
+stderr with exit code 2.
 
 ## Daemon mode
 
@@ -367,6 +383,13 @@ zeshicast-gtk --daemon    # start the resident daemon
 zeshicast-gtk             # pop the launcher window (forwards to the daemon)
 zeshicast-gtk --quit      # stop the daemon
 ```
+
+`--daemon` never takes over a launcher that was started without it (the hotkey
+was pressed before the daemon was up): that process keeps its open palette and
+leaves once the palette is closed and its background work is done, and the new
+`--daemon` exits with code 75 so that systemd (`Restart=on-failure`) starts it
+again. While a daemon is running, `--daemon` exits with code 3 and leaves it
+alone.
 
 Clipboard/notification capture happens while the daemon holds the session; the
 launcher is a single GApplication instance, so re-invoking `zeshicast-gtk` just
@@ -427,8 +450,7 @@ Runtime integrations use session tools when present:
 - `grim`/`slurp` for screenshot actions in some compositor command sets;
 - `wtype` to paste clipboard/snippet rows into the active window (Enter) and
   for the "type text" secondary action; without it Enter only copies and says
-  so. The flake package already puts it on `PATH`;
-- `tar` for import/export.
+  so. The flake package already puts it on `PATH`.
 
 The Nix package wraps `wl-clipboard` and `wtype` into PATH. The other tools are expected to
 come from the user's graphical session or system packages; missing tools usually
@@ -479,6 +501,10 @@ bind = SUPER, SPACE, exec, ~/.local/bin/zeshicast-gtk
 bindsym $mod+space exec ~/.local/bin/zeshicast-gtk
 ```
 
+Start the daemon in one way only: either the systemd unit or
+`spawn-at-startup`. A second `--daemon` exits with a code other than 0 and the
+unit would keep restarting it.
+
 For GNOME/KDE, add the command through the desktop environment keyboard shortcuts
 settings.
 
@@ -518,11 +544,10 @@ bindsym XF86AudioMute exec zeshicast-gtk --volume mute
 
 ```text
 ~/.config/zeshicast/quicklinks.txt   lines: Name | tag1,tag2 = https://example.com?q={{query}}
-~/.config/zeshicast/snippets.txt     lines: Name | tag1,tag2 = text to copy
 ~/.config/zeshicast/commands/*.toml  custom command TOMLs
 ~/.config/zeshicast/extensions/*/extension.toml  local extension manifests
 ~/.config/zeshicast/preferences.toml global extension preferences
-~/.config/zeshicast/zeshicast.db     SQLite clipboard and usage history
+~/.config/zeshicast/zeshicast.db     SQLite snippets, clipboard and usage history
 ~/.cache/zeshicast/clipboard/        cached clipboard image PNGs
 ~/.config/zeshicast/aliases.txt      lines: ff = Firefox
 ~/.config/zeshicast/pins.txt         lines: App:Firefox or Firefox
@@ -561,12 +586,21 @@ as a token or a secret.
 Google    | web,search = https://www.google.com/search?q={{query}}
 GitHub    | dev,search = https://github.com/search?q={{query}}
 
-# ~/.config/zeshicast/snippets.txt
-Today     | date      = {{date}}
-Meeting   | work,date = {{date:%d.%m.%Y}} {{time:%H:%M}}
-Debug     | dev       = Query: {{query}}, Clipboard: {{clipboard}}
-VAT       | finance   = Total: {{calc:100 * 1.2}}
 ```
+
+Snippets are kept in `zeshicast.db`, not in a text file: add and edit them in
+the snippet manager (Ctrl+S) or with "Create snippet" in the search. Their text
+takes the same placeholders:
+
+```text
+{{date}}
+{{date:%d.%m.%Y}} {{time:%H:%M}}
+Query: {{query}}, Clipboard: {{clipboard}}
+Total: {{calc:100 * 1.2}}
+```
+
+A `snippets.txt` from an older version is imported once at the first start and
+renamed to `snippets.txt.migrated`.
 
 Tags are optional. Search matches both names and tags.
 

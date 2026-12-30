@@ -22,6 +22,14 @@ fn run_cli(command: CliCommand) -> i32 {
             print_help();
             0
         }
+        CliCommand::Version => {
+            println!("zeshicast {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        CliCommand::UsageError(message) => {
+            eprintln!("zeshicast: {message}\nRun `zeshicast --help` for usage.");
+            2
+        }
         CliCommand::Export {
             dest,
             include_secrets,
@@ -388,6 +396,9 @@ fn print_help() {
 Usage:
   zeshicast                 Start interactive command palette
   zeshicast <query>         Print matching actions
+  zeshicast -- <query>      The same for a query that starts with a dash
+  zeshicast --help, -h      Print this help
+  zeshicast --version, -V   Print the version
   zeshicast --export [file] Export config to tar.gz without API keys unless
                             the export_include_secrets preference or the flag says otherwise
   zeshicast --export [file] --include-secrets[=true|false]
@@ -405,7 +416,10 @@ Usage:
   zeshicast --reset-encrypted-data [--yes]
                             Delete clipboard history, snippets and their key, when
                             the key is lost and they cannot be decrypted
-                            (docs/extensions.md)
+                            (docs/privacy.md)
+
+Options are read only as the first argument. A wrong or missing one is an error
+(exit code 2). Boolean values: true/false, 1/0, yes/no.
 
 Queries:
   firefox                   Search installed .desktop applications (reads XDG_DATA_DIRS)
@@ -434,20 +448,22 @@ Queries:
 
 Config:
   ~/.config/zeshicast/quicklinks.txt   lines: Name | tag1,tag2 = https://example.com?q={{{{query}}}}
-  ~/.config/zeshicast/snippets.txt     lines: Name | tag1,tag2 = text to copy
   ~/.config/zeshicast/commands/*.toml  custom command TOMLs
   ~/.config/zeshicast/extensions/*/extension.toml  local extension manifests
   ~/.config/zeshicast/preferences.toml global extension preferences
-  ~/.config/zeshicast/zeshicast.db     SQLite clipboard and usage history
+  ~/.config/zeshicast/zeshicast.db     SQLite snippets, clipboard and usage history
   ~/.cache/zeshicast/clipboard/        cached clipboard image PNGs
   ~/.config/zeshicast/aliases.txt      lines: ff = Firefox
   ~/.config/zeshicast/pins.txt         lines: App:Firefox or Firefox
 
-AI / Translate preferences (in preferences.toml):
-  ai_endpoint    = \"http://localhost:11434/v1\"
-  ai_model       = \"gemma4:e4b\"
-  ai_api_key     = \"\"
-  translate_endpoint = \"https://libretranslate.com\"
+AI / Translate preferences (in preferences.toml; these are the defaults):
+  ai_provider        = \"ollama\"    # or \"openai\" for /v1/chat/completions
+  ollama_endpoint    = \"http://localhost:11434\"
+  ollama_model       = \"llama3.2:3b\"
+  ai_endpoint        = \"https://api.openai.com/v1\"   # ai_provider = \"openai\"
+  ai_model           = \"gpt-4o-mini\"
+  ai_api_key         = \"\"
+  translate_endpoint = \"http://localhost:5000\"
   translate_api_key  = \"\"
   translate_target   = \"en\"
 
@@ -464,11 +480,12 @@ Command TOML:
     {{ name = \"env\", type = \"enum\", required = true, options = [\"dev\", \"prod\"] }},
     {{ name = \"service\", type = \"text\", required = true }}
   ]
+  permissions = [\"shell\"]   # enforced: \"shell\", \"network\", \"filesystem\", \"clipboard_write\"
+  # tables go after the plain keys
   [preferences]
   workspace = \"~/Code\"
   [env]
   DEPLOY_TOKEN = \"{{{{pref:deploy_token}}}}\"
-  permissions = [\"shell\"]   # enforced: \"shell\", \"network\", \"filesystem\", \"clipboard_write\"
 "
     );
 }

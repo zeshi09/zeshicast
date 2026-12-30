@@ -77,6 +77,8 @@ pub fn ensure_ui(
     daemon: bool,
     configure_window: WindowConfigurator,
 ) {
+    // Only for this process's own command line: the caller refuses `--daemon`
+    // from another process (P5-4), so a running launcher is never adopted.
     if daemon && hold.borrow().is_none() {
         *hold.borrow_mut() = Some(app.hold());
     }
@@ -137,8 +139,8 @@ const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// R5.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterClose {
-    /// The palette is back on screen, or a `--daemon` call made this process
-    /// the daemon: nothing to do.
+    /// The palette is back on screen, or the daemon holds the process: nothing
+    /// to do.
     Stay,
     /// Still within the linger, a toast/OSD is on screen, or background work
     /// is unfinished: check again.
@@ -536,7 +538,7 @@ mod tests {
             after_close_decision(false, false, false, true, true),
             AfterClose::Wait
         );
-        // Shown again by a later invocation, or turned into the daemon.
+        // Shown again by a later invocation, or held by the daemon.
         assert_eq!(
             after_close_decision(false, true, false, true, false),
             AfterClose::Stay

@@ -74,7 +74,7 @@ linux
 
 - High-contrast text legibility respecting system themes and dark modes.
 - One keycap style (body face, tabular numerals, no brackets) for every keyboard shortcut, and keycap + label hints in every sub-view footer.
-- Every text token is checked at 4.5:1 or better on base, selected and card surfaces in both themes (`scripts/contrast-check.py`); the selected row reads by its fill alone, with the accent stripe as a second cue.
+- Every text token is checked at 4.5:1 or better on base, selected and card surfaces in both themes (`scripts/contrast-check.py`); the selected row reads by its fill alone, with no leading stripe.
 - Clear warning distinctions (`ac_red`) for destructive actions and critical notifications, carried by an icon or border, never by colour alone on the selection edge.
 - Motion follows `gtk-enable-animations`.
 - Semantic keyboard navigation skipping non-actionable headers and separator rows.
