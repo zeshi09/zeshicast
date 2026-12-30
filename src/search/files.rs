@@ -127,10 +127,17 @@ const PRIORITY_DIRS: [&str; 5] = ["Desktop", "Downloads", "Documents", "Projects
 /// from systemd or the compositor, so it says nothing about the user's intent,
 /// and walking `cwd.parent()` from `$HOME` (or `/`) used to fill the whole
 /// budget before `~/Downloads` was ever reached (Q0.1).
+///
+/// A root that is a symlink keeps its own path, which is what the user knows
+/// it by. A priority folder that leads to `$HOME` or to an earlier one is left
+/// out.
 pub(crate) fn default_roots(home: &Path) -> Vec<PathBuf> {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut taken = HashSet::from([real(home)]);
     PRIORITY_DIRS
         .iter()
         .map(|name| home.join(name))
+        .filter(|root| taken.insert(real(root)))
         .chain(std::iter::once(home.to_path_buf()))
         .collect()
 }
@@ -454,5 +461,27 @@ mod tests {
             elapsed < std::time::Duration::from_millis(30),
             "searching the index must stay fast (M-6), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn a_folder_linked_to_home_or_to_another_root_is_not_a_second_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let disk = dir.path().join("disk");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&disk).unwrap();
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, home.join(name)).unwrap();
+        };
+        link(&home, "Desktop");
+        link(&disk, "Downloads");
+        link(&disk, "Documents");
+        let roots = default_roots(&home);
+        let expected: Vec<_> = ["Downloads", "Projects", "Code"]
+            .iter()
+            .map(|name| home.join(name))
+            .chain([home.clone()])
+            .collect();
+        assert_eq!(roots, expected);
     }
 }

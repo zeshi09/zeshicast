@@ -2,9 +2,17 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "gui", test))]
+use std::time::SystemTime;
 
 use crate::action::{Action, ActionKind, ProcessCommand};
-use crate::search::fuzzy_score;
+use crate::search::{fuzzy_score, fuzzy_score_lower};
+
+/// A match in `GenericName`, `Keywords` or a localized name ranks below every
+/// word-start match of the name itself (340 and up).
+const ALSO_KNOWN_AS_SCORE: i32 = 320;
+/// The least [`fuzzy_score_lower`] of a match that starts at a word.
+const WORD_START_SCORE: i32 = 340;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AppEntry {
@@ -17,6 +25,9 @@ pub(crate) struct AppEntry {
     exec_raw: String,
     exec_name: String,
     comment: Option<String>,
+    /// Lowercased `GenericName`, `Keywords` and localized names, one per line,
+    /// prepared at load so a keystroke allocates nothing for them.
+    also_lower: String,
     icon_name: String,
     /// Where this entry was read from, for the `%k` field code.
     desktop_path: Option<String>,
@@ -29,6 +40,8 @@ pub(crate) struct AppEntry {
 pub(crate) struct HostEnv<'a> {
     /// `XDG_CURRENT_DESKTOP`, already split on `:`.
     pub(crate) current_desktops: Vec<String>,
+    /// Locale keys to read, best first (see [`locale_candidates`]).
+    pub(crate) locales: Vec<String>,
     /// Whether a `TryExec` value names an executable file.
     pub(crate) is_executable: &'a dyn Fn(&str) -> bool,
 }
@@ -40,7 +53,8 @@ pub(crate) struct DesktopSource {
     pub(crate) content: String,
 }
 
-pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
+/// The `applications` folders, in precedence order.
+pub(crate) fn application_dirs(home: &Path) -> Vec<PathBuf> {
     let xdg_data_home = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share"));
@@ -63,34 +77,72 @@ pub(crate) fn load_apps(home: &Path) -> Vec<AppEntry> {
     if flatpak_system.exists() {
         dirs.push(flatpak_system);
     }
+    dirs
+}
 
+pub(crate) fn load_apps(dirs: &[PathBuf]) -> Vec<AppEntry> {
     let mut sources = Vec::new();
     for dir in dirs {
-        collect_desktop_files(&dir, &dir, &mut sources, &mut HashSet::new());
+        collect_desktop_files(dir, &mut sources);
     }
 
     let current_desktops = env::var("XDG_CURRENT_DESKTOP")
         .map(|value| split_list(&value, ':'))
         .unwrap_or_default();
+    // The first of these that is set decides the language of messages.
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
+        .unwrap_or_default();
     resolve_apps(
         sources,
         &HostEnv {
             current_desktops,
+            locales: locale_candidates(&locale),
             is_executable: &executable_on_path,
         },
     )
 }
 
-/// Reads every `.desktop` file under `dir`, recursively, in directory order.
-/// The desktop-file id is the path relative to `root` with `/` turned into `-`.
-/// Symlinked directories are followed (NixOS profiles are made of them), but
-/// each real directory once: a link back up the tree read it again for every
-/// level the kernel allowed and listed its apps under ever longer ids.
-fn collect_desktop_files(
-    root: &Path,
+/// The `[locale]` suffixes that apply to `locale`
+/// (`lang_COUNTRY.ENCODING@MODIFIER`), in the Desktop Entry Specification's
+/// order of preference.
+fn locale_candidates(locale: &str) -> Vec<String> {
+    let (rest, modifier) = match locale.split_once('@') {
+        Some((rest, modifier)) => (rest, Some(modifier)),
+        None => (locale, None),
+    };
+    let rest = rest.split('.').next().unwrap_or_default();
+    let (lang, country) = match rest.split_once('_') {
+        Some((lang, country)) => (lang, Some(country)),
+        None => (rest, None),
+    };
+    if matches!(lang, "" | "C" | "POSIX") {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    if let (Some(country), Some(modifier)) = (country, modifier) {
+        candidates.push(format!("{lang}_{country}@{modifier}"));
+    }
+    if let Some(country) = country {
+        candidates.push(format!("{lang}_{country}"));
+    }
+    if let Some(modifier) = modifier {
+        candidates.push(format!("{lang}@{modifier}"));
+    }
+    candidates.push(lang.to_string());
+    candidates
+}
+
+/// Calls `visit` for every `.desktop` file (`true`) and folder (`false`) under
+/// `dir`, recursively, in a stable order. Symlinked directories are followed
+/// (NixOS profiles are made of them), but each real directory once: a link back
+/// up the tree read it again for every level the kernel allowed and listed its
+/// apps under ever longer ids.
+fn walk_applications(
     dir: &Path,
-    out: &mut Vec<DesktopSource>,
     visited: &mut HashSet<PathBuf>,
+    visit: &mut dyn FnMut(&Path, bool),
 ) {
     let Ok(real) = fs::canonicalize(dir) else {
         return;
@@ -101,30 +153,59 @@ fn collect_desktop_files(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    visit(dir, false);
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     // A stable order keeps which duplicate wins within one directory the same
     // from run to run.
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            collect_desktop_files(root, &path, out, visited);
-            continue;
+            walk_applications(&path, visited, visit);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
+            visit(&path, true);
         }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
-            continue;
+    }
+}
+
+/// Reads every `.desktop` file under `root`. The desktop-file id is the path
+/// relative to `root` with `/` turned into `-`.
+fn collect_desktop_files(root: &Path, out: &mut Vec<DesktopSource>) {
+    walk_applications(root, &mut HashSet::new(), &mut |path, is_file| {
+        if !is_file {
+            return;
         }
         let Ok(relative) = path.strip_prefix(root) else {
-            continue;
+            return;
         };
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
+        let Ok(content) = fs::read_to_string(path) else {
+            return;
         };
         out.push(DesktopSource {
             id: desktop_file_id(relative),
             path: path.display().to_string(),
             content,
         });
+    });
+}
+
+/// What tells one state of the `applications` folders from another: for every
+/// folder and `.desktop` file, where it really is and when it changed.
+#[cfg(any(feature = "gui", test))]
+pub(crate) type AppsStamp = Vec<(PathBuf, Option<SystemTime>)>;
+
+/// The resolved path matters as much as the time: a NixOS profile switch only
+/// repoints a symlink, and everything in `/nix/store` has the mtime 1.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn apps_stamp(dirs: &[PathBuf]) -> AppsStamp {
+    let mut stamp = Vec::new();
+    for dir in dirs {
+        walk_applications(dir, &mut HashSet::new(), &mut |path, _| {
+            let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            stamp.push((real, modified));
+        });
     }
+    stamp
 }
 
 /// Desktop-file id: the path under `applications/` with `/` replaced by `-`.
@@ -142,7 +223,7 @@ pub(crate) fn resolve_apps(sources: Vec<DesktopSource>, host: &HostEnv<'_>) -> V
         if !seen.insert(source.id) {
             continue;
         }
-        let Some(raw) = parse_desktop_raw(&source.content) else {
+        let Some(raw) = parse_desktop_raw(&source.content, &host.locales) else {
             continue;
         };
         if !raw.is_listed(host) {
@@ -186,6 +267,11 @@ struct RawDesktop {
     name: Option<String>,
     exec: Option<String>,
     comment: Option<String>,
+    generic_name: Option<String>,
+    keywords: Option<String>,
+    /// Name, GenericName and Keywords for the current locale, each with the
+    /// rank of the locale key it came from (lower is better).
+    localized: [Option<(usize, String)>; 3],
     icon: Option<String>,
     no_display: bool,
     hidden: bool,
@@ -216,7 +302,23 @@ impl RawDesktop {
         }
     }
 
+    /// The other words the app can be found by.
+    fn also_lower(&self) -> String {
+        let localized = self.localized.iter().flatten().map(|(_, value)| value);
+        [&self.generic_name, &self.keywords]
+            .into_iter()
+            .flatten()
+            .chain(localized)
+            .flat_map(|value| value.split(';'))
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase()
+    }
+
     fn into_entry(self) -> Option<AppEntry> {
+        let also_lower = self.also_lower();
         let exec_raw = self.exec?;
         let exec = clean_desktop_exec(&exec_raw);
         let icon_name = self
@@ -240,6 +342,7 @@ impl RawDesktop {
             exec_raw,
             exec_name,
             comment: self.comment,
+            also_lower,
             icon_name,
             desktop_path: None,
             terminal: self.terminal,
@@ -247,7 +350,7 @@ impl RawDesktop {
     }
 }
 
-fn parse_desktop_raw(content: &str) -> Option<RawDesktop> {
+fn parse_desktop_raw(content: &str, locales: &[String]) -> Option<RawDesktop> {
     let mut raw = RawDesktop::default();
     // Only the `[Desktop Entry]` group describes the app itself. Later
     // `[Desktop Action …]` groups carry their own Name=/Exec= which must not
@@ -273,10 +376,26 @@ fn parse_desktop_raw(content: &str) -> Option<RawDesktop> {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
+        if let Some((base, locale)) = key.strip_suffix(']').and_then(|key| key.split_once('[')) {
+            let slot = ["Name", "GenericName", "Keywords"]
+                .iter()
+                .position(|known| *known == base);
+            let rank = locales.iter().position(|wanted| wanted == locale);
+            if let (Some(slot), Some(rank)) = (slot, rank)
+                && raw.localized[slot]
+                    .as_ref()
+                    .is_none_or(|(best, _)| rank < *best)
+            {
+                raw.localized[slot] = Some((rank, value.to_string()));
+            }
+            continue;
+        }
         match key {
             "Name" => raw.name = Some(value.to_string()),
             "Exec" => raw.exec = Some(value.to_string()),
             "Comment" => raw.comment = Some(value.to_string()),
+            "GenericName" => raw.generic_name = Some(value.to_string()),
+            "Keywords" => raw.keywords = Some(value.to_string()),
             "Icon" => raw.icon = Some(value.to_string()),
             "NoDisplay" => raw.no_display = value == "true",
             "Hidden" => raw.hidden = value == "true",
@@ -294,7 +413,7 @@ fn parse_desktop_raw(content: &str) -> Option<RawDesktop> {
 /// A single entry parsed on its own, ignoring host-dependent rules
 /// (`TryExec`, `OnlyShowIn`/`NotShowIn`); `Hidden`/`NoDisplay` still hide it.
 pub(crate) fn parse_desktop_content(content: &str) -> Option<AppEntry> {
-    let raw = parse_desktop_raw(content)?;
+    let raw = parse_desktop_raw(content, &[])?;
     if raw.no_display || raw.hidden {
         return None;
     }
@@ -465,8 +584,12 @@ pub(crate) fn search_apps(
     query: &str,
     terminal: &TerminalPick<'_>,
 ) -> Vec<Action> {
+    let query_lower = query.trim().to_lowercase();
     apps.iter()
         .filter_map(|app| {
+            let also = fuzzy_score_lower(&app.also_lower, &query_lower)
+                .filter(|score| *score >= WORD_START_SCORE)
+                .map(|_| ALSO_KNOWN_AS_SCORE);
             let haystack = {
                 let mut h = app.name.clone();
                 if !app.exec_name.is_empty() && app.exec_name != app.name {
@@ -482,7 +605,9 @@ pub(crate) fn search_apps(
             // The name alone, too: the exec name and comment appended to it
             // turned an exact name into a mere prefix (361 instead of 500),
             // so a file with the same name outranked the app (Q6.2).
-            let score = fuzzy_score(&haystack, query).max(fuzzy_score(&app.name, query))?;
+            let score = fuzzy_score(&haystack, query)
+                .max(fuzzy_score(&app.name, query))
+                .max(also)?;
             Some(app_action(app, score + 100, terminal))
         })
         .collect()
@@ -553,7 +678,7 @@ mod tests {
         std::os::unix::fs::symlink(&apps, apps.join("sub/loop")).unwrap();
 
         let mut sources = Vec::new();
-        collect_desktop_files(&apps, &apps, &mut sources, &mut HashSet::new());
+        collect_desktop_files(&apps, &mut sources);
         let ids: Vec<&str> = sources.iter().map(|source| source.id.as_str()).collect();
         assert_eq!(ids, ["sub-foo.desktop"]);
     }
@@ -590,6 +715,7 @@ mod tests {
             exec_raw: exec.to_string(),
             exec_name: "app".to_string(),
             comment: None,
+            also_lower: String::new(),
             icon_name: "icon".to_string(),
             desktop_path: Some("/usr/share/applications/app.desktop".to_string()),
             terminal: false,
@@ -719,6 +845,7 @@ mod tests {
         let is_executable = move |bin: &str| on_path.iter().any(|p| p == bin);
         let host = HostEnv {
             current_desktops: desktops.iter().map(|s| (*s).to_string()).collect(),
+            locales: Vec::new(),
             is_executable: &is_executable,
         };
         resolve_apps(sources, &host)
@@ -895,5 +1022,107 @@ mod tests {
     fn a_gui_app_is_not_wrapped() {
         let command = command_of(app_action(&app("App", "app"), 1, &pick("foot")));
         assert_eq!(command.program, "app");
+    }
+
+    #[test]
+    fn locale_keys_are_tried_in_the_specified_order() {
+        assert_eq!(
+            locale_candidates("sr_RS.UTF-8@latin"),
+            ["sr_RS@latin", "sr_RS", "sr@latin", "sr"]
+        );
+        assert_eq!(locale_candidates("ru_RU.UTF-8"), ["ru_RU", "ru"]);
+        for none in ["", "C", "C.UTF-8", "POSIX"] {
+            assert!(locale_candidates(none).is_empty(), "{none}");
+        }
+    }
+
+    fn resolve_in(locale: &str, content: &str) -> AppEntry {
+        let host = HostEnv {
+            current_desktops: Vec::new(),
+            locales: locale_candidates(locale),
+            is_executable: &|_| true,
+        };
+        resolve_apps(vec![src("a.desktop", content)], &host)
+            .pop()
+            .expect("listed")
+    }
+
+    const FIREFOX: &str = "[Desktop Entry]\n\
+        Name=Firefox\n\
+        Name[ru]=Огнелис\n\
+        GenericName[ru_RU]=Веб-браузер\n\
+        GenericName[ru]=Обозреватель\n\
+        GenericName=Web Browser\n\
+        Keywords=Internet;WWW;pdf;\n\
+        Keywords[ru]=интернет;сеть;\n\
+        Keywords[de]=Netz;\n\
+        Comment=Browse the World Wide Web\n\
+        Exec=firefox %u\n";
+
+    #[test]
+    fn an_app_is_found_by_generic_name_keywords_and_localized_name() {
+        let apps = [resolve_in("ru_RU.UTF-8", FIREFOX)];
+        let found = |query: &str| {
+            search_apps(&apps, query, &TerminalPick::new(Some("foot")))
+                .first()
+                .map(|action| (action.title.clone(), action.score))
+        };
+        let below_name = Some(("Firefox".to_string(), ALSO_KNOWN_AS_SCORE + 100));
+        for query in ["browser", "PDF", "огнелис", "браузер", "сеть"] {
+            assert_eq!(found(query), below_name, "{query}");
+        }
+        // `ru_RU` beats `ru`, another language is not read, and a match inside
+        // a word is not enough.
+        for query in ["обозреватель", "netz", "рнет"] {
+            assert_eq!(found(query), None, "{query}");
+        }
+        assert!(found("fire").expect("by name").1 > ALSO_KNOWN_AS_SCORE + 100);
+    }
+
+    #[test]
+    fn without_a_locale_only_the_plain_keys_are_searched() {
+        let app = resolve_in("C", FIREFOX);
+        assert_eq!(app.also_lower, "web browser\ninternet\nwww\npdf");
+        assert_eq!(app.name, "Firefox");
+    }
+
+    #[test]
+    fn a_replaced_profile_link_changes_the_stamp_even_with_equal_mtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = |name: &str| {
+            let apps = dir.path().join(name).join("applications");
+            fs::create_dir_all(&apps).unwrap();
+            fs::write(apps.join("a.desktop"), "x").unwrap();
+            for path in [apps.join("a.desktop"), apps.clone()] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                    .unwrap();
+            }
+            dir.path().join(name)
+        };
+        let (first, second) = (generation("gen1"), generation("gen2"));
+        let profile = dir.path().join("profile");
+        std::os::unix::fs::symlink(&first, &profile).unwrap();
+        let dirs = [profile.join("applications")];
+        let before = apps_stamp(&dirs);
+        assert_eq!(before, apps_stamp(&dirs));
+
+        fs::remove_file(&profile).unwrap();
+        std::os::unix::fs::symlink(&second, &profile).unwrap();
+        assert_ne!(before, apps_stamp(&dirs));
+    }
+
+    #[test]
+    fn a_file_added_to_a_nested_or_new_folder_changes_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let dirs = [apps.clone()];
+        let missing = apps_stamp(&dirs);
+        fs::create_dir_all(apps.join("kde")).unwrap();
+        let empty = apps_stamp(&dirs);
+        assert_ne!(missing, empty);
+        fs::write(apps.join("kde/a.desktop"), "x").unwrap();
+        assert_ne!(empty, apps_stamp(&dirs));
     }
 }

@@ -322,6 +322,7 @@ pub fn present_launcher_view(state: &GuiState, view: Option<&str>) -> bool {
         ctx.chrome.hint_label.set_visible(hint.is_some());
     }
     crate::trace::timed("show: present", || ctx.window.present());
+    crate::ui::worker::refresh_apps(&ctx.launcher);
     opened
 }
 

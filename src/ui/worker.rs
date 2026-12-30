@@ -18,6 +18,8 @@ use std::task::{Context, Poll, Waker};
 
 use gtk::glib;
 
+use crate::app::apps_refresh::AppsWatch;
+
 /// Monotonic generation counter; `Arc` because worker threads read it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Generation(Arc<AtomicU64>);
@@ -274,6 +276,24 @@ pub(crate) fn spawn_streaming<T, W, F>(
     if let Err(error) = spawned {
         log::warn!("could not start a worker thread: {error}");
     }
+}
+
+/// P3-2: picks up installed and removed applications. The folders are compared
+/// and read on a worker, and the rows on screen are left alone, so nothing
+/// moves under the cursor: the next search sees the new list.
+pub(crate) fn refresh_apps(launcher: &Rc<std::cell::RefCell<crate::app::Zeshicast>>) {
+    thread_local! {
+        static WATCH: std::cell::RefCell<AppsWatch> = std::cell::RefCell::default();
+    }
+    let Some(check) = WATCH.with_borrow(AppsWatch::begin) else {
+        return;
+    };
+    let launcher = Rc::clone(launcher);
+    spawn_blocking_then(check, move |found| {
+        if let Some(found) = found {
+            WATCH.with_borrow_mut(|watch| watch.finish(found, &mut launcher.borrow_mut()));
+        }
+    });
 }
 
 /// Creates a push channel: values sent from any thread are handed to `on_ui`

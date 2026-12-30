@@ -353,9 +353,14 @@ impl FileIndex {
         let parent_depth = match folders.get(parent) {
             Some(depth) => *depth,
             None => {
-                let depth = self
-                    .depth_of(parent)
-                    .filter(|depth| *depth == 0 || self.keeps(parent, true));
+                // A walk never goes through a symlink below a root; rows left
+                // from one (a root that is no longer listed) would otherwise
+                // never be looked at again.
+                let depth = self.depth_of(parent).filter(|depth| {
+                    *depth == 0
+                        || (self.keeps(parent, true)
+                            && !parent.ancestors().take(*depth).any(Path::is_symlink))
+                });
                 folders.insert(parent.to_path_buf(), depth);
                 depth
             }
@@ -482,7 +487,14 @@ impl FileIndex {
             return changes;
         };
 
-        let meta = fs::symlink_metadata(dir).ok().filter(fs::Metadata::is_dir);
+        // A root may be a symlink (`~/Downloads` on another disk): the walk
+        // reads through it, so its rescan has to as well.
+        let meta = if is_root {
+            fs::metadata(dir)
+        } else {
+            fs::symlink_metadata(dir)
+        };
+        let meta = meta.ok().filter(fs::Metadata::is_dir);
         let Some(meta) = meta else {
             if is_root {
                 for child in self.children_of(dir) {
@@ -734,7 +746,9 @@ impl Debouncer {
 /// An inotify instance watching folders by path.
 pub(crate) struct Watcher {
     fd: rustix::fd::OwnedFd,
-    by_wd: HashMap<i32, PathBuf>,
+    /// Usually one path; two when a root is a symlink to a folder that is
+    /// also indexed, which the kernel watches as one.
+    by_wd: HashMap<i32, Vec<PathBuf>>,
     by_dir: HashMap<PathBuf, i32>,
 }
 
@@ -759,9 +773,14 @@ fn refusal(error: rustix::io::Errno) -> Watched {
 }
 
 /// Watch `dirs` in order, until the watches run out.
-fn watch_all(watcher: &mut Watcher, dirs: &[PathBuf]) {
+fn watch_all(watcher: &mut Watcher, dirs: &[PathBuf], roots: &[PathBuf]) {
     for dir in dirs {
-        if watcher.watch(dir) == Watched::Full {
+        let watched = if roots.contains(dir) {
+            watcher.watch_root(dir)
+        } else {
+            watcher.watch(dir)
+        };
+        if watched == Watched::Full {
             break;
         }
     }
@@ -793,6 +812,15 @@ impl Watcher {
     /// Watch `dir`; [`Watched::Full`] past [`MAX_WATCHES`] or past the
     /// kernel's own `max_user_watches`.
     pub(crate) fn watch(&mut self, dir: &Path) -> Watched {
+        self.add(dir, rustix::fs::inotify::WatchFlags::DONT_FOLLOW)
+    }
+
+    /// [`Self::watch`] for an index root, watching what a symlink leads to.
+    pub(crate) fn watch_root(&mut self, dir: &Path) -> Watched {
+        self.add(dir, rustix::fs::inotify::WatchFlags::empty())
+    }
+
+    fn add(&mut self, dir: &Path, follow: rustix::fs::inotify::WatchFlags) -> Watched {
         use rustix::fs::inotify::{WatchFlags, add_watch};
         if self.by_dir.contains_key(dir) {
             return Watched::Yes;
@@ -806,15 +834,23 @@ impl Watcher {
             | WatchFlags::MOVED_TO
             | WatchFlags::DELETE_SELF
             | WatchFlags::MOVE_SELF
-            | WatchFlags::DONT_FOLLOW
-            | WatchFlags::EXCL_UNLINK;
+            | WatchFlags::EXCL_UNLINK
+            | follow;
         match add_watch(&self.fd, dir, flags) {
             Ok(wd) => {
                 // A renamed folder keeps its inode, so the kernel can hand
-                // back a descriptor we know under the old path.
-                if let Some(old) = self.by_wd.insert(wd, dir.to_path_buf()) {
-                    self.by_dir.remove(&old);
-                }
+                // back a descriptor we know under the old path. A path that
+                // still leads to the same folder stays.
+                let real = fs::canonicalize(dir).ok();
+                let paths = self.by_wd.entry(wd).or_default();
+                paths.retain(|old| {
+                    let same = real.is_some() && fs::canonicalize(old).ok() == real;
+                    if !same {
+                        self.by_dir.remove(old);
+                    }
+                    same
+                });
+                paths.push(dir.to_path_buf());
                 self.by_dir.insert(dir.to_path_buf(), wd);
                 Watched::Yes
             }
@@ -823,10 +859,17 @@ impl Watcher {
     }
 
     pub(crate) fn unwatch(&mut self, dir: &Path) {
-        if let Some(wd) = self.by_dir.remove(dir) {
-            self.by_wd.remove(&wd);
-            let _ = rustix::fs::inotify::remove_watch(&self.fd, wd);
+        let Some(wd) = self.by_dir.remove(dir) else {
+            return;
+        };
+        if let Some(paths) = self.by_wd.get_mut(&wd) {
+            paths.retain(|path| path != dir);
+            if !paths.is_empty() {
+                return;
+            }
         }
+        self.by_wd.remove(&wd);
+        let _ = rustix::fs::inotify::remove_watch(&self.fd, wd);
     }
 
     /// Wait up to `timeout` (forever with `None`) and translate what arrived.
@@ -858,21 +901,24 @@ impl Watcher {
                 events.push(WatchEvent::Overflow);
                 continue;
             }
-            let Some(dir) = self.by_wd.get(&event.wd()).cloned() else {
+            let Some(dirs) = self.by_wd.get(&event.wd()).cloned() else {
                 continue;
             };
             if flags.contains(ReadFlags::IGNORED) {
                 self.by_wd.remove(&event.wd());
-                self.by_dir.remove(&dir);
-                continue;
-            }
-            if flags.intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF) {
-                if let Some(parent) = dir.parent() {
-                    events.push(WatchEvent::Dirty(parent.to_path_buf()));
+                for dir in dirs {
+                    self.by_dir.remove(&dir);
                 }
                 continue;
             }
-            events.push(WatchEvent::Dirty(dir));
+            let gone = flags.intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF);
+            for dir in dirs {
+                if !gone {
+                    events.push(WatchEvent::Dirty(dir));
+                } else if let Some(parent) = dir.parent() {
+                    events.push(WatchEvent::Dirty(parent.to_path_buf()));
+                }
+            }
         }
         Ok(events)
     }
@@ -942,7 +988,7 @@ fn watch_until_ready(
             return;
         }
     };
-    watch_all(&mut watcher, &index.watch_list());
+    watch_all(&mut watcher, &index.watch_list(), &index.roots);
     log::info!(
         "file index: {} entries ({:.0}% of the limit), {} folders watched",
         index.len(),
@@ -1002,7 +1048,7 @@ fn watch_until_ready(
         for dir in &changes.dirs_removed {
             watcher.unwatch(dir);
         }
-        watch_all(&mut watcher, &changes.dirs_added);
+        watch_all(&mut watcher, &changes.dirs_added, &index.roots);
         save(config_dir, &index, &changes, false);
         if !publish(Arc::new(index.snapshot())) {
             return;
@@ -1406,6 +1452,7 @@ mod tests {
         watch_all(
             &mut watcher,
             &[home.path().join("Desktop"), downloads.clone()],
+            &[],
         );
         assert_eq!(watcher.len(), 1);
         assert_eq!(watcher.watch(&file.join("below")), Watched::Skipped);
@@ -1627,5 +1674,87 @@ mod tests {
         let expected = index.entries.keys().filter(|p| index.may_evict(p)).count();
         assert_eq!(index.evictable.len(), expected);
         assert_children_consistent(&index);
+    }
+
+    #[test]
+    fn a_symlinked_root_keeps_its_files_across_a_restart_and_is_watched() {
+        let home = temp("link-root");
+        let disk = temp("link-root-disk");
+        let config = temp("link-root-config");
+        touch(&disk.path().join("sub/a.pdf"));
+        let downloads = home.path().join("Downloads");
+        std::os::unix::fs::symlink(disk.path(), &downloads).unwrap();
+        let roots = vec![downloads.clone(), home.path().to_path_buf()];
+
+        let first = FileIndex::build(roots.clone(), Excludes::default());
+        assert!(first.entries.contains_key(&downloads.join("sub/a.pdf")));
+        let mut index = FileIndex::from_rows(roots, Excludes::default(), first.all_rows());
+        let stale = index.stale_dirs();
+        assert_eq!(index.rescan_all(stale).removed, Vec::<PathBuf>::new());
+        assert_eq!(index.len(), first.len());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let config_dir = config.path().to_path_buf();
+        std::thread::spawn(move || {
+            watch_until_ready(
+                &config_dir,
+                index,
+                move |files| sender.send(files).is_ok(),
+                move || {
+                    let _ = ready_sender.send(());
+                },
+            )
+        });
+        ready_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watcher is set up");
+        touch(&disk.path().join("new.pdf"));
+
+        let files = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a new snapshot after the debounce");
+        assert!(
+            files
+                .iter()
+                .any(|file| file.path == downloads.join("new.pdf"))
+        );
+    }
+
+    #[test]
+    fn a_linked_folder_and_its_target_both_hear_of_a_change() {
+        let home = temp("alias-watch");
+        let target = home.path().join("cloud");
+        fs::create_dir_all(&target).unwrap();
+        let link = home.path().join("Documents");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut watcher = Watcher::new().unwrap();
+        assert_eq!(watcher.watch_root(&link), Watched::Yes);
+        assert_eq!(watcher.watch(&target), Watched::Yes);
+        touch(&target.join("a.txt"));
+        let events = watcher.wait(Some(Duration::from_secs(5))).unwrap();
+        for dir in [&link, &target] {
+            assert!(
+                events.contains(&WatchEvent::Dirty(dir.clone())),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_rows_behind_a_link_below_a_root_are_dropped() {
+        let home = temp("old-link-rows");
+        let home = home.path();
+        std::os::unix::fs::symlink(home, home.join("Desktop")).unwrap();
+        let row = |path: PathBuf| FileRow {
+            path,
+            is_dir: false,
+            mtime: 0,
+        };
+        let rows = vec![row(home.join("Desktop/a.txt")), row(home.join("a.txt"))];
+        let (index, dropped) =
+            FileIndex::from_rows_partitioned(vec![home.to_path_buf()], Excludes::default(), rows);
+        assert_eq!(index.len(), 1);
+        assert_eq!(dropped, [home.join("Desktop/a.txt")]);
     }
 }

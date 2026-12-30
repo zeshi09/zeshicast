@@ -504,6 +504,11 @@ impl SearchData {
 
     /// Apply aliases/pins/usage scoring, sort best-first and keep the top
     /// `MAX_RESULTS`.
+    fn is_pinned(&self, action: &Action) -> bool {
+        self.pins.contains(&action.title.to_lowercase())
+            || self.pins.contains(&action.identity().to_lowercase())
+    }
+
     fn rank(&self, mut actions: Vec<Action>, query: &str) -> Vec<Action> {
         for action in &mut actions {
             action.score += self.config_score(action, query);
@@ -514,6 +519,9 @@ impl SearchData {
                 .cmp(&left.score)
                 .then_with(|| left.title.cmp(&right.title))
         });
+        if !query.is_empty() {
+            lift_pinned(&mut actions, query, |action| self.is_pinned(action));
+        }
         actions.truncate(MAX_RESULTS);
         actions
     }
@@ -701,7 +709,9 @@ impl SearchData {
             None => identity_lower.clone(),
         };
 
-        if self.pins.contains(&title_lower) || self.pins.contains(&identity_lower) {
+        // With a query a pin only reorders rows of one match level, which
+        // [`lift_pinned`] does once every score is known.
+        if query.is_empty() && self.is_pinned(action) {
             score += 700;
         }
 
@@ -758,6 +768,56 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
     let head = text.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &text[prefix.len()..])
+}
+
+/// How far behind a row a pin still overtakes it. Past this the difference is
+/// not match quality but something the user asked for, such as an alias.
+const PIN_REACH: i32 = 200;
+
+/// The tier of [`fuzzy_score`] the title matches in, higher is better; 0 when
+/// only something else about the row matched.
+fn match_level(title: &str, query: &str) -> u8 {
+    match fuzzy_score(title, query) {
+        None => 0,
+        Some(..200) => 1,
+        Some(..=300) => 2,
+        Some(..340) => 3,
+        Some(..=360) => 4,
+        Some(..500) => 5,
+        Some(_) => 6,
+    }
+}
+
+/// Moves every pinned row of the sorted `actions` above the unpinned rows of
+/// its match level directly before it, so a pin never passes a better match.
+/// The score follows, because later merges sort by it again.
+fn lift_pinned(actions: &mut [Action], query: &str, is_pinned: impl Fn(&Action) -> bool) {
+    for at in 0..actions.len() {
+        if !is_pinned(&actions[at]) {
+            continue;
+        }
+        let level = match_level(&actions[at].title, query);
+        let score = actions[at].score;
+        let passed = actions[..at]
+            .iter()
+            .rev()
+            .take_while(|above| {
+                !is_pinned(above)
+                    && above.score - score <= PIN_REACH
+                    && match_level(&above.title, query) == level
+            })
+            .count();
+        if passed == 0 {
+            continue;
+        }
+        let top = at - passed;
+        let mut lifted = actions[top].score + 1;
+        if let Some(before) = top.checked_sub(1) {
+            lifted = lifted.min(actions[before].score);
+        }
+        actions[at].score = lifted;
+        actions[top..=at].rotate_right(1);
+    }
 }
 
 #[cfg(test)]
@@ -1026,6 +1086,52 @@ mod layout_tests {
             files: Default::default(),
             calc_history: Vec::new(),
         }
+    }
+
+    fn pinned(apps: &[&str], pin: &str, query: &str) -> Vec<String> {
+        let mut data = data(apps, &[]);
+        data.pins.insert(format!("app:{}", pin.to_lowercase()));
+        data.search(query)
+            .into_iter()
+            .filter(|action| action.category == "App")
+            .map(|action| action.title)
+            .collect()
+    }
+
+    #[test]
+    fn a_pin_does_not_beat_a_prefix_or_exact_match() {
+        let apps = ["LibreOffice Writer", "Firefox"];
+        assert_eq!(
+            pinned(&apps, "LibreOffice Writer", "fi"),
+            ["Firefox", "LibreOffice Writer"]
+        );
+        assert_eq!(
+            pinned(&["Code", "Codeblocks"], "Codeblocks", "code")[0],
+            "Code"
+        );
+    }
+
+    #[test]
+    fn a_pin_decides_within_one_match_level_and_leads_the_empty_query() {
+        let apps = ["Files", "Firefox"];
+        assert_eq!(pinned(&apps, "Firefox", "fi"), ["Firefox", "Files"]);
+        assert_eq!(pinned(&apps, "Files", "fi"), ["Files", "Firefox"]);
+        assert_eq!(
+            pinned(&["Alpha", "LibreOffice Writer"], "LibreOffice Writer", "")[0],
+            "LibreOffice Writer"
+        );
+    }
+
+    #[test]
+    fn match_levels_follow_the_fuzzy_tiers() {
+        let levels: Vec<_> = [
+            "fi", "firefox", "my files", "foo ink", "office", "f_xxi", "zzz",
+        ]
+        .iter()
+        .map(|title| match_level(title, "fi"))
+        .collect();
+        assert_eq!(levels[..5], [6, 5, 4, 3, 2]);
+        assert_eq!(levels[6], 0);
     }
 
     #[test]

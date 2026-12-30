@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::extensions::{ExtensionManifest, load_extension_manifests};
 use crate::placeholders::{PlaceholderContext, expand_placeholders, expand_placeholders_shell};
-use crate::search::apps::{AppEntry, load_apps};
+use crate::search::apps::{AppEntry, application_dirs, load_apps};
 use crate::search::clipboard::load_clipboard_history;
 use crate::search::commands::{
     CommandEntry, capability_denial, load_command_entries, load_extension_command_entries,
@@ -31,6 +31,8 @@ use crate::services::storage;
 use crate::services::text_input::{is_wtype_available, paste_via_wtype, type_text_via_wtype};
 use std::sync::Arc;
 
+#[cfg(any(feature = "gui", test))]
+pub(crate) mod apps_refresh;
 mod clipboard;
 mod extensions;
 mod launch;
@@ -458,7 +460,7 @@ impl Zeshicast {
             log::error!("{error}");
         }
 
-        let apps = crate::trace::timed("apps load", || load_apps(&home));
+        let apps = crate::trace::timed("apps load", || load_apps(&application_dirs(&home)));
 
         let mut app = Self {
             apps: Arc::new(apps),
