@@ -150,9 +150,20 @@ pub fn system_monitor_view(
         label.add_css_class("stat-card-figure");
         label.add_css_class("small");
         label.set_xalign(0.0);
+        label.set_valign(gtk::Align::Baseline);
         net_row.append(label);
     }
-    net_card.append(&net_row);
+    // The smaller rates sit on the other cards' baseline: a zero-width strut
+    // in the full figure size sets it.
+    let net_line = GtkBox::new(Orientation::Horizontal, 0);
+    let strut = Label::new(Some("\u{200b}"));
+    strut.add_css_class("stat-card-figure");
+    strut.set_valign(gtk::Align::Baseline);
+    net_row.set_valign(gtk::Align::Baseline);
+    net_line.append(&strut);
+    net_line.append(&net_row);
+    net_line.set_valign(gtk::Align::Start);
+    net_card.append(&net_line);
     let net_unit = Label::new(None);
     net_unit.add_css_class("metric-detail");
     net_unit.set_xalign(0.0);
@@ -169,9 +180,6 @@ pub fn system_monitor_view(
     metrics.set_margin_top(10);
     overview.append(&metrics);
 
-    let sep_line = gtk::Separator::new(Orientation::Horizontal);
-    sep_line.set_margin_top(14);
-    overview.append(&sep_line);
     root.append(&overview);
 
     // Compat fields
@@ -299,8 +307,9 @@ fn stat_card(title: &str) -> (GtkBox, Label, Label) {
     let figure = Label::new(Some("—"));
     figure.add_css_class("stat-card-figure");
     figure.set_xalign(0.0);
+    // Under the heading in every card, whatever follows it (see dashboard).
     figure.set_vexpand(true);
-    figure.set_valign(gtk::Align::Center);
+    figure.set_valign(gtk::Align::Start);
     card.append(&figure);
     (card, detail, figure)
 }
@@ -334,12 +343,14 @@ fn net_figures(rx_mbps: f64, tx_mbps: f64) -> (String, String, &'static str) {
 /// The process table's header: its title, the sort button and Kill.
 fn process_header() -> (GtkBox, Button, Button) {
     let header = GtkBox::new(Orientation::Horizontal, 6);
-    header.set_margin_top(10);
+    // Space, not a line, parts the cards from the table.
+    header.set_margin_top(20);
     header.set_margin_bottom(6);
     header.set_margin_start(crate::ui::EDGE);
     header.set_margin_end(crate::ui::EDGE);
     let header_title = Label::new(Some("Processes"));
     header_title.add_css_class("metric-label");
+    header_title.add_css_class("process-heading");
     header_title.set_xalign(0.0);
     header_title.set_hexpand(true);
     header.append(&header_title);

@@ -197,11 +197,10 @@ fn notification_history_row(
     // tile plus a trailing warning icon (the tile takes ac_red in letter_icon_with).
     let marker = critical_marker(entry.critical);
 
-    let layout = GtkBox::new(Orientation::Horizontal, 10);
-    layout.set_margin_top(10);
-    layout.set_margin_bottom(10);
-    layout.set_margin_start(crate::ui::GUTTER);
-    layout.set_margin_end(crate::ui::GUTTER);
+    // Up to four lines: its own padding, still following density.
+    row.add_css_class("notif-row");
+
+    let layout = crate::ui::widgets::row_layout();
 
     // App icon 32×32 — colored letter square
     let app_str = entry.app_name.as_deref().unwrap_or("App");
@@ -215,8 +214,7 @@ fn notification_history_row(
     icon_area.set_valign(gtk::Align::Start);
     layout.append(&icon_area);
 
-    let text = GtkBox::new(Orientation::Vertical, 2);
-    text.set_hexpand(true);
+    let text = crate::ui::widgets::row_text_column();
 
     // App name + timestamp row
     let meta_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -224,6 +222,7 @@ fn notification_history_row(
     app_name.add_css_class("clipboard-time");
     app_name.set_xalign(0.0);
     app_name.set_hexpand(true);
+    app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     meta_row.append(&app_name);
     // A critical one says so in red beside its time ("Critical, 1 h ago").
     let time_text = critical_time_text(
@@ -242,7 +241,7 @@ fn notification_history_row(
     text.append(&meta_row);
 
     // Summary (title)
-    let title = Label::new(Some(&entry.summary));
+    let title = Label::new(Some(&one_paragraph(&entry.summary)));
     title.add_css_class("result-title");
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title.set_xalign(0.0);
@@ -252,14 +251,19 @@ fn notification_history_row(
     if let Some(body) = &entry.body
         && !body.is_empty()
     {
-        let body_lbl = Label::new(Some(body));
+        let body_lbl = Label::new(Some(&one_paragraph(body)));
         body_lbl.add_css_class("result-subtitle");
+        body_lbl.set_wrap(true);
+        body_lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        body_lbl.set_lines(2);
         body_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
         body_lbl.set_xalign(0.0);
         text.append(&body_lbl);
     }
 
     layout.append(&text);
+    // The row cuts the message off; the tooltip is the way to the rest.
+    row.set_tooltip_text(Some(&full_text(&entry.summary, entry.body.as_deref())));
 
     // Dismiss button — closes the notification by id when available
     let dismiss = Button::from_icon_name("window-close-symbolic");
@@ -281,6 +285,35 @@ fn notification_history_row(
 
     row.set_child(Some(&layout));
     row
+}
+
+/// Line breaks collapsed into spaces. GTK counts `set_lines` per paragraph,
+/// so a chat message of thirty short lines made a thirty-line row.
+fn one_paragraph(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Longest tooltip, in characters and lines: more than a screen holds, while
+/// a body may be 64 KiB.
+const TOOLTIP_CHARS: usize = 2000;
+const TOOLTIP_LINES: usize = 40;
+
+/// The notification as sent, line breaks kept, for the row's tooltip.
+fn full_text(summary: &str, body: Option<&str>) -> String {
+    let text = match body {
+        Some(body) if !body.is_empty() => format!("{summary}\n{body}"),
+        _ => summary.to_string(),
+    };
+    let lines = text
+        .lines()
+        .take(TOOLTIP_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut shown: String = lines.chars().take(TOOLTIP_CHARS).collect();
+    if shown.len() < text.trim_end().len() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// The list group a notification belongs to: arrived since local midnight,
@@ -417,6 +450,23 @@ mod tests {
         assert_eq!(critical_time_text(true, "1 h ago"), "Critical, 1 h ago");
         assert_eq!(critical_time_text(false, "now"), "now");
         assert_eq!(critical_time_text(true, ""), "Critical");
+    }
+
+    #[test]
+    fn a_row_shows_one_paragraph() {
+        assert_eq!(one_paragraph("a\n\nb  c\n"), "a b c");
+    }
+
+    #[test]
+    fn the_tooltip_keeps_lines_and_marks_a_cut() {
+        assert_eq!(full_text("Title", Some("one\ntwo\n")), "Title\none\ntwo");
+        assert_eq!(full_text("Title", None), "Title");
+        let long = "x".repeat(TOOLTIP_CHARS + 1);
+        let shown = full_text("Title", Some(&long));
+        assert_eq!(shown.chars().count(), TOOLTIP_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        let many = "l\n".repeat(TOOLTIP_LINES * 2);
+        assert_eq!(full_text("T", Some(&many)).lines().count(), TOOLTIP_LINES);
     }
 
     #[test]

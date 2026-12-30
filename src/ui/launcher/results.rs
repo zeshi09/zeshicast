@@ -427,6 +427,8 @@ pub(crate) fn render_results(
         let header_row = gtk::ListBoxRow::new();
         header_row.set_selectable(false);
         header_row.set_activatable(false);
+        // Inset like every list row, or it starts 8px left of the edge.
+        header_row.add_css_class("section-header-row");
 
         let header_box = GtkBox::new(Orientation::Vertical, 4);
         header_box.set_margin_top(16);

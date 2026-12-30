@@ -506,11 +506,12 @@ fn dashboard_metric_card(title: &str) -> (GtkBox, Label, Label, ProgressBar, Lab
     heading.append(&detail);
     card.append(&heading);
 
-    // Figure and unit share one text baseline, whatever their sizes; the row
-    // takes the card's spare height, so the figure sits mid-card.
+    // Figure and unit share one text baseline, whatever their sizes. The row
+    // takes the card's spare height but stays under the heading, so figures
+    // line up across cards with a bar and cards with a graph.
     let value_row = GtkBox::new(Orientation::Horizontal, 4);
     value_row.set_vexpand(true);
-    value_row.set_valign(gtk::Align::Center);
+    value_row.set_valign(gtk::Align::Start);
     let value_label = Label::new(Some("—"));
     value_label.add_css_class("metric-value");
     value_label.set_xalign(0.0);
@@ -592,7 +593,10 @@ fn card_sub_text(parts: &[&str]) -> String {
 }
 
 fn set_card_sub(sub: &Label, detail: &Label, parts: &[&str]) {
-    sub.set_text(&card_sub_text(parts));
+    let text = card_sub_text(parts);
+    // An empty line still takes its height and pushes the value off centre.
+    sub.set_visible(!text.is_empty());
+    sub.set_text(&text);
     detail.set_text("");
 }
 

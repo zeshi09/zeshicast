@@ -40,18 +40,9 @@ fn snippet_row(item: &SnippetSummary) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_top(8);
-    layout.set_margin_bottom(8);
-    layout.set_margin_start(crate::ui::GUTTER);
-    layout.set_margin_end(crate::ui::GUTTER);
-
-    let icon = gtk::Image::from_icon_name("insert-text-symbolic");
-    icon.set_pixel_size(18);
-    icon.add_css_class("result-icon");
-
-    let text = GtkBox::new(Orientation::Vertical, 2);
-    text.set_hexpand(true);
+    let layout = crate::ui::widgets::row_layout();
+    let icon = crate::ui::widgets::row_icon("insert-text-symbolic", &item.name, 32);
+    let text = crate::ui::widgets::row_text_column();
 
     let title = Label::new(Some(&item.name));
     title.add_css_class("result-title");
@@ -68,7 +59,7 @@ fn snippet_row(item: &SnippetSummary) -> gtk::ListBoxRow {
     text.append(&title);
     text.append(&subtitle);
 
-    layout.append(&crate::ui::icon_slot(&icon));
+    layout.append(&icon);
     layout.append(&text);
     row.set_child(Some(&layout));
     row

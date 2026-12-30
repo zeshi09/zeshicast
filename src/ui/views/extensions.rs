@@ -49,7 +49,10 @@ pub fn extension_browser_view(
     details: &[ExtensionDetail],
     is_enabled: impl Fn(&EntryKey) -> bool,
 ) -> ExtensionBrowserView {
-    let root = super::panel_root(8, 12);
+    // No side margins: rows and headers reach the shared edge themselves.
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
     root.set_vexpand(true);
 
     // Binaries have no command of their own; list them so a binary-only
@@ -68,6 +71,7 @@ pub fn extension_browser_view(
     let summary = Label::new(Some(&active_summary(active_count, commands.len())));
     summary.add_css_class("result-subtitle");
     summary.set_halign(gtk::Align::End);
+    summary.set_margin_end(crate::ui::EDGE);
     summary.set_visible(!commands.is_empty());
     root.append(&summary);
 
@@ -109,7 +113,10 @@ pub fn extension_browser_view(
 
     // Q5.4: what extensions asked to do. Re-read whenever the view is shown,
     // so a run that just happened is already there.
-    let audit_title = super::panel_title("Permission log");
+    let audit_title = gtk::Label::new(Some("Permission log"));
+    audit_title.add_css_class("section-header");
+    audit_title.set_xalign(0.0);
+    audit_title.set_margin_start(crate::ui::EDGE);
     root.append(&audit_title);
     let audit_list = super::results_list();
     audit_list.set_selection_mode(gtk::SelectionMode::None);
@@ -130,7 +137,7 @@ pub fn extension_browser_view(
 
 /// Where extensions live; shown when none is installed.
 const EXTENSIONS_HINT: &str =
-    "Put one folder per extension, with an extension.toml, in ~/.config/zeshicast/extensions";
+    "Put one folder per extension, with an extension.toml, in\n~/.config/zeshicast/extensions";
 
 /// "3 of 5 active"; empty when there is nothing to count.
 fn active_summary(active: usize, total: usize) -> String {
@@ -289,10 +296,7 @@ fn extension_row(command: &CommandSummary) -> (gtk::ListBoxRow, gtk::Switch) {
         row.add_css_class("extension-disabled");
     }
 
-    let layout = GtkBox::new(Orientation::Horizontal, 10);
-    layout.set_margin_start(crate::ui::GUTTER);
-    layout.set_margin_end(crate::ui::GUTTER);
-    layout.set_valign(gtk::Align::Center);
+    let layout = crate::ui::widgets::row_layout();
 
     // 32×32 icon box
     let icon_box = GtkBox::new(Orientation::Vertical, 0);

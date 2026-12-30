@@ -145,10 +145,12 @@ one rule):
 Geometry:
 
 - Window: 900x760 (`calculate_launcher_geometry` in `src/ui/launcher/build.rs`)
-- Edge: one 20px left content edge (`EDGE` in `src/ui/widgets.rs`) for the
-  search text, the footer and blocks that are not rows. Rows are inset 8px
-  (CSS margin) and their layout carries a 12px `GUTTER`, so row content lands
-  on the same 20px edge.
+- Edge: one 20px content edge on the left and on the right (`EDGE` in
+  `src/ui/widgets.rs`) for the search text, the footer, headers and blocks
+  that are not rows. Rows are inset 8px (CSS margin) and their layout carries
+  a 12px `GUTTER`, so row content lands on the same edges. A button whose
+  text or glyph sits on an edge (the chevron, the root's Actions) lets its
+  hover fill reach past it. The Actions card has its own 18px edge.
 - Icon slot: 32px (`ICON_SLOT`). App icons and letter avatars fill it;
   symbolic command icons sit at 18px on a 32px `@surface_fill` tile.
 - Radius scale: 5 keycap, 8 control and tile, 10 row pill and chip, 12-14
@@ -156,8 +158,11 @@ Geometry:
 - Search header: 64px with a drawn magnifier, query 20px; a sub-view's
   header 56px. Section header: 28px.
 - Rows: 52px comfortable (default), 44px compact (`ui_density`); the vertical
-  padding follows density, labels carry no min-height. The Actions card's
-  rows stay 40px.
+  padding follows density, labels carry no min-height. Rows are built with
+  `row_layout` and add no vertical margins of their own. The Actions card's
+  rows stay 40px; a notification takes up to four lines (meta, summary, two
+  of body, the rest in the tooltip) with the row padding tripled. Font
+  specimens grow with their face.
 - Sliders: a 4px trough and a 14px thumb.
 - Footer: one 48px bar, 1px top hairline (status left, actions or hints right).
 - Controls (`.widget-btn`, `dropdown > button`, `.linked > button`): 32px,
@@ -169,7 +174,9 @@ Geometry:
   (`.pref-stepper`) on one surface.
 
 Dashboard numbers: metric figures are 26px (52px on the large cards) at
-weight 500 with tabular numerals, units 13px on the figure's baseline.
+weight 500 with tabular numerals, units 13px on the figure's baseline. The
+figure sits right under the card's heading, so a row of cards has one
+baseline.
 
 ## Components
 

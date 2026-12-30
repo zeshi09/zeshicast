@@ -113,6 +113,16 @@ the section under a version heading and tags it `vX.Y.Z`.
   shipped: a circle or an empty box.
 - Wi-Fi: a new password replaces the one in the saved network instead of adding
   a second profile, and an attempt that times out is cancelled.
+- Rows in Snippets, Network and Notifications follow the density setting: every
+  list is 52px tall, 44px in compact.
+- Headers, footer, cards and previews share one 20px edge on both sides, and the
+  footer keys no longer jump when Actions opens.
+- Figures in the Dashboard and System monitor cards sit on one line, and
+  changing numbers no longer shift.
+- A long word without spaces (a hash, a token) in the clipboard preview or a
+  notification no longer widens the window.
+- Notifications in the history show two lines of the text, with all of it in a
+  tooltip; many short lines no longer make a screen-tall row.
 
 ## [0.7.2] — 2026-12-24
 

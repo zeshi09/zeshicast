@@ -359,14 +359,7 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         // "selected" only. The accent status text and the trailing check say
         // "connected".
 
-        let layout = GtkBox::new(Orientation::Horizontal, 12);
-        layout.set_margin_start(crate::ui::GUTTER);
-        layout.set_margin_end(crate::ui::GUTTER);
-        // The same breathing room as the ethernet row and the palette's
-        // results: networks used to touch one another.
-        layout.set_margin_top(7);
-        layout.set_margin_bottom(7);
-        layout.set_valign(gtk::Align::Center);
+        let layout = crate::ui::widgets::row_layout();
 
         let sig = network.signal_percent.unwrap_or(0);
         layout.append(&crate::ui::widgets::wifi_tile(wifi_bars(sig as u32), 32));
@@ -460,15 +453,8 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
         row.add_css_class("result-row");
         row.set_widget_name(&format!("vpn:{}", vpn.name));
 
-        let layout = GtkBox::new(Orientation::Horizontal, 12);
-        layout.set_margin_top(8);
-        layout.set_margin_bottom(8);
-        layout.set_margin_start(crate::ui::GUTTER);
-        layout.set_margin_end(crate::ui::GUTTER);
-
-        let icon = gtk::Image::from_icon_name("network-vpn-symbolic");
-        icon.set_pixel_size(20);
-        icon.add_css_class("result-icon");
+        let layout = crate::ui::widgets::row_layout();
+        let icon = crate::ui::widgets::row_icon("network-vpn-symbolic", &vpn.name, 32);
 
         let text = GtkBox::new(Orientation::Vertical, 2);
         text.set_hexpand(true);
@@ -486,7 +472,7 @@ pub fn set_network_snapshot(list: &ListBox, snapshot: &NetworkSnapshot) {
 
         text.append(&title);
         text.append(&subtitle);
-        layout.append(&crate::ui::icon_slot(&icon));
+        layout.append(&icon);
         layout.append(&text);
         row.set_child(Some(&layout));
         list.append(&row);
@@ -518,12 +504,7 @@ fn ethernet_row(iface: &NetworkInterfaceSnapshot) -> gtk::ListBoxRow {
 
     let connected = iface.state.eq_ignore_ascii_case("up") && !iface.ipv4_addresses.is_empty();
 
-    let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_start(crate::ui::GUTTER);
-    layout.set_margin_end(crate::ui::GUTTER);
-    layout.set_margin_top(8);
-    layout.set_margin_bottom(8);
-    layout.set_valign(gtk::Align::Center);
+    let layout = crate::ui::widgets::row_layout();
 
     layout.append(&crate::ui::widgets::row_icon(
         "network-wired-symbolic",

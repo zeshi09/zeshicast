@@ -26,6 +26,7 @@ pub(super) fn ask_ai_from_view(
     let user_lbl = gtk::Label::new(Some(&prompt));
     user_lbl.add_css_class("ai-message-user");
     user_lbl.set_wrap(true);
+    user_lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     user_lbl.set_xalign(1.0);
     user_lbl.set_selectable(true);
     ai_chat_view.messages_box.append(&user_lbl);
@@ -34,6 +35,7 @@ pub(super) fn ask_ai_from_view(
     let assistant_lbl = gtk::Label::new(Some("Thinking…"));
     assistant_lbl.add_css_class("ai-message-assistant");
     assistant_lbl.set_wrap(true);
+    assistant_lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     assistant_lbl.set_xalign(0.0);
     assistant_lbl.set_selectable(true);
     ai_chat_view.messages_box.append(&assistant_lbl);

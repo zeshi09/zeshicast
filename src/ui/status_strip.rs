@@ -13,6 +13,9 @@ use crate::services::network::NetworkSnapshot;
 
 #[derive(Clone)]
 pub struct StatusStrip {
+    /// Holds the clock and the date: hidden with them, or its spacing shifts
+    /// the first chip off the edge.
+    left: GtkBox,
     root: GtkBox,
     clock: Label,
     date: Label,
@@ -111,6 +114,7 @@ impl StatusStrip {
 
         let strip = Self {
             root,
+            left,
             clock,
             date,
             network,
@@ -154,6 +158,7 @@ impl StatusStrip {
             .set_visible(self.items.borrow().contains("clock"));
         self.date
             .set_visible(!compact && self.items.borrow().contains("date"));
+        self.collapse_clock();
         self.apply_chips();
     }
 
@@ -196,6 +201,18 @@ impl StatusStrip {
         let items = self.items.borrow();
         self.clock.set_visible(shown && items.contains("clock"));
         self.date.set_visible(shown && items.contains("date"));
+        self.collapse_clock();
+    }
+
+    fn collapse_clock(&self) {
+        let shown = self.clock.get_visible() || self.date.get_visible();
+        self.left.set_visible(shown);
+        // A chip first in the strip puts its ink on the edge, not its padding.
+        if shown {
+            self.root.remove_css_class("chips-first");
+        } else {
+            self.root.add_css_class("chips-first");
+        }
     }
 
     /// A sub-view's key hints share the footer: keep the clock and one chip
@@ -205,6 +222,7 @@ impl StatusStrip {
         self.compact.set(compact);
         if compact.is_some() {
             self.date.set_visible(false);
+            self.collapse_clock();
         }
         self.apply_chips();
     }

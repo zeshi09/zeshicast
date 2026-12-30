@@ -490,6 +490,24 @@ pub fn letter_icon_with(title: &str, size: i32, critical: bool) -> DrawingArea {
     area
 }
 
+/// The inside of a list row: icon slot, text column, accessories. No vertical
+/// margins: the row's height is the density token in the stylesheet.
+pub fn row_layout() -> GtkBox {
+    let layout = GtkBox::new(Orientation::Horizontal, 12);
+    layout.set_margin_start(GUTTER);
+    layout.set_margin_end(GUTTER);
+    layout.set_valign(gtk::Align::Center);
+    layout
+}
+
+/// The text column of a [`row_layout`]: a title over its second line.
+pub fn row_text_column() -> GtkBox {
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    text
+}
+
 pub fn result_row(action: &Action) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
@@ -705,9 +723,7 @@ pub fn secondary_action_row(icon_name: &str, title: &str) -> ListBoxRow {
     let row = ListBoxRow::new();
     row.add_css_class("result-row");
 
-    let layout = GtkBox::new(Orientation::Horizontal, 12);
-    layout.set_margin_start(GUTTER);
-    layout.set_margin_end(GUTTER);
+    let layout = row_layout();
 
     let label = Label::new(Some(title));
     label.add_css_class("result-title");

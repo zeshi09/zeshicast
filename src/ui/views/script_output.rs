@@ -128,6 +128,7 @@ pub fn script_output_view() -> ScriptOutputView {
     status.add_css_class("result-subtitle");
     status.set_xalign(0.0);
     status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     root.append(&status);
 
     let scroll = gtk::ScrolledWindow::builder()
@@ -139,6 +140,7 @@ pub fn script_output_view() -> ScriptOutputView {
     let output = Label::new(None);
     output.add_css_class("result-subtitle");
     output.set_wrap(true);
+    output.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     output.set_xalign(0.0);
     output.set_yalign(0.0);
     output.set_selectable(true);

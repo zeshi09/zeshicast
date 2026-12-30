@@ -80,6 +80,7 @@ fn show_confirmation_panel_inner<F, C>(
     let detail = Label::new(Some(subtitle));
     detail.add_css_class("result-subtitle");
     detail.set_wrap(true);
+    detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     detail.set_xalign(0.0);
     detail.set_margin_bottom(8);
     root.append(&detail);
@@ -140,6 +141,7 @@ pub(crate) fn panel_error_label() -> Label {
     label.add_css_class("panel-error");
     label.set_xalign(0.0);
     label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_visible(false);
     label
 }

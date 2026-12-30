@@ -178,8 +178,6 @@ fn item_row(text: &str) -> ListBoxRow {
     label.add_css_class("result-title");
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    label.set_margin_top(10);
-    label.set_margin_bottom(10);
     label.set_margin_start(12);
     label.set_margin_end(12);
     row.set_child(Some(&label));

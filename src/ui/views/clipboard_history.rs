@@ -102,12 +102,15 @@ pub fn clipboard_history_view(items: &[ClipboardSummary]) -> ClipboardHistoryVie
     detail_preview.set_xalign(0.0);
     detail_preview.set_yalign(0.0);
     detail_preview.set_wrap(true);
+    // A hash or a minified line has no space to break at.
+    detail_preview.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     detail_preview.set_selectable(true);
     detail_preview.set_valign(gtk::Align::Start);
     detail_preview.set_margin_top(10);
     detail_preview.set_margin_bottom(10);
-    detail_preview.set_margin_start(12);
-    detail_preview.set_margin_end(12);
+    // The kind above it is padded 16px.
+    detail_preview.set_margin_start(16);
+    detail_preview.set_margin_end(16);
     content_box.append(&detail_preview);
 
     // Fills the preview pane width; height follows the image aspect ratio.

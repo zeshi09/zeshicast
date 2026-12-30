@@ -7,9 +7,9 @@
      OSD layout code). Nothing under 11px.
    - radius: 5 chip and keycap, 8 control and tile, 10 card, 14-16 window
      and OSD. Thin bars round at half their height.
-   - gutter: one 14px left/right content edge. Row layouts carry it as their
-     code margin (rows have no horizontal CSS padding); chrome carries it as
-     CSS padding.
+   - edge: one 20px left and right content edge. Rows are inset 8px (CSS
+     margin) and their layout carries a 12px code margin; chrome carries the
+     20px as CSS padding.
    - selection: one recipe for every list (see LISTS): a soft neutral pill,
      inset 8px from the window edge, no leading stripe (direction C).
    - surfaces: the window, plus at most one fill step (@surface_fill) for
@@ -74,8 +74,13 @@ tooltip {
 .mono,
 .result-counter,
 .tabular,
-.stat-chip label {
-  font-feature-settings: "tnum" 1;
+.stat-chip label,
+.stat-card-figure,
+.metric-detail,
+.clipboard-time,
+.status-chip,
+.audio-volume-value {
+  font-variant-numeric: tabular-nums;
 }
 
 /* GTK theme paints window {} opaque by default — override so our
@@ -186,7 +191,8 @@ window { background-color: transparent; }
    (the one hairline at the top belongs to the search). */
 .search-bar.sub-view {
   min-height: 56px;
-  padding: 0 12px;
+  /* The chevron's ink lands on the edge, inside the button's hover fill. */
+  padding: 0 20px 0 12px;
   border-bottom-color: transparent;
 }
 
@@ -276,7 +282,7 @@ entry selection {
    only under the pointer (direction C: no border in the window). */
 .nav-back {
   min-height: 36px;
-  padding: 0 10px;
+  padding: 0 10px 0 4px;
   border-radius: 8px;
   background: transparent;
   border: none;
@@ -382,6 +388,11 @@ button.notif-dismiss:hover {
 
 .section-header-row {
   min-height: 28px;
+}
+
+/* Three or four lines: the row's padding tripled (15px, compact 6px). */
+.result-row.notif-row {
+  padding: calc(__ROW_PADDING__px * 3) 0;
 }
 
 /* No horizontal padding: the header's layout margin is the gutter, the same
@@ -519,7 +530,7 @@ scrolledwindow undershoot.left {
 
 .action-panel-header {
   min-height: 44px;
-  padding: 0 16px;
+  padding: 0 18px;
   border-bottom: 1px solid alpha(@window_fg, 0.060);
   margin-bottom: 4px;
 }
@@ -557,6 +568,10 @@ scrolledwindow undershoot.left {
 .action-section-row {
   min-height: 24px;
   margin: 0 8px;
+  padding: 0;
+}
+.action-popover .action-section-row {
+  margin: 0 6px;
 }
 
 .action-section-label {
@@ -574,7 +589,7 @@ scrolledwindow undershoot.left {
 
 .footer {
   min-height: 48px;
-  padding: 0 14px 0 20px;
+  padding: 0 20px;
   border-top: 1px solid alpha(@window_fg, 0.060);
 }
 
@@ -590,6 +605,11 @@ scrolledwindow undershoot.left {
   font-weight: 400;
   color: @fg_secondary;
   transition: background 120ms ease, color 120ms ease;
+}
+
+/* Its label ends on the edge; the hover fill reaches past it, like a row's. */
+.footer-action:last-child {
+  margin-right: -8px;
 }
 
 .footer-action.primary {
@@ -609,7 +629,7 @@ button.footer-action:disabled {
 /* A view's own toolbar (Notifications, AI chat): a row of quiet buttons on
    the content edge, no strip of its own. */
 .action-bar {
-  padding: 8px 20px 4px;
+  padding: 8px 20px 12px;
 }
 
 /* The label beside the notifications' Do not disturb switch. */
@@ -685,6 +705,9 @@ entry.search-entry:focus-visible {
 .status-strip {
   padding: 0;
 }
+.status-strip.chips-first {
+  margin-left: -4px;
+}
 
 .status-time {
   font-size: __SUBTITLE_SIZE__px;
@@ -728,7 +751,7 @@ entry.search-entry:focus-visible {
    ════════════════════════════════════════════════════════════ */
 
 .dashboard-view {
-  padding: 16px 24px 14px;
+  padding: 16px 20px 14px;
   animation: dashboard-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
@@ -878,6 +901,11 @@ button.mute-tile:hover {
   color: @fg_secondary;
   margin-bottom: 6px;
   padding-left: 1px;
+}
+
+/* "Processes" sits beside the sort button, on its centre line. */
+.metric-label.process-heading {
+  margin-bottom: 0;
 }
 
 .metric-value {
@@ -1141,7 +1169,7 @@ button.ai-send-btn:disabled {
 .preview-pane {
   background: @surface_fill;
   border-radius: 12px;
-  margin: 4px 12px 12px 4px;
+  margin: 4px 20px 12px 4px;
 }
 
 .preview-pane .ai-model-bar {
@@ -1430,7 +1458,7 @@ button.media-btn-seek:hover {
 }
 
 .pref-content {
-  padding: 8px 24px 12px 20px;
+  padding: 8px 20px 12px;
 }
 
 .pref-field-row {
