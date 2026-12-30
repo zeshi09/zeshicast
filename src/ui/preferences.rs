@@ -118,6 +118,7 @@ pub(crate) const PREFERENCE_SECTIONS: &[PrefSection] = &[
     },
 ];
 
+use crate::ui::a11y::{Urgency, announce};
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Entry, Label, Orientation, Stack};
 use std::collections::HashMap;
@@ -134,7 +135,11 @@ pub struct PreferencesView {
 /// A linked segmented toggle (radio) for a fixed set of `(value, label)`
 /// choices, writing the chosen value into the bound preference `entry`.
 fn segmented_choice(options: &[(&str, &str)], current: &str, entry: &Entry) -> GtkBox {
-    let btn_box = GtkBox::new(Orientation::Horizontal, 0);
+    // A group, so its buttons are read under the setting's name.
+    let btn_box = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
     btn_box.add_css_class("linked");
     btn_box.set_valign(gtk::Align::Center);
 
@@ -221,7 +226,7 @@ fn preference_field_row(
     entry.set_text(effective_val);
     entry.set_placeholder_text(Some(default_val));
 
-    if is_bool {
+    let control: gtk::Widget = if is_bool {
         let current_val = effective_val;
         let sw = gtk::Switch::new();
         sw.set_active(current_val != "false");
@@ -230,7 +235,7 @@ fn preference_field_row(
         sw.connect_active_notify(move |sw| {
             entry_c.set_text(if sw.is_active() { "true" } else { "false" });
         });
-        row.append(&sw);
+        sw.upcast()
     } else if key == "ui_font_size" {
         let scale = gtk::Scale::with_range(Orientation::Horizontal, 12.0, 22.0, 1.0);
         scale.set_hexpand(true);
@@ -242,43 +247,43 @@ fn preference_field_row(
         scale.connect_value_changed(move |s| {
             entry_c.set_text(&format!("{}", s.value() as u32));
         });
-        row.append(&scale);
+        scale.upcast()
     } else if key == "ui_density" {
-        row.append(&segmented_choice(
+        segmented_choice(
             &[("compact", "Compact"), ("comfortable", "Comfortable")],
             effective_val,
             &entry,
-        ));
+        )
+        .upcast()
     } else if key == "ui_theme" {
-        row.append(&segmented_choice(
+        segmented_choice(
             &[("system", "System"), ("dark", "Dark"), ("light", "Light")],
             effective_val,
             &entry,
-        ));
+        )
+        .upcast()
     } else if key == "ui_renderer" {
-        row.append(&segmented_choice(
-            &[("cairo", "Cairo"), ("gl", "GL")],
-            effective_val,
-            &entry,
-        ));
+        segmented_choice(&[("cairo", "Cairo"), ("gl", "GL")], effective_val, &entry).upcast()
     } else if key == "clipboard_enter_action" {
-        row.append(&segmented_choice(
+        segmented_choice(
             &[("paste", "Paste"), ("copy", "Copy")],
             effective_val,
             &entry,
-        ));
+        )
+        .upcast()
     } else if key == "ai_provider" {
-        row.append(&segmented_choice(
+        segmented_choice(
             &[("ollama", "Ollama"), ("openai", "OpenAI")],
             effective_val,
             &entry,
-        ));
+        )
+        .upcast()
     } else if key == "dashboard_poll_interval_ms" {
         let value = effective_val.parse::<i32>().unwrap_or(1000);
-        row.append(&stepper(value, (500, 5000), 100, &entry));
+        stepper(description, value, (500, 5000), 100, &entry).upcast()
     } else if is_numeric {
         entry.set_input_purpose(gtk::InputPurpose::Digits);
-        row.append(&entry);
+        entry.clone().upcast()
     } else {
         // Text values (lists, endpoints…) get a wide field of one fixed
         // width, so the fields line up down the page (direction C); a longer
@@ -291,8 +296,10 @@ fn preference_field_row(
             entry.set_visibility(false);
             entry.set_input_purpose(gtk::InputPurpose::Password);
         }
-        row.append(&entry);
-    }
+        entry.clone().upcast()
+    };
+    row.append(&control);
+    crate::ui::a11y::labelled_by(&control, &label);
 
     fields.push((key.to_string(), entry));
     fields_box.append(&row);
@@ -304,10 +311,13 @@ const TEXT_FIELD_WIDTH: i32 = 380;
 
 /// "− 1000 +": a number between `bounds`, stepped by `step`, mirrored into
 /// the setting's `entry` (which the auto-save watches).
-fn stepper(value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
+fn stepper(name: &str, value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
     let (min, max) = bounds;
     let current = std::rc::Rc::new(std::cell::Cell::new(value.clamp(min, max)));
-    let stepper = GtkBox::new(Orientation::Horizontal, 0);
+    let stepper = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
     stepper.add_css_class("pref-stepper");
     stepper.set_valign(gtk::Align::Center);
     let minus = gtk::Button::with_label("−");
@@ -315,6 +325,10 @@ fn stepper(value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
     let plus = gtk::Button::with_label("+");
     minus.set_tooltip_text(Some("Decrease"));
     plus.set_tooltip_text(Some("Increase"));
+    // "−" alone is read as a dash, or not at all.
+    let name = name.to_lowercase();
+    crate::ui::a11y::name(&minus, &format!("Decrease {name}"), None);
+    crate::ui::a11y::name(&plus, &format!("Increase {name}"), None);
     for button in [&minus, &plus] {
         button.add_css_class("pref-stepper-button");
     }
@@ -323,6 +337,14 @@ fn stepper(value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
     let set_bounds = {
         let (minus, plus) = (minus.clone(), plus.clone());
         move |value: i32| {
+            // An insensitive button drops the focus: hand it over first.
+            if value <= min && minus.has_focus() {
+                plus.set_sensitive(true);
+                plus.grab_focus();
+            } else if value >= max && plus.has_focus() {
+                minus.set_sensitive(true);
+                minus.grab_focus();
+            }
             minus.set_sensitive(value > min);
             plus.set_sensitive(value < max);
         }
@@ -339,6 +361,7 @@ fn stepper(value: i32, bounds: (i32, i32), step: i32, entry: &Entry) -> GtkBox {
             shown.set_text(&value.to_string());
             entry.set_text(&value.to_string());
             set_bounds(value);
+            announce(&value.to_string(), Urgency::Polite);
         });
     }
     stepper.append(&minus);
@@ -647,6 +670,7 @@ pub fn preferences_view(current: &HashMap<String, String>) -> PreferencesView {
     // search icon drew as "O-" in some icon themes).
     let search = Entry::new();
     search.set_placeholder_text(Some("Search settings"));
+    crate::ui::a11y::name(&search, "Search settings", None);
     search.set_hexpand(true);
     let search_row = GtkBox::new(Orientation::Horizontal, 0);
     search_row.add_css_class("pref-search");

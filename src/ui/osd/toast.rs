@@ -9,6 +9,8 @@ use gtk::prelude::*;
 use gtk::{Align, Application, Box as GtkBox, Label, Orientation, Revealer, Window};
 use gtk::{gio, glib};
 
+use crate::ui::a11y::{Urgency, announce};
+
 use super::{FADE_MS, cached_if, drop_cached, keep_cached, update_cached};
 
 /// Lines a toast may wrap to, and the width of one.
@@ -119,6 +121,11 @@ pub fn show_toast_for(
     osd.shown_until
         .set(Instant::now() + Duration::from_millis(visible_ms));
     dismiss_after(osd.generation, visible_ms);
+    let urgency = match kind {
+        ToastKind::Error => Urgency::Important,
+        ToastKind::Neutral | ToastKind::Success => Urgency::Polite,
+    };
+    announce(&message, urgency);
 }
 
 /// How long a toast stays once the pointer left it with `left` of its own

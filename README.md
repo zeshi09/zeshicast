@@ -1,6 +1,6 @@
 # zeshicast
 
-Raycast-like launcher for Wayland (built for niri), written in Rust + GTK4.
+Raycast-like launcher for Wayland (built for niri), written in Rust + GTK4 (4.14 or newer).
 The resident daemon is also a **self-contained service layer**: it is its own
 freedesktop **notification daemon** (no swaync/dunst needed), reads media via
 **MPRIS over D-Bus** (no playerctl), and records **text + image** clipboard

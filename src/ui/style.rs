@@ -62,7 +62,7 @@ pub fn install_css() {
     );
 
     let provider = CssProvider::new();
-    provider.load_from_data(&css);
+    provider.load_from_string(&css);
 
     if let Some(display) = gdk::Display::default() {
         let old =

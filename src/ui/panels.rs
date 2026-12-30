@@ -258,7 +258,7 @@ pub fn show_snippet_editor_panel<F>(
     } else {
         "New snippet"
     };
-    let Some(panel) = super::action_panel(parent, panel_title, 480, 340) else {
+    let Some(panel) = super::action_panel(parent, panel_title, 480, 430) else {
         return;
     };
     let root = super::panel_root(10, 12);
@@ -266,14 +266,14 @@ pub fn show_snippet_editor_panel<F>(
     root.append(&title_label);
 
     let title_entry = Entry::builder()
-        .placeholder_text("Name")
+        .placeholder_text("Signature")
         .text(initial_title)
         .hexpand(true)
         .build();
     title_entry.add_css_class("search-entry");
 
     let prefix_entry = Entry::builder()
-        .placeholder_text("Keyword, like :shrug:")
+        .placeholder_text(":sig")
         .text(initial_prefix)
         .hexpand(true)
         .build();
@@ -301,9 +301,28 @@ pub fn show_snippet_editor_panel<F>(
     content_hint.add_css_class("result-subtitle");
     content_hint.set_xalign(0.0);
 
-    root.append(&title_entry);
-    root.append(&prefix_entry);
-    root.append(&content_scroll);
+    // Named above the fields: a placeholder is gone once there is text.
+    let fields: [(&str, &gtk::Widget, &gtk::Widget); 3] = [
+        ("Name", title_entry.upcast_ref(), title_entry.upcast_ref()),
+        (
+            "Keyword (optional)",
+            prefix_entry.upcast_ref(),
+            prefix_entry.upcast_ref(),
+        ),
+        (
+            "Text",
+            content_scroll.upcast_ref(),
+            content_view.upcast_ref(),
+        ),
+    ];
+    for (name, shown, control) in fields {
+        let label = Label::new(Some(name));
+        label.add_css_class("pref-field-label");
+        label.set_xalign(0.0);
+        crate::ui::a11y::labelled_by(control, &label);
+        root.append(&label);
+        root.append(shown);
+    }
     root.append(&content_hint);
 
     let error = panel_error_label();

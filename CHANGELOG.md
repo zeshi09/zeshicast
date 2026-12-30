@@ -9,6 +9,12 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+
+- Screen readers: the selected result and the number of results, opened views,
+  toasts, level and layout changes are spoken; settings, form fields, sliders and
+  the snippet editor have names.
+
 ### Changed
 
 - `--export --include-history` warns when the archive has no key for the
@@ -37,6 +43,7 @@ the section under a version heading and tags it `vX.Y.Z`.
 - Text colours are computed from the theme's real colours: an accent too pale to
   read as text, or a dim foreground, is strengthened to 4.5:1. The light or dark
   tones follow the actual window colour, not the scheme setting.
+- GTK 4.14 or newer is required.
 
 ### Fixed
 

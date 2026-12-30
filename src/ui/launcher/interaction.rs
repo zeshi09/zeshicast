@@ -18,7 +18,7 @@ pub(crate) fn finish_interaction(
     hold: &Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
 ) {
     if hold.borrow().is_some() {
-        window.hide();
+        window.set_visible(false);
     } else {
         window.close();
     }

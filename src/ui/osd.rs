@@ -9,6 +9,8 @@ use gtk::prelude::*;
 use gtk::{Align, Application, Box as GtkBox, Button, Label, Orientation, Revealer, Window};
 use gtk::{gio, glib};
 
+use super::a11y;
+
 mod toast;
 use toast::TOAST_OSD;
 pub use toast::{ToastKind, show_toast_for, show_toast_osd};
@@ -86,6 +88,10 @@ pub fn show_layout_osd(app: &Application, code: &str) {
     osd.label.set_text(&code.to_uppercase());
     osd.window.set_visible(true);
     osd.revealer.set_reveal_child(true);
+    a11y::announce(
+        &format!("Keyboard layout {}", code.to_uppercase()),
+        a11y::Urgency::Polite,
+    );
 
     // Fade out after the dwell time, then hide once the crossfade finished —
     // but only if no newer show has happened in the meantime.
@@ -240,6 +246,16 @@ impl Level {
         }
     }
 
+    /// The level with its name, which the OSD shows as an icon.
+    fn spoken(&self) -> String {
+        let name = match self.kind {
+            LevelKind::Volume => "Volume",
+            LevelKind::Microphone => "Microphone",
+            LevelKind::Brightness => "Brightness",
+        };
+        format!("{name} {}", self.text())
+    }
+
     pub(crate) fn text(&self) -> String {
         if self.muted {
             "Muted".to_string()
@@ -252,6 +268,7 @@ impl Level {
     }
 }
 
+const LEVEL_SPOKEN_AFTER_MS: u64 = 300;
 /// How long a level stays after its last change.
 const LEVEL_VISIBLE_MS: u64 = 1200;
 /// How long the bar takes to glide to a new value.
@@ -312,6 +329,13 @@ pub fn show_level_osd(app: Option<&Application>, level: Level) {
     // Next frame, so the CSS transition runs from the hidden state.
     let pill = osd.pill.clone();
     glib::idle_add_local_once(move || pill.add_css_class("shown"));
+
+    // A held key steps many times a second: only where it stops is said.
+    glib::timeout_add_local_once(Duration::from_millis(LEVEL_SPOKEN_AFTER_MS), move || {
+        if cached_if(&LEVEL_OSD, |osd| osd.generation == generation).is_some() {
+            a11y::announce(&level.spoken(), a11y::Urgency::Polite);
+        }
+    });
 
     glib::timeout_add_local_once(Duration::from_millis(LEVEL_VISIBLE_MS), move || {
         let Some(osd) = cached_if(&LEVEL_OSD, |osd| osd.generation == generation) else {

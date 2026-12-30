@@ -98,7 +98,7 @@ pub fn ensure_ui(
     UI_BUILT.with(|built| built.set(true));
     let gui = build_ui(app, hold, configure_window);
     if daemon {
-        gui.ctx.window.hide();
+        gui.ctx.window.set_visible(false);
         warm_up_when_idle(&gui);
     } else {
         exit_when_closed(app, &gui.ctx.window, state, hold);

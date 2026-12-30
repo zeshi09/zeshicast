@@ -206,7 +206,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     let mute_output = Button::from_icon_name(mute_icon(MuteKind::Output, false));
     mute_output.add_css_class("mute-tile");
     mute_output.set_tooltip_text(Some("Toggle mute"));
-    crate::ui::a11y::name(&mute_output, "Toggle mute", None);
+    crate::ui::a11y::name(&mute_output, mute_name(MuteKind::Output, false), None);
     mute_output.set_valign(gtk::Align::Center);
 
     let sink_drag = Rc::new(VolumeDrag::new(
@@ -215,6 +215,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     ));
     let output_bar_scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     output_bar_scale.set_draw_value(false);
+    crate::ui::a11y::name(&output_bar_scale, "Output volume", None);
     output_bar_scale.set_hexpand(true);
     {
         let suppress = Rc::clone(&suppress_volume_cb);
@@ -266,7 +267,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     let mute_input = Button::from_icon_name(mute_icon(MuteKind::Input, false));
     mute_input.add_css_class("mute-tile");
     mute_input.set_tooltip_text(Some("Toggle microphone mute"));
-    crate::ui::a11y::name(&mute_input, "Toggle microphone mute", None);
+    crate::ui::a11y::name(&mute_input, mute_name(MuteKind::Input, false), None);
     mute_input.set_valign(gtk::Align::Center);
 
     let source_drag = Rc::new(VolumeDrag::new(
@@ -275,6 +276,7 @@ pub fn audio_view(snapshot: &AudioSnapshot) -> AudioView {
     ));
     let input_bar_scale = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     input_bar_scale.set_draw_value(false);
+    crate::ui::a11y::name(&input_bar_scale, "Microphone volume", None);
     input_bar_scale.set_hexpand(true);
     {
         let suppress = Rc::clone(&suppress_volume_cb);
@@ -400,14 +402,14 @@ pub fn set_audio_snapshot(view: &AudioView, snapshot: &AudioSnapshot) {
     view.input_scale.set_sensitive(snapshot.input.is_some());
     view.mute_output.set_sensitive(snapshot.output.is_some());
     view.mute_input.set_sensitive(snapshot.input.is_some());
-    view.mute_output.set_icon_name(mute_icon(
-        MuteKind::Output,
-        snapshot.output.as_ref().is_some_and(|d| d.muted),
-    ));
-    view.mute_input.set_icon_name(mute_icon(
-        MuteKind::Input,
-        snapshot.input.as_ref().is_some_and(|d| d.muted),
-    ));
+    for (button, kind, device) in [
+        (&view.mute_output, MuteKind::Output, &snapshot.output),
+        (&view.mute_input, MuteKind::Input, &snapshot.input),
+    ] {
+        let muted = device.as_ref().is_some_and(|d| d.muted);
+        button.set_icon_name(mute_icon(kind, muted));
+        crate::ui::a11y::name(button, mute_name(kind, muted), None);
+    }
 
     // Reflect real volumes on the sliders without re-triggering set-volume.
     view.suppress_volume_cb.set(true);
@@ -635,6 +637,16 @@ fn populate_audio_device_list(
 enum MuteKind {
     Output,
     Input,
+}
+
+/// What a press of the mute button does now: the icon alone shows the state.
+fn mute_name(kind: MuteKind, muted: bool) -> &'static str {
+    match (kind, muted) {
+        (MuteKind::Output, false) => "Mute output",
+        (MuteKind::Output, true) => "Unmute output",
+        (MuteKind::Input, false) => "Mute microphone",
+        (MuteKind::Input, true) => "Unmute microphone",
+    }
 }
 
 /// Symbolic icon of a mute button for the device's current state.

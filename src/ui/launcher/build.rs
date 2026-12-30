@@ -23,6 +23,7 @@ pub(crate) fn build_ui(
     arm_storage_retry(5, Rc::clone(&retry_storage), Rc::clone(&ctx.launcher));
     assemble_layout(&ctx);
     wire::connect(&ctx, &action_bar_buttons);
+    connect_announcements(&ctx);
 
     // Poll the subprocess-heavy network/audio snapshots on a background thread
     // so the per-second UI timers never fork on the main loop.
@@ -166,6 +167,21 @@ fn build_context(
         snippet_items,
     };
     (ctx, buttons)
+}
+
+/// What a screen reader is told because the focus does not show it: the
+/// selected result, and the view that opened.
+fn connect_announcements(ctx: &LauncherContext) {
+    let results = Rc::clone(&ctx.results);
+    crate::ui::a11y::announce_results(&ctx.list, &ctx.result_counter, move |row| {
+        super::results::action_for_row(&results, row).map(|action| {
+            let kind = crate::ui::widgets::kind_label(&action.category).to_string();
+            (action.title, kind)
+        })
+    });
+    ctx.navigation.connect_view_changed(|view| {
+        crate::ui::a11y::announce(view.back_label(), crate::ui::a11y::Urgency::Polite);
+    });
 }
 
 /// The mode badge, the back button and the two hint lines.
@@ -425,7 +441,7 @@ fn hide_on_close(
     let hold = Rc::clone(hold);
     window.connect_close_request(move |window| {
         if hold.borrow().is_some() {
-            window.hide();
+            window.set_visible(false);
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed

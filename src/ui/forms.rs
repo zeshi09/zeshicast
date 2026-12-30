@@ -22,7 +22,7 @@ where
         parent,
         &format!("{} — fill arguments", form.name),
         480,
-        100 + form.fields.len() as i32 * 60,
+        124 + form.fields.len() as i32 * 60,
     ) else {
         return;
     };
@@ -36,12 +36,9 @@ where
     for field in &form.fields {
         let row = GtkBox::new(Orientation::Horizontal, 8);
 
-        let label = Label::new(Some(&field.name));
+        let label = Label::new(Some(&field_label(field)));
         label.set_width_chars(14);
         label.set_xalign(1.0);
-        if field.required {
-            label.set_tooltip_text(Some("Required"));
-        }
         row.append(&label);
 
         let widget = form_widget(field);
@@ -50,9 +47,17 @@ where
             first_widget = Some(widget.clone());
         }
 
+        crate::ui::a11y::labelled_by(&widget, &label);
         row.append(&widget);
         root.append(&row);
         field_widgets.push((field.name.clone(), widget));
+    }
+
+    if form.fields.iter().any(|field| field.required) {
+        let note = Label::new(Some("* required"));
+        note.add_css_class("result-subtitle");
+        note.set_xalign(1.0);
+        root.append(&note);
     }
 
     let error = crate::ui::panels::panel_error_label();
@@ -85,6 +90,9 @@ where
             let values = collect_form_values(&field_widgets, &form_fields);
             if let Some(missing) = missing_required(&form_fields, &values) {
                 crate::ui::panels::show_panel_error(&error, &format!("{missing} is required"));
+                if let Some((_, widget)) = field_widgets.iter().find(|(name, _)| *name == missing) {
+                    widget.grab_focus();
+                }
                 return;
             }
             on_submit(action.clone(), values);
@@ -135,6 +143,15 @@ where
         w.grab_focus();
     }
     panel.present();
+}
+
+/// A required field says so where the eye and the screen reader are.
+fn field_label(field: &ActionFormField) -> String {
+    if field.required {
+        format!("{} *", field.name)
+    } else {
+        field.name.clone()
+    }
 }
 
 fn missing_required(
