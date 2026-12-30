@@ -1,4 +1,4 @@
-//! The notification history view: Do not disturb and Close all.
+//! The notification history view: Do not disturb and Clear all.
 
 use super::*;
 
@@ -29,7 +29,10 @@ pub(crate) fn wire(ctx: &LauncherContext) {
             .close_all
             .clone()
             .connect_clicked(move |_| {
-                crate::services::notifications::clear_notifications();
+                // Undo for five seconds instead of a confirmation.
+                if let Some(dismissal) = crate::services::notifications::clear_for_undo() {
+                    crate::ui::undo::offer_notification_restore(dismissal, true);
+                }
                 crate::ui::set_notification_snapshot(
                     &notifications_view,
                     &crate::services::notifications::notification_snapshot(),

@@ -264,13 +264,6 @@ pub(crate) fn run_action_panel_row(ctx: &LauncherContext, index: usize) {
             let was_pinned = matches!(kind, SecondaryActionKind::Pin | SecondaryActionKind::Unpin)
                 .then(|| launcher.borrow().is_pinned(&action));
             run_secondary_action_or_confirm(window, launcher, action.clone(), kind, move || {
-                if kind == SecondaryActionKind::CopyHotkeyBinding {
-                    crate::ui::show_toast_osd(
-                        None,
-                        crate::ui::ToastKind::Success,
-                        "✓ Hotkey binding copied",
-                    );
-                }
                 // R3.1: Pin/Unpin from the action panel offers the same 5 s
                 // Ctrl+Z undo as the Ctrl+P hotkey.
                 if let Some(was_pinned) = was_pinned

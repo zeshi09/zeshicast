@@ -337,7 +337,25 @@ pub(crate) fn run_secondary_action(
     let outcome = launcher
         .borrow_mut()
         .run_secondary_action_outcome(action, kind);
+    if let Some(message) = secondary_success_message(kind, &outcome) {
+        crate::ui::show_toast_osd(None, crate::ui::ToastKind::Success, message);
+    }
     report_secondary_outcome(outcome);
+}
+
+/// The success toast a secondary action earns, decided by what it did: the
+/// caller's `on_done` runs after a failure too and must not claim anything.
+fn secondary_success_message(
+    kind: SecondaryActionKind,
+    outcome: &std::io::Result<crate::app::SecondaryOutcome>,
+) -> Option<&'static str> {
+    let ran = matches!(
+        outcome,
+        Ok(crate::app::SecondaryOutcome::Ran(
+            crate::action::Outcome::Ok(_)
+        ))
+    );
+    (ran && kind == SecondaryActionKind::CopyHotkeyBinding).then_some("✓ Hotkey binding copied")
 }
 
 fn run_secondary_action_confirmed(
@@ -473,5 +491,34 @@ pub(crate) fn run_secondary_for_selected(
             return;
         }
         report_secondary_outcome(outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Outcome;
+    use crate::app::SecondaryOutcome;
+
+    #[test]
+    fn a_copied_binding_is_claimed_only_when_it_was_copied() {
+        let kind = SecondaryActionKind::CopyHotkeyBinding;
+        let ran = |outcome| Ok(SecondaryOutcome::Ran(outcome));
+        assert_eq!(
+            secondary_success_message(kind, &ran(Outcome::Ok(String::new()))),
+            Some("✓ Hotkey binding copied")
+        );
+        assert_eq!(
+            secondary_success_message(kind, &ran(Outcome::Failed(String::new()))),
+            None
+        );
+        assert_eq!(
+            secondary_success_message(kind, &Err(std::io::Error::other("no command id"))),
+            None
+        );
+        assert_eq!(
+            secondary_success_message(SecondaryActionKind::Pin, &ran(Outcome::Ok(String::new()))),
+            None
+        );
     }
 }

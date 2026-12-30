@@ -9,6 +9,10 @@ use gtk::prelude::*;
 use gtk::{Align, Application, Box as GtkBox, Button, Label, Orientation, Revealer, Window};
 use gtk::{gio, glib};
 
+mod toast;
+use toast::TOAST_OSD;
+pub use toast::{ToastKind, show_toast_for, show_toast_osd};
+
 /// How long the pill stays fully shown before it fades out.
 const VISIBLE_MS: u64 = 850;
 /// Fade in/out duration (also the GtkRevealer crossfade time).
@@ -552,6 +556,9 @@ pub fn change_volume(app: &Application, request: crate::services::audio::VolumeR
     }
     let app = app.clone();
     let generation = VOLUME_REQUESTS.with(RequestGeneration::begin);
+    // Without a daemon nothing else keeps the process: with no cached level
+    // there is no window yet, and it would leave before `wpctl` answers.
+    let hold = app.hold();
     super::worker::spawn_blocking_then(
         move || {
             // Read fresh here, off the main thread: a preferences change
@@ -563,6 +570,7 @@ pub fn change_volume(app: &Application, request: crate::services::audio::VolumeR
             apply_volume_request(request, max)
         },
         move |result| {
+            let _hold = hold;
             let Some(device) = result else {
                 log::warn!("wpctl could not apply {request:?}");
                 show_toast_osd(Some(&app), ToastKind::Error, "Could not change the volume");
@@ -702,131 +710,6 @@ fn build_level_osd(app: &Application) -> LevelOsd {
         value,
         bar,
         area,
-        generation: 0,
-    }
-}
-
-// ── Toast OSD (transient operational feedback) ──────────────────────────────
-
-#[derive(Clone)]
-struct ToastOsd {
-    window: Window,
-    label: Label,
-    revealer: Revealer,
-    generation: u64,
-}
-
-/// R3.1: how a toast reads at a glance: neutral information, a success, or an
-/// error (the last one is drawn in `@ac_red`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastKind {
-    Neutral,
-    Success,
-    Error,
-}
-
-/// R3.1: how long a toast stays fully shown: 1.2 s plus 50 ms per character,
-/// capped at 5 s, so a longer message is readable without a wall of text
-/// hanging around.
-pub(crate) fn toast_duration_ms(text: &str) -> u64 {
-    (1200 + 50 * text.chars().count() as u64).min(5000)
-}
-
-thread_local! {
-    static TOAST_OSD: RefCell<Option<ToastOsd>> = const { RefCell::new(None) };
-}
-
-/// R3.1: show a toast with a kind; a default duration derived from its length.
-pub fn show_toast_osd(app: Option<&Application>, kind: ToastKind, message: &str) {
-    show_toast_for(app, kind, message, None);
-}
-
-/// R3.1: like [`show_toast_osd`], with a fixed duration (e.g. 5 s for a toast
-/// that offers Ctrl+Z undo).
-pub fn show_toast_for(
-    app: Option<&Application>,
-    kind: ToastKind,
-    message: &str,
-    duration_ms: Option<u64>,
-) {
-    let message = message.trim();
-    if message.is_empty() {
-        return;
-    }
-    let Some(app) = app
-        .cloned()
-        .or_else(|| gio::Application::default().and_then(|a| a.downcast::<Application>().ok()))
-    else {
-        return;
-    };
-
-    let visible_ms = duration_ms.unwrap_or_else(|| toast_duration_ms(message));
-    let Some(osd) = update_cached(
-        &TOAST_OSD,
-        || build_toast_osd(&app),
-        |osd| osd.generation = osd.generation.wrapping_add(1),
-    ) else {
-        return;
-    };
-    let generation = osd.generation;
-    osd.label.set_text(message);
-    osd.label.remove_css_class("success");
-    osd.label.remove_css_class("error");
-    match kind {
-        ToastKind::Neutral => {}
-        ToastKind::Success => osd.label.add_css_class("success"),
-        ToastKind::Error => osd.label.add_css_class("error"),
-    }
-    osd.window.set_visible(true);
-    osd.revealer.set_reveal_child(true);
-
-    glib::timeout_add_local_once(Duration::from_millis(visible_ms), move || {
-        let Some(osd) = cached_if(&TOAST_OSD, |osd| osd.generation == generation) else {
-            return;
-        };
-        osd.revealer.set_reveal_child(false);
-        glib::timeout_add_local_once(Duration::from_millis(FADE_MS as u64 + 40), move || {
-            if let Some(osd) = cached_if(&TOAST_OSD, |osd| osd.generation == generation) {
-                osd.window.set_visible(false);
-            }
-        });
-    });
-}
-
-fn build_toast_osd(app: &Application) -> ToastOsd {
-    let window = Window::builder()
-        .application(app)
-        .decorated(false)
-        .resizable(false)
-        .build();
-    window.add_css_class("osd-window");
-    keep_cached(&window, || TOAST_OSD.with(drop_cached));
-    super::layer_shell::configure_osd(&window);
-
-    let label = Label::new(None);
-    label.add_css_class("osd-toast-label");
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    label.set_max_width_chars(48);
-
-    let pill = GtkBox::new(Orientation::Horizontal, 0);
-    pill.add_css_class("osd-toast-pill");
-    pill.set_halign(Align::Center);
-    pill.set_valign(Align::Center);
-    pill.append(&label);
-
-    let revealer = Revealer::builder()
-        .transition_type(gtk::RevealerTransitionType::Crossfade)
-        .transition_duration(FADE_MS)
-        .reveal_child(false)
-        .child(&pill)
-        .build();
-
-    window.set_child(Some(&revealer));
-
-    ToastOsd {
-        window,
-        label,
-        revealer,
         generation: 0,
     }
 }
@@ -1629,13 +1512,6 @@ mod tests {
         assert_eq!(glide_toward(0.0, 1.0, 16.0, false), 1.0);
         assert_eq!(glide_toward(0.9995, 1.0, 16.0, true), 1.0);
         assert_eq!(glide_toward(0.4, 0.4, 16.0, true), 0.4);
-    }
-
-    #[test]
-    fn a_toast_stays_longer_for_longer_text_and_never_more_than_five_seconds() {
-        assert_eq!(toast_duration_ms("short"), 1450);
-        assert_eq!(toast_duration_ms("x".repeat(10).as_str()), 1700);
-        assert_eq!(toast_duration_ms("x".repeat(200).as_str()), 5000);
     }
 
     #[test]

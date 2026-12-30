@@ -379,27 +379,9 @@ pub fn dismiss_notification_row(row: &ListBoxRow) {
     if let Some(id_str) = row.widget_name().strip_prefix("notif:")
         && let Ok(id) = id_str.parse::<u32>()
     {
-        // R3.1: remember what the row said before the history loses it, so
-        // Ctrl+Z can put the notification back.
-        {
-            let snapshot = crate::services::notifications::notification_snapshot();
-            if let Some(entry) = snapshot.history.iter().find(|entry| entry.id == Some(id)) {
-                let undo = crate::ui::undo::UndoAction::RestoreNotification {
-                    app_name: entry.app_name.clone().unwrap_or_default(),
-                    summary: entry.summary.clone(),
-                    body: entry.body.clone().unwrap_or_default(),
-                };
-                let toast = undo.toast_label();
-                crate::ui::undo::remember(undo);
-                crate::ui::show_toast_for(
-                    None,
-                    crate::ui::ToastKind::Success,
-                    &format!("✓ {toast} — Ctrl+Z to undo"),
-                    Some(5000),
-                );
-            }
+        if let Some(dismissal) = crate::services::notifications::dismiss_for_undo(id) {
+            crate::ui::undo::offer_notification_restore(dismissal, false);
         }
-        crate::services::notifications::close_notification(id);
         let list = row
             .parent()
             .and_then(|parent| parent.downcast::<ListBox>().ok());

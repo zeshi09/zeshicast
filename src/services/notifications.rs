@@ -60,11 +60,23 @@ struct StoredNotification {
     /// The client's `(key, label)` actions; the session-only part of the
     /// entry (not persisted: a restored row has no client to call back).
     actions: Vec<(String, String)>,
+    /// Arrived in private mode: its body is never written to disk, not even
+    /// when an undo saves the entry again.
+    private: bool,
+}
+
+/// Entries taken out of the history that an undo can still bring back. Their
+/// clients hear `NotificationClosed` only when that stops being possible.
+struct DismissedBatch {
+    token: u64,
+    entries: Vec<StoredNotification>,
 }
 
 #[derive(Default)]
 struct NotificationState {
     entries: Vec<StoredNotification>,
+    dismissed: Option<DismissedBatch>,
+    last_token: u64,
     dnd: bool,
     next_id: u32,
     running: bool,
@@ -153,6 +165,7 @@ pub fn enable_persistence(config_dir: &std::path::Path, keep_bodies: bool) {
             sender: None,
             critical: row.critical,
             actions: Vec::new(),
+            private: false,
         });
         for entry in restored {
             if !state.entries.iter().any(|existing| existing.id == entry.id) {
@@ -195,7 +208,7 @@ fn save(entry: &StoredNotification) {
         id: entry.id,
         app_name: entry.app_name.clone(),
         summary: entry.summary.clone(),
-        body: keep_bodies.then(|| entry.body.clone()),
+        body: (keep_bodies && !entry.private).then(|| entry.body.clone()),
         received_at: entry.received_at,
         critical: entry.critical,
     };
@@ -437,10 +450,16 @@ pub fn push_notification_from(
 /// stay out of the history, critical ones are kept and marked.
 pub fn push_request_from(mut request: NotificationRequest, sender: Option<&str>) -> u32 {
     request.cap();
+    let private = persistence().as_ref().is_some_and(|p| !p.keep_bodies);
     let mut state = lock_state();
     let id = resolve_id(&mut state, request.replaces_id, sender);
     let replaced_row = state.entries.iter().any(|entry| entry.id == id);
     state.entries.retain(|entry| entry.id != id);
+    // A dismissed one that is replaced is live again: an undo must not bring
+    // the old text back beside it.
+    if let Some(batch) = state.dismissed.as_mut() {
+        batch.entries.retain(|entry| entry.id != id);
+    }
     if request.transient {
         // Shown once by the caller, never remembered. The id is still spent so
         // a later notification cannot collide with it; the toast is keyed by
@@ -467,14 +486,45 @@ pub fn push_request_from(mut request: NotificationRequest, sender: Option<&str>)
             sender: sender.map(str::to_string),
             critical: request.critical,
             actions: parse_actions(&request.actions),
+            private,
         },
     );
-    state.entries.truncate(MAX_HISTORY);
+    let evicted = evict_overflow(&mut state.entries);
     let saved = state.entries[0].clone();
     drop(state);
     bump();
     save(&saved);
+    for old in evicted {
+        notify_closed(old, CloseReason::Expired);
+    }
     id
+}
+
+/// Drop what no longer fits in the history and name it, so its clients can
+/// be told. The database applies the same limit when it saves.
+fn evict_overflow(entries: &mut Vec<StoredNotification>) -> Vec<u32> {
+    entries
+        .split_off(entries.len().min(MAX_HISTORY))
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// Whether `entries` holds `id` and `sender` may act on it (an internal
+/// caller, with no sender, may act on anything).
+fn owns(entries: &[StoredNotification], id: u32, sender: Option<&str>) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+}
+
+/// [`owns`] for the entries an undo can still bring back.
+fn owns_dismissed(state: &NotificationState, id: u32, sender: Option<&str>) -> bool {
+    state
+        .dismissed
+        .as_ref()
+        .is_some_and(|batch| owns(&batch.entries, id, sender))
 }
 
 /// The id a new notification gets: `replaces_id` only when it names an entry
@@ -482,11 +532,8 @@ pub fn push_request_from(mut request: NotificationRequest, sender: Option<&str>)
 /// resurrect a dead id).
 fn resolve_id(state: &mut NotificationState, replaces_id: u32, sender: Option<&str>) -> u32 {
     if replaces_id != 0
-        && (state
-            .entries
-            .iter()
-            .find(|entry| entry.id == replaces_id)
-            .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
+        && (owns(&state.entries, replaces_id, sender)
+            || owns_dismissed(state, replaces_id, sender)
             || transient_ids()
                 .get(&replaces_id)
                 .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender))
@@ -510,11 +557,12 @@ fn transient_ids() -> std::sync::MutexGuard<'static, TransientIds> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// R3.7: the toast of `id` closed (expired or dismissed): tell the client,
-/// once. A notification something else already removed was reported then.
+/// R3.7: the toast of `id` closed (expired or dismissed). Only a transient
+/// one is over with it: a kept one stays in the history, where its actions
+/// still work, and is reported when it leaves (`persistence` in the spec).
 pub fn toast_closed(id: u32, reason: CloseReason) {
     let transient = transient_ids().remove(&id).is_some();
-    if transient || lock_state().entries.iter().any(|entry| entry.id == id) {
+    if transient {
         notify_closed(id, reason);
     }
 }
@@ -561,11 +609,10 @@ fn notify_closed(id: u32, reason: CloseReason) {
 /// internal caller); the D-Bus server needs this to decide whether to echo a
 /// `NotificationClosed` signal and to dismiss the toast.
 pub fn notification_owned_by(id: u32, sender: Option<&str>) -> bool {
-    let in_history = lock_state()
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender);
+    let in_history = {
+        let state = lock_state();
+        owns(&state.entries, id, sender) || owns_dismissed(&state, id, sender)
+    };
     // A transient one has no history row, and its sender may close it too.
     in_history || transient_owned_by(id, sender)
 }
@@ -577,7 +624,9 @@ fn transient_owned_by(id: u32, sender: Option<&str>) -> bool {
         .is_some_and(|owner| sender.is_none() || owner.as_deref() == sender)
 }
 
-pub fn close_notification(id: u32) {
+/// Close without an undo.
+#[cfg(test)]
+fn close_notification(id: u32) {
     close_notification_reason(id, None, CloseReason::Dismissed);
 }
 
@@ -590,12 +639,16 @@ pub fn close_notification_from(id: u32, sender: Option<&str>) {
 /// caller emits `NotificationClosed(id, reason)` for a `true` answer.
 pub fn close_notification_reason(id: u32, sender: Option<&str>, reason: CloseReason) -> bool {
     let mut state = lock_state();
-    if !state
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .is_some_and(|entry| sender.is_none() || entry.sender.as_deref() == sender)
-    {
+    if !owns(&state.entries, id, sender) {
+        // Its client takes back one the user just dismissed: no undo for it.
+        if owns_dismissed(&state, id, sender) {
+            if let Some(batch) = state.dismissed.as_mut() {
+                batch.entries.retain(|entry| entry.id != id);
+            }
+            drop(state);
+            notify_closed(id, reason);
+            return true;
+        }
         // The close hook runs without the state lock: it emits a D-Bus
         // signal and may read the history itself.
         drop(state);
@@ -627,7 +680,115 @@ fn delete_saved(id: u32) {
     }
 }
 
+/// What a dismissal that can be undone took out of the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dismissal {
+    /// Names this batch to [`restore_dismissed`] and [`commit_dismissal`].
+    pub token: u64,
+    pub ids: Vec<u32>,
+}
+
+/// Take `id` out of the history (and off the disk) but keep it for an undo.
+/// The caller ends the wait with [`commit_dismissal`].
+pub fn dismiss_for_undo(id: u32) -> Option<Dismissal> {
+    let entry = {
+        let mut state = lock_state();
+        let position = state.entries.iter().position(|entry| entry.id == id)?;
+        state.entries.remove(position)
+    };
+    let dismissal = hold_for_undo(vec![entry]);
+    delete_saved(id);
+    bump();
+    Some(dismissal)
+}
+
+/// [`dismiss_for_undo`] for the whole history; `None` when it is empty.
+/// Notifications arriving afterwards are not part of the batch.
+pub fn clear_for_undo() -> Option<Dismissal> {
+    let entries = std::mem::take(&mut lock_state().entries);
+    if entries.is_empty() {
+        return None;
+    }
+    let dismissal = hold_for_undo(entries);
+    clear_saved();
+    bump();
+    Some(dismissal)
+}
+
+/// Make `entries` the batch an undo brings back. There is one undo, so an
+/// earlier batch is over now.
+fn hold_for_undo(entries: Vec<StoredNotification>) -> Dismissal {
+    commit_pending();
+    let ids = entries.iter().map(|entry| entry.id).collect();
+    let mut state = lock_state();
+    state.last_token += 1;
+    let token = state.last_token;
+    state.dismissed = Some(DismissedBatch { token, entries });
+    Dismissal { token, ids }
+}
+
+/// The undo of batch `token` ran out: tell the clients, once. Does nothing
+/// for a batch that was restored or already ended.
+pub fn commit_dismissal(token: u64) {
+    let batch = lock_state().dismissed.take_if(|batch| batch.token == token);
+    close_batch(batch);
+}
+
+fn commit_pending() {
+    let batch = lock_state().dismissed.take();
+    close_batch(batch);
+}
+
+fn close_batch(batch: Option<DismissedBatch>) {
+    for entry in batch.into_iter().flat_map(|batch| batch.entries) {
+        notify_closed(entry.id, CloseReason::Dismissed);
+    }
+}
+
+/// Undo batch `token`: the same entries, ids and actions go back into the
+/// history and onto the disk. Returns how many came back.
+pub fn restore_dismissed(token: u64) -> usize {
+    let mut state = lock_state();
+    let Some(batch) = state.dismissed.take_if(|batch| batch.token == token) else {
+        return 0;
+    };
+    let mut ids: Vec<u32> = batch.entries.iter().map(|entry| entry.id).collect();
+    state.entries.extend(batch.entries);
+    state
+        .entries
+        .sort_by_key(|entry| std::cmp::Reverse((entry.received_at, entry.id)));
+    // What arrived in the meantime counts against the limit too.
+    let evicted = evict_overflow(&mut state.entries);
+    ids.retain(|id| !evicted.contains(id));
+    let restored: Vec<StoredNotification> = state
+        .entries
+        .iter()
+        .filter(|entry| ids.contains(&entry.id))
+        .cloned()
+        .collect();
+    drop(state);
+    bump();
+    for entry in &restored {
+        save(entry);
+    }
+    for id in evicted {
+        delete_saved(id);
+        notify_closed(id, CloseReason::Expired);
+    }
+    restored.len()
+}
+
+fn clear_saved() {
+    if let Some(dir) = persisted_dir()
+        && let Err(error) = crate::services::storage::notifications_clear_in_background(&dir)
+    {
+        log::warn!("could not clear the saved notifications: {error}");
+    }
+}
+
+/// Clear at once, with no undo (the "Clear all notifications" command).
 pub fn clear_notifications() {
+    commit_pending();
     let mut closed: Vec<u32> = {
         let mut state = lock_state();
         let ids = state.entries.iter().map(|entry| entry.id).collect();
@@ -636,11 +797,7 @@ pub fn clear_notifications() {
     };
     closed.extend(transient_ids().drain().map(|(id, _)| id));
     bump();
-    if let Some(dir) = persisted_dir()
-        && let Err(error) = crate::services::storage::notifications_clear_in_background(&dir)
-    {
-        log::warn!("could not clear the saved notifications: {error}");
-    }
+    clear_saved();
     for id in closed {
         notify_closed(id, CloseReason::Dismissed);
     }
@@ -826,6 +983,7 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         let mut state = lock_state();
         state.entries.clear();
+        state.dismissed = None;
         state.next_id = 1;
         state.running = false;
         drop(state);
@@ -1267,5 +1425,152 @@ mod tests {
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(seen.contains(&(stored, CloseReason::Dismissed)));
         assert!(seen.contains(&(passing, CloseReason::Dismissed)));
+    }
+
+    #[test]
+    fn a_toast_closing_does_not_close_what_stays_in_the_history() {
+        let _guard = isolated();
+        mark_server_active();
+        let seen = record_closes();
+        let id = push_request_from(request_with_actions(&["default", "Open"]), Some(":1.5"));
+        toast_closed(id, CloseReason::Expired);
+        toast_closed(id, CloseReason::Dismissed);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // The action still reaches its client from the history.
+        let calls: std::sync::Arc<Mutex<Vec<u32>>> = Default::default();
+        let sink = calls.clone();
+        set_action_hook(move |id, _, _| sink.lock().unwrap().push(id));
+        assert!(invoke_default_action(id));
+        assert_eq!(*calls.lock().unwrap(), [id]);
+
+        close_notification(id);
+        close_notification(id);
+        assert_eq!(*seen.lock().unwrap(), [(id, CloseReason::Dismissed)]);
+    }
+
+    #[test]
+    fn a_dismissal_is_reported_only_when_the_undo_runs_out() {
+        let _guard = isolated();
+        mark_server_active();
+        let seen = record_closes();
+        let id = push_request_from(request_with_actions(&["default", "Open"]), Some(":1.5"));
+
+        let dismissal = dismiss_for_undo(id).unwrap();
+        assert!(notification_snapshot().history.is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(restore_dismissed(dismissal.token), 1);
+        assert_eq!(notification_snapshot().history[0].id, Some(id));
+        assert!(notification_has_default_action(id), "the same entry");
+        commit_dismissal(dismissal.token);
+        assert!(seen.lock().unwrap().is_empty(), "restored: nothing closed");
+
+        let dismissal = dismiss_for_undo(id).unwrap();
+        commit_dismissal(dismissal.token);
+        commit_dismissal(dismissal.token);
+        assert_eq!(restore_dismissed(dismissal.token), 0);
+        assert_eq!(*seen.lock().unwrap(), [(id, CloseReason::Dismissed)]);
+    }
+
+    #[test]
+    fn a_later_dismissal_ends_the_earlier_one() {
+        let _guard = isolated();
+        let seen = record_closes();
+        let first = push_notification("App", "one", "", 0);
+        let second = push_notification("App", "two", "", 0);
+        let earlier = dismiss_for_undo(first).unwrap();
+        let later = dismiss_for_undo(second).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(first, CloseReason::Dismissed)]);
+        assert_eq!(restore_dismissed(earlier.token), 0);
+        assert_eq!(restore_dismissed(later.token), 1);
+    }
+
+    #[test]
+    fn an_undone_clear_keeps_what_arrived_in_the_meantime() {
+        let _guard = isolated();
+        mark_server_active();
+        let dir = tempfile::tempdir().unwrap();
+        enable_persistence(dir.path(), false);
+        let private = push_notification("Bank", "Code", "482913", 0);
+        set_keep_bodies(true);
+        let kept = push_notification("Chat", "Alex", "hi", 0);
+        let on_disk = || crate::services::storage::notifications_load(dir.path(), 10).unwrap();
+
+        let dismissal = clear_for_undo().unwrap();
+        assert_eq!(dismissal.ids, [kept, private]);
+        assert!(on_disk().is_empty(), "a restart must not bring them back");
+        let newer = push_notification("Mail", "new", "", 0);
+
+        assert_eq!(restore_dismissed(dismissal.token), 2);
+        let ids: Vec<_> = notification_snapshot()
+            .history
+            .iter()
+            .map(|entry| entry.id.unwrap())
+            .collect();
+        assert_eq!(ids, [newer, kept, private]);
+        let rows = on_disk();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|row| row.id == private && row.body.is_none()),
+            "a private body stays off the disk"
+        );
+
+        let dismissal = clear_for_undo().unwrap();
+        commit_dismissal(dismissal.token);
+        assert!(on_disk().is_empty());
+        assert!(clear_for_undo().is_none(), "nothing to clear");
+        *persistence() = None;
+    }
+
+    #[test]
+    fn the_client_can_replace_or_close_a_dismissed_one() {
+        let _guard = isolated();
+        mark_server_active();
+        let seen = record_closes();
+        let replaced = push_notification_from("A", "one", "", 0, Some(":1.1"));
+        let closed = push_notification_from("A", "two", "", 0, Some(":1.1"));
+        let dismissal = clear_for_undo().unwrap();
+
+        assert_eq!(
+            push_notification_from("A", "one, again", "", replaced, Some(":1.1")),
+            replaced
+        );
+        assert!(!notification_owned_by(closed, Some(":1.2")));
+        assert!(notification_owned_by(closed, Some(":1.1")));
+        close_notification_from(closed, Some(":1.1"));
+
+        assert_eq!(restore_dismissed(dismissal.token), 0);
+        assert_eq!(notification_snapshot().history.len(), 1);
+        assert_eq!(*seen.lock().unwrap(), [(closed, CloseReason::ClosedByCall)]);
+    }
+
+    #[test]
+    fn what_falls_off_the_history_is_reported() {
+        let _guard = isolated();
+        let seen = record_closes();
+        let oldest = push_notification("App", "oldest", "", 0);
+        for n in 0..MAX_HISTORY {
+            push_notification("App", &n.to_string(), "", 0);
+        }
+        assert_eq!(*seen.lock().unwrap(), [(oldest, CloseReason::Expired)]);
+
+        // A full history again while the undo waits: the overflow goes.
+        seen.lock().unwrap().clear();
+        let dismissal = clear_for_undo().unwrap();
+        push_notification("App", "new", "", 0);
+        assert_eq!(restore_dismissed(dismissal.token), MAX_HISTORY - 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clearing_at_once_ends_a_waiting_dismissal() {
+        let _guard = isolated();
+        let seen = record_closes();
+        let first = push_notification("App", "one", "", 0);
+        let dismissal = dismiss_for_undo(first).unwrap();
+        clear_notifications();
+        assert_eq!(restore_dismissed(dismissal.token), 0);
+        assert_eq!(*seen.lock().unwrap(), [(first, CloseReason::Dismissed)]);
     }
 }

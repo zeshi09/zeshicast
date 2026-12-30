@@ -1,10 +1,12 @@
 //! R3.1: one-slot undo for the reversible quick actions (pin/unpin, delete a
-//! clipboard row, delete a snippet, dismiss a notification). The toast says
+//! clipboard row, delete a snippet, dismiss or clear notifications). The toast says
 //! "Ctrl+Z to undo" for five seconds; after that the slot is stale and does
 //! nothing, so an old Ctrl+Z can never delete or restore something surprising.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
+
+use gtk::gio::prelude::*;
 
 use crate::action::Action;
 use crate::app::Zeshicast;
@@ -29,12 +31,9 @@ pub(crate) enum UndoAction {
         content: String,
         tags: Vec<String>,
     },
-    /// A notification dismissed from the history.
-    RestoreNotification {
-        app_name: String,
-        summary: String,
-        body: String,
-    },
+    /// Notifications dismissed from the history (one, or all of them); the
+    /// store keeps them under `token` until the undo runs out.
+    RestoreNotifications { token: u64, cleared: bool },
 }
 
 impl UndoAction {
@@ -50,7 +49,8 @@ impl UndoAction {
             }
             Self::RestoreClipboard { .. } => "Deleted from clipboard history",
             Self::RestoreSnippet { .. } => "Deleted snippet",
-            Self::RestoreNotification { .. } => "Dismissed notification",
+            Self::RestoreNotifications { cleared: false, .. } => "Dismissed notification",
+            Self::RestoreNotifications { cleared: true, .. } => "Cleared notifications",
         }
     }
 }
@@ -72,6 +72,36 @@ pub(crate) fn remember(action: UndoAction) {
 /// [`remember`] with the time it happened passed in.
 fn remember_at(action: UndoAction, at: Instant) {
     LAST_UNDO.with(|cell| *cell.borrow_mut() = Some(UndoEntry { action, at }));
+}
+
+/// Offer to undo a dismissal from the notification history, and tell the
+/// store when the offer is over: its clients hear `NotificationClosed` then.
+pub(crate) fn offer_notification_restore(
+    dismissal: crate::services::notifications::Dismissal,
+    cleared: bool,
+) {
+    let token = dismissal.token;
+    // A card still up or waiting must not show what was just dismissed.
+    for id in dismissal.ids {
+        crate::ui::hide_notification_toast(id);
+    }
+    let undo = UndoAction::RestoreNotifications { token, cleared };
+    let toast = undo.toast_label();
+    remember(undo);
+    crate::ui::show_toast_for(
+        None,
+        crate::ui::ToastKind::Success,
+        &format!("✓ {toast} — Ctrl+Z to undo"),
+        Some(UNDO_TTL.as_millis() as u64),
+    );
+    // Without a daemon the closed palette is the only thing keeping the
+    // process; hold it so the clients still hear about it.
+    let hold = gtk::gio::Application::default().map(|app| app.hold());
+    // Just after the undo expires, never before it.
+    gtk::glib::timeout_add_local_once(UNDO_TTL + Duration::from_millis(100), move || {
+        crate::services::notifications::commit_dismissal(token);
+        drop(hold);
+    });
 }
 
 /// Take the remembered action if it is still fresh at `now`. Tests pass a
@@ -127,15 +157,12 @@ pub(crate) fn apply(action: UndoAction, launcher: &mut Zeshicast) -> Result<Stri
             .save_snippet(None, &title, &prefix, &content, &tags)
             .map(|()| "Snippet restored".to_string())
             .map_err(|error| format!("Could not restore the snippet: {error}")),
-        UndoAction::RestoreNotification {
-            app_name,
-            summary,
-            body,
-        } => {
-            crate::services::notifications::push_notification_from(
-                &app_name, &summary, &body, 0, None,
-            );
-            Ok("Notification restored".to_string())
+        UndoAction::RestoreNotifications { token, .. } => {
+            match crate::services::notifications::restore_dismissed(token) {
+                0 => Err("Could not restore the notification: it is already gone".to_string()),
+                1 => Ok("Notification restored".to_string()),
+                count => Ok(format!("{count} notifications restored")),
+            }
         }
     }
 }

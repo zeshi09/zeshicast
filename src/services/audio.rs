@@ -346,7 +346,7 @@ fn parse_wpctl_status_default_name(output: &str, section: &str) -> Option<String
 }
 
 fn parse_wpctl_streams(output: &str) -> Vec<AudioStreamSnapshot> {
-    let mut streams = Vec::new();
+    let mut streams: Vec<(usize, AudioStreamSnapshot)> = Vec::new();
     let mut in_streams = false;
 
     for line in wpctl_audio_lines(output) {
@@ -361,16 +361,28 @@ fn parse_wpctl_streams(output: &str) -> Vec<AudioStreamSnapshot> {
         }
 
         if let Some((id, name, volume_percent, muted)) = parse_wpctl_node_line(trimmed) {
-            streams.push(AudioStreamSnapshot {
-                id,
-                name,
-                volume_percent,
-                muted,
-            });
+            // The column of the dot after the id: ids are right-aligned, so
+            // it gives the depth whatever their width.
+            let depth = line.chars().take_while(|c| *c != '.').count();
+            streams.push((
+                depth,
+                AudioStreamSnapshot {
+                    id,
+                    name,
+                    volume_percent,
+                    muted,
+                },
+            ));
         }
     }
 
+    // Each stream is followed by its port links, one level deeper.
+    let top = streams.iter().map(|(depth, _)| *depth).min();
     streams
+        .into_iter()
+        .filter(|(depth, _)| Some(*depth) == top)
+        .map(|(_, stream)| stream)
+        .collect()
 }
 
 fn parse_wpctl_node_line(line: &str) -> Option<(Option<u32>, String, Option<u8>, bool)> {
@@ -674,6 +686,40 @@ Audio
                     volume_percent: Some(80),
                     muted: true,
                 },
+            ]
+        );
+    }
+
+    /// Real `wpctl status` layout, with neutral names: every stream is
+    /// followed by its port links, and ids of two and three digits align.
+    #[test]
+    fn port_links_are_not_streams() {
+        let output = concat!(
+            "Audio\n",
+            " ├─ Sinks:\n",
+            " │  *   60. Speakers                            [vol: 0.60]\n",
+            " │  \n",
+            " └─ Streams:\n",
+            "        94. Player                                                      \n",
+            "            111. output_FR       > Speakers:playback_AUX1\t[active]\n",
+            "            115. output_FL       > Speakers:playback_AUX0\t[active]\n",
+            "       102. ALSA plug-in [game]                                         \n",
+            "             97. output_FL       > Speakers:playback_AUX0\t[active]\n",
+            "            103. input_MONO      < Microphone:capture_AUX0\t[init]\n",
+            "\n",
+            "Video\n",
+        );
+
+        let streams: Vec<_> = parse_wpctl_streams(output)
+            .into_iter()
+            .map(|stream| (stream.id, stream.name))
+            .collect();
+
+        assert_eq!(
+            streams,
+            [
+                (Some(94), "Player".to_string()),
+                (Some(102), "ALSA plug-in [game]".to_string())
             ]
         );
     }
