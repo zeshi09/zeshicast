@@ -85,7 +85,12 @@ pub(crate) fn handle_key(
                     &entry_text,
                     enter_gate.waiting_for_entry(),
                 ) {
-                    crate::ui::search_flow::EnterDecision::Run => run_selected(ctx),
+                    crate::ui::search_flow::EnterDecision::Run => {
+                        // An earlier Enter may still wait for the complete
+                        // list; this one runs instead of it, not as well.
+                        enter_gate.cancel();
+                        run_selected(ctx);
+                    }
                     crate::ui::search_flow::EnterDecision::Defer => {
                         enter_gate.defer();
                     }

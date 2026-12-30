@@ -15,6 +15,10 @@ pub(crate) fn enter_gate(ctx: &LauncherContext) -> Rc<EnterGate> {
         let entry = ctx.entry.clone();
         let counter = ctx.result_counter.clone();
         Rc::new(move || {
+            // The quick rows for this text are on screen: good enough (P3-1).
+            if results.borrow().query() == entry.text().as_str() {
+                return;
+            }
             render_results_blocking(
                 &launcher.borrow(),
                 &results,
@@ -90,16 +94,15 @@ fn wire_entry(ctx: &LauncherContext) {
         // Q2.1: keystroke → rendered results, debounce included, for the
         // query that is actually shown (stale ones are never delivered).
         let typed_at = std::time::Instant::now();
-        search_flow.request_off_thread(
+        search_flow.request_root_search(
             query,
             // The snapshot is taken on the main thread (cheap clones)...
             move || snapshot_source.borrow().search_data(),
-            // ...the search runs on a worker thread (providers fork processes)...
-            |data: &crate::search::snapshot::SearchData, query| data.search(query),
-            // ...and the result is rendered back on the main thread.
+            // ...the search runs on a worker thread (providers fork processes)
+            // and the result is rendered back on the main thread.
             // R2.1: if Enter was pressed on the stale list and these are its
             // rows, `deliver_results` runs it once they are on screen.
-            move |actions| {
+            move |actions, phase| {
                 deliver_results(
                     &launcher,
                     &results,
@@ -107,6 +110,7 @@ fn wire_entry(ctx: &LauncherContext) {
                     &displayed_query,
                     Some(&result_counter),
                     actions,
+                    phase,
                 );
                 crate::trace::sample("keystroke to results", typed_at.elapsed());
             },

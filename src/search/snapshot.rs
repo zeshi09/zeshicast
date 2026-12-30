@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::action::{Action, ActionKind, LauncherCommand, ShellCommand};
 use crate::config::normalize_alias;
@@ -79,19 +80,81 @@ impl SearchData {
     }
 
     pub fn search(&self, query: &str) -> Vec<Action> {
-        let results = self.search_as_typed(query);
-        let Some(qwerty) = layout::qwerty_from_jcuken(query.trim()) else {
-            return results;
-        };
+        self.search_in_phases(query, Duration::MAX, |_| {})
+    }
 
+    /// Searches everything and returns the complete list. If the providers
+    /// that ask other programs take longer than `patience`, `quick` first gets
+    /// the rows of the others, so one slow extension does not hold back the
+    /// whole list (P3-1). It is not called with an empty list: "No results"
+    /// is not known yet.
+    pub(crate) fn search_in_phases(
+        &self,
+        query: &str,
+        patience: Duration,
+        quick: impl FnOnce(Vec<Action>),
+    ) -> Vec<Action> {
         // Q1.1: a Cyrillic query may have been typed with the wrong layout
         // active (`ашкуащч` → `firefox`). "Nothing found as typed" is not a
         // usable signal: long Russian clipboard texts almost always contain
         // a weak subsequence match. So both readings compete; the remapped
         // one pays a penalty and wins only with a clearly better match.
-        let mut merged = results;
+        let qwerty = layout::qwerty_from_jcuken(query.trim());
+        let readings: Vec<&str> = std::iter::once(query.trim())
+            .chain(qwerty.as_deref())
+            .collect();
+
+        std::thread::scope(|scope| {
+            let (done, answers) = std::sync::mpsc::channel();
+            let asked = readings.clone();
+            // Started first: the others are searched while it waits.
+            scope.spawn(move || {
+                let rows: Vec<Vec<Action>> = asked
+                    .iter()
+                    .map(|reading| self.slow_rows(reading))
+                    .collect();
+                let _ = done.send(rows);
+            });
+            let rows: Vec<Vec<Action>> = readings
+                .iter()
+                .map(|reading| self.quick_rows(reading))
+                .collect();
+
+            let slow = if patience == Duration::MAX {
+                answers.recv().ok()
+            } else {
+                answers.recv_timeout(patience).ok().or_else(|| {
+                    let list = self.merge_readings(&readings, rows.clone());
+                    if !list.is_empty() {
+                        quick(list);
+                    }
+                    answers.recv().ok()
+                })
+            };
+            let mut rows = rows;
+            // Nothing arrives if a provider panicked: the rest still counts.
+            for (rows, slow) in rows.iter_mut().zip(slow.unwrap_or_default()) {
+                rows.extend(slow);
+            }
+            self.merge_readings(&readings, rows)
+        })
+    }
+
+    /// The final list from the rows of every reading of the query, the one as
+    /// typed first.
+    fn merge_readings(&self, readings: &[&str], rows: Vec<Vec<Action>>) -> Vec<Action> {
+        let mut ranked = readings.iter().zip(rows).map(|(reading, mut rows)| {
+            if asks_everything(reading) {
+                self.add_alias_targets(&mut rows, reading);
+            }
+            self.rank(rows, reading)
+        });
+        let mut merged = ranked.next().unwrap_or_default();
+        let Some(remapped) = ranked.next() else {
+            return merged;
+        };
         let mut seen: HashSet<String> = merged.iter().map(Action::identity).collect();
-        for mut action in self.search_as_typed(&qwerty) {
+        for mut action in remapped {
             if seen.insert(action.identity()) {
                 action.score -= WRONG_LAYOUT_PENALTY;
                 merged.push(action);
@@ -107,16 +170,55 @@ impl SearchData {
         merged
     }
 
-    fn search_as_typed(&self, query: &str) -> Vec<Action> {
+    /// Rows of the providers that ask another program or service and may wait
+    /// for it, all asked at once.
+    fn slow_rows(&self, trimmed: &str) -> Vec<Action> {
+        if !asks_everything(trimmed) {
+            return Vec::new();
+        }
+        let bluetooth = self.preference_enabled("bluetooth_enabled", true);
+        let search = |provider: &dyn SearchProvider| {
+            let placeholders = PlaceholderContext::new(trimmed, self.clipboard_history.first())
+                .with_preferences(&self.preferences);
+            provider.search(&SearchContext {
+                query: trimmed,
+                placeholders: &placeholders,
+            })
+        };
+        std::thread::scope(|scope| {
+            let asked = [
+                scope.spawn(|| {
+                    if bluetooth {
+                        search(&BluetoothProvider)
+                    } else {
+                        Vec::new()
+                    }
+                }),
+                scope.spawn(|| search(&WindowsProvider)),
+                scope.spawn(|| search(&BrowserTabsProvider)),
+                scope.spawn(|| {
+                    search(&ExtensionsProvider {
+                        manifests: &self.extensions,
+                    })
+                }),
+            ];
+            asked
+                .into_iter()
+                .flat_map(|provider| provider.join().unwrap_or_default())
+                .collect()
+        })
+    }
+
+    /// Rows of everything that answers from memory or the local system.
+    fn quick_rows(&self, trimmed: &str) -> Vec<Action> {
         let mut actions = Vec::new();
-        let trimmed = query.trim();
         let lower = trimmed.to_lowercase();
         let context = PlaceholderContext::new(trimmed, self.clipboard_history.first())
             .with_preferences(&self.preferences);
 
         if trimmed.is_empty() {
             actions.extend(self.default_actions(&context));
-            return self.rank(actions, trimmed);
+            return actions;
         }
 
         // Q0.3: `file `/`find ` asks for files only. Without this the
@@ -127,12 +229,11 @@ impl SearchData {
                 query: trimmed,
                 placeholders: &context,
             };
-            let files = FilesProvider {
+            return FilesProvider {
                 files: &self.files,
                 in_root: true,
             }
             .search(&search_context);
-            return self.rank(files, trimmed);
         }
 
         actions.extend(self.launcher_actions(trimmed));
@@ -189,9 +290,6 @@ impl SearchData {
         }
         providers.push(Box::new(PowerProfilesProvider));
         providers.push(Box::new(UnitsProvider));
-        if self.preference_enabled("bluetooth_enabled", true) {
-            providers.push(Box::new(BluetoothProvider));
-        }
         if self.preference_enabled("media_enabled", true) {
             providers.push(Box::new(MediaProvider));
         }
@@ -202,7 +300,6 @@ impl SearchData {
         providers.push(Box::new(NiriProvider));
         providers.push(Box::new(HyprlandProvider));
         providers.push(Box::new(SwayProvider));
-        providers.push(Box::new(WindowsProvider));
 
         if self.preference_enabled("ai_enabled", true) {
             providers.push(Box::new(WebProvider));
@@ -225,16 +322,10 @@ impl SearchData {
             }));
         }
         providers.push(Box::new(ProcessesProvider));
-        providers.push(Box::new(BrowserTabsProvider));
-        providers.push(Box::new(ExtensionsProvider {
-            manifests: &self.extensions,
-        }));
 
         for provider in providers {
             actions.extend(provider.search(&search_context));
         }
-
-        self.add_alias_targets(&mut actions, trimmed);
 
         if lower.starts_with("shell ") {
             let command = strip_prefix_ignore_case(trimmed, "shell ")
@@ -255,7 +346,7 @@ impl SearchData {
             }
         }
 
-        self.rank(actions, trimmed)
+        actions
     }
 
     /// The row of one command or script as if picked with an empty query, so
@@ -646,6 +737,12 @@ impl SearchData {
     }
 }
 
+/// Whether `query` is searched everywhere: an empty one has its own list and
+/// `file …` asks for files only (Q0.3).
+fn asks_everything(query: &str) -> bool {
+    !query.is_empty() && !files::is_file_query(query)
+}
+
 /// The row of `script`. Scripts answer no empty query, so it is asked for by
 /// its own title; nothing in the row but the score depends on the query.
 fn script_row(script: &ScriptEntry) -> Option<Action> {
@@ -812,6 +909,85 @@ mod tests {
             !titles(&data, "file invoice").is_empty(),
             "file … still works"
         );
+    }
+
+    /// Two extensions that each answer `invoice` after a third of a second.
+    fn with_slow_extensions(data: &mut SearchData, dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let manifests = ["one", "two"].map(|name| {
+            let binary = dir.join(name);
+            std::fs::write(
+                &binary,
+                "#!/bin/sh\nread line\nsleep 0.3\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\
+                 \"result\":[{\"id\":\"x\",\"title\":\"Slow row\"}]}'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ExtensionManifest {
+                origin: crate::extensions::ExtensionOrigin {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                    version: "1".to_string(),
+                    capabilities: vec!["shell".to_string()],
+                },
+                commands: Vec::new(),
+                scripts: Vec::new(),
+                binaries: vec![binary.clone()],
+                binaries_blocked: None,
+                declared_binaries: vec![binary],
+            }
+        });
+        data.extensions = Arc::new(manifests.to_vec());
+    }
+
+    #[test]
+    fn a_slow_extension_does_not_hold_back_the_other_rows() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/tmp-slow-extensions-{}", std::process::id()));
+        let mut data = data_matching_everywhere();
+        with_slow_extensions(&mut data, &dir);
+        let is_slow = |action: &Action| action.title == "Slow row";
+
+        let quick = std::cell::RefCell::new(None);
+        let complete = data.search_in_phases("invoice", Duration::from_millis(30), |list| {
+            *quick.borrow_mut() = Some(list);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let quick = quick.into_inner().expect("the quick list came first");
+        assert!(quick.iter().any(|action| action.category == "App"));
+        assert!(!quick.iter().any(is_slow));
+        assert_eq!(
+            complete.iter().filter(|action| is_slow(action)).count(),
+            2,
+            "both extensions answered within their time limit"
+        );
+        assert!(complete.iter().any(|action| action.category == "App"));
+    }
+
+    #[test]
+    fn a_quick_search_delivers_one_list() {
+        let data = data_matching_everywhere();
+        for query in ["", "file invoice"] {
+            let list = data.search_in_phases(query, Duration::from_secs(5), |_| {
+                panic!("{query:?} has no slow providers to wait for")
+            });
+            assert!(!list.is_empty(), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_found_yet_is_not_reported_as_no_results() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/tmp-slow-only-{}", std::process::id()));
+        let mut data = data_matching_everywhere();
+        with_slow_extensions(&mut data, &dir);
+        let list = data.search_in_phases("qqzzxxqq", Duration::from_millis(1), |list| {
+            assert!(!list.is_empty(), "an empty quick list is not shown");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(list.iter().any(|action| action.title == "Slow row"));
     }
 }
 

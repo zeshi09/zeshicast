@@ -13,6 +13,9 @@ const SEARCH_CACHE_TTL: Duration = Duration::from_secs(30);
 const SEARCH_CACHE_CAP: usize = 64;
 /// An extension gets this long to answer `search` before we give up on it.
 const SEARCH_TIMEOUT_MS: u64 = 400;
+/// After running into the timeout an extension is left alone this long, so a
+/// hanging one is not started again on every keystroke (P3-1).
+const HANG_BACKOFF: Duration = Duration::from_secs(2);
 /// The best rank an extension can claim for its own row: an exact match's.
 /// Above it sit exact matches of apps (600) and windows, so an extension
 /// cannot put itself first for every query.
@@ -22,6 +25,8 @@ type SearchKey = (PathBuf, String);
 
 struct SearchCache {
     entries: Vec<(SearchKey, Instant, Vec<ExtensionSearchResultItem>)>,
+    /// The extensions that did not answer in time, and when.
+    hung: Vec<(PathBuf, Instant)>,
 }
 
 fn search_cache() -> &'static Mutex<SearchCache> {
@@ -29,6 +34,7 @@ fn search_cache() -> &'static Mutex<SearchCache> {
     CACHE.get_or_init(|| {
         Mutex::new(SearchCache {
             entries: Vec::new(),
+            hung: Vec::new(),
         })
     })
 }
@@ -74,6 +80,23 @@ fn store_search(
     }
 }
 
+fn is_backed_off(binary_path: &Path, now: Instant) -> bool {
+    search_cache().lock().is_ok_and(|cache| {
+        cache.hung.iter().any(|(path, at)| {
+            path == binary_path && now.saturating_duration_since(*at) < HANG_BACKOFF
+        })
+    })
+}
+
+fn back_off(binary_path: &Path, now: Instant) {
+    if let Ok(mut cache) = search_cache().lock() {
+        cache.hung.retain(|(path, at)| {
+            path != binary_path && now.saturating_duration_since(*at) < HANG_BACKOFF
+        });
+        cache.hung.push((binary_path.to_path_buf(), now));
+    }
+}
+
 /// Ask an extension to search, reusing a recent identical answer (P1.5b).
 ///
 /// `call_json_rpc` spawns the extension binary per call, and the palette asks
@@ -81,18 +104,27 @@ fn store_search(
 /// after 80 ms, one short query could spawn the same process dozens of times to
 /// get the same answer. Failures are deliberately *not* cached -- the next
 /// keystroke may well succeed, and caching an error would hide it for the whole
-/// TTL.
+/// TTL. Only a hanging extension gets a short pause ([`HANG_BACKOFF`]).
 fn cached_extension_search(binary_path: &Path, query: &str) -> Vec<ExtensionSearchResultItem> {
     if let Some(items) = cached_search(binary_path, query) {
         return items;
     }
+    if is_backed_off(binary_path, Instant::now()) {
+        return Vec::new();
+    }
 
+    let asked_at = Instant::now();
     match search(binary_path, query, SEARCH_TIMEOUT_MS) {
         Ok(items) => {
             store_search(binary_path, query, &items, Instant::now());
             items
         }
-        Err(_) => Vec::new(),
+        Err(_) => {
+            if asked_at.elapsed() >= Duration::from_millis(SEARCH_TIMEOUT_MS) {
+                back_off(binary_path, Instant::now());
+            }
+            Vec::new()
+        }
     }
 }
 
@@ -251,6 +283,17 @@ mod tests {
             None,
             "and it is dropped, not merely ignored"
         );
+    }
+
+    #[test]
+    fn a_hanging_extension_is_left_alone_for_a_moment() {
+        let path = Path::new("/nonexistent/hangs");
+        let now = crate::clock::origin();
+        assert!(!is_backed_off(path, now));
+        back_off(path, now);
+        assert!(is_backed_off(path, now + Duration::from_millis(500)));
+        assert!(!is_backed_off(Path::new("/nonexistent/answers"), now));
+        assert!(!is_backed_off(path, now + HANG_BACKOFF));
     }
 
     #[test]

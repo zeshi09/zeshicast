@@ -98,6 +98,19 @@ pub(crate) fn shared() -> SearchFlow {
     SHARED.with(SearchFlow::clone)
 }
 
+/// How long the slow providers may hold back the list before the rows of the
+/// others are shown on their own (P3-1). Usually everything answers sooner and
+/// the list is rendered once.
+const QUICK_LIST_PATIENCE: Duration = Duration::from_millis(30);
+
+/// Which list a search delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Slow providers are still to answer; the same query is delivered again.
+    Quick,
+    Complete,
+}
+
 /// Schedules `callback` after `delay` and returns its cancel handle.
 ///
 /// The real implementation is `glib::timeout_add_local_once`; tests substitute a
@@ -228,17 +241,18 @@ impl SearchFlow {
     /// elapses, `search` runs off it, and `deliver` runs back on the main thread
     /// -- only if no newer query was started in the meantime. Providers fork
     /// processes, so this is what keeps typing responsive while a search runs.
+    /// `search` returns the complete list and may hand out a quick one before.
     pub(crate) fn request_off_thread<Data, Snapshot, Search, Deliver>(
         &self,
         query: String,
         snapshot: Snapshot,
         search: Search,
-        deliver: Deliver,
+        mut deliver: Deliver,
     ) where
         Data: Send + 'static,
         Snapshot: FnOnce() -> Data + 'static,
-        Search: FnOnce(&Data, &str) -> Vec<Action> + Send + 'static,
-        Deliver: FnOnce(Vec<Action>) + 'static,
+        Search: FnOnce(&Data, &str, &dyn Fn(Vec<Action>)) -> Vec<Action> + Send + 'static,
+        Deliver: FnMut(Vec<Action>, Phase) + 'static,
     {
         let now = std::time::Instant::now();
         let gap = self
@@ -255,18 +269,39 @@ impl SearchFlow {
                 return;
             }
             let data = snapshot();
-            // R4.1: the worker pushes its result back to the main loop instead
-            // of a timer polling a channel; the generation token in spawn_on
-            // drops a result that is stale by the time it arrives (M-1). A
-            // panicking provider delivers nothing and leaves the previous
-            // results on screen.
-            crate::ui::worker::spawn_on(
+            // R4.1: the worker pushes its lists back to the main loop instead
+            // of a timer polling a channel; the generation token drops a list
+            // that is stale by the time it arrives (M-1). A panicking search
+            // delivers nothing more and leaves the previous rows on screen.
+            crate::ui::worker::spawn_streaming(
                 &glib::MainContext::default(),
-                Some((generation.clone(), token)),
-                move || search(&data, &query),
-                deliver,
+                (generation.clone(), token),
+                move |pusher| {
+                    let list = search(&data, &query, &|list| {
+                        pusher.send((list, Phase::Quick));
+                    });
+                    pusher.send((list, Phase::Complete));
+                },
+                move |(list, phase)| deliver(list, phase),
             );
         });
+    }
+
+    /// [`Self::request_off_thread`] for the root list.
+    pub(crate) fn request_root_search(
+        &self,
+        query: String,
+        snapshot: impl FnOnce() -> crate::search::snapshot::SearchData + 'static,
+        deliver: impl FnMut(Vec<Action>, Phase) + 'static,
+    ) {
+        self.request_off_thread(
+            query,
+            snapshot,
+            |data: &crate::search::snapshot::SearchData, query, quick| {
+                data.search_in_phases(query, QUICK_LIST_PATIENCE, quick)
+            },
+            deliver,
+        );
     }
 }
 
@@ -287,6 +322,36 @@ mod tests {
             debounce_delay(Some(Duration::from_millis(20))),
             SEARCH_DEBOUNCE
         );
+    }
+
+    #[test]
+    fn a_newer_query_stops_the_stream_of_an_older_one() {
+        let ctx = glib::MainContext::new();
+        let generation = crate::ui::worker::Generation::default();
+        let token = generation.begin();
+        let seen: Rc<RefCell<Vec<Phase>>> = Rc::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (seen_c, newer) = (Rc::clone(&seen), generation.clone());
+        crate::ui::worker::spawn_streaming(
+            &ctx,
+            (generation.clone(), token),
+            move |pusher| {
+                pusher.send(Phase::Quick);
+                let _ = wait.recv();
+                pusher.send(Phase::Complete);
+            },
+            move |phase| {
+                seen_c.borrow_mut().push(phase);
+                // The next keystroke arrives while slow providers still work.
+                newer.begin();
+                let _ = go.send(());
+            },
+        );
+        // The closure above is dropped when the stream has ended.
+        while Rc::strong_count(&seen) > 1 {
+            ctx.iteration(true);
+        }
+        assert_eq!(*seen.borrow(), vec![Phase::Quick]);
     }
 
     /// Callbacks queued by the fake timer; cancelling empties a slot.

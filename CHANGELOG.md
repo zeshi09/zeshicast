@@ -19,6 +19,10 @@ the section under a version heading and tags it `vX.Y.Z`.
   placeholder quoting stops protecting you.
 - The database schema is 11: an older zeshicast refuses to open the database
   after this version has run.
+- The results list no longer waits for a slow extension, compositor or
+  Bluetooth service: the other rows are shown after about 30 ms and theirs are
+  added when they arrive. Extensions are asked at the same time, and one that
+  hangs is skipped for 2 seconds.
 
 ### Fixed
 

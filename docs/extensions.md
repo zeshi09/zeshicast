@@ -166,7 +166,7 @@ binary can refuse a host it does not know (the template does).
 
 | Limit | Value |
 | --- | --- |
-| `search` answer | 400 ms, otherwise the extension gives no results for that query |
+| `search` answer | 400 ms, otherwise the extension gives no results for that query and is not asked again for 2 s |
 | `execute` answer | 5 s |
 | Reply size | 1 MiB, one line |
 | After answering | 0.5 s to exit, then killed |

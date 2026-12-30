@@ -2,6 +2,7 @@
 //! built from (P5.2, `ACTION_ROW_TAG`).
 
 use super::*;
+use crate::ui::search_flow::Phase;
 
 /// The rows on screen and the query they were built for (R2.1, T#3).
 ///
@@ -265,11 +266,15 @@ pub(crate) fn refresh_results(
     let list = list.clone();
     let counter = counter.cloned();
     let displayed_query = query.to_string();
-    crate::ui::search_flow::shared().request_off_thread(
+    crate::ui::search_flow::shared().request_root_search(
         query.to_string(),
         move || snapshot_source.borrow().search_data(),
-        |data: &crate::search::snapshot::SearchData, query| data.search(query),
-        move |actions| {
+        move |actions, phase| {
+            // The complete rows of this query are on screen already: swapping
+            // in the quick ones would only drop the highlighted row for a blink.
+            if phase == Phase::Quick && results.borrow().query() == displayed_query {
+                return;
+            }
             deliver_results(
                 &launcher,
                 &results,
@@ -277,6 +282,7 @@ pub(crate) fn refresh_results(
                 &displayed_query,
                 counter.as_ref(),
                 actions,
+                phase,
             );
         },
     );
@@ -287,6 +293,9 @@ pub(crate) fn refresh_results(
 /// rows it was pressed for. A refresh shares the keystroke's generation and can
 /// supersede it, so it has to complete the Enter as well; otherwise Enter
 /// waited the full timeout and fell back to a blocking search.
+///
+/// An Enter pressed before any row was on screen means "the best match", which
+/// only the complete list knows, so the quick one leaves it waiting (P3-1).
 pub(crate) fn deliver_results(
     launcher: &Rc<RefCell<Zeshicast>>,
     results: &Rc<RefCell<Results>>,
@@ -294,8 +303,12 @@ pub(crate) fn deliver_results(
     query: &str,
     counter: Option<&Label>,
     actions: Vec<Action>,
+    phase: Phase,
 ) {
     render_results(&launcher.borrow(), results, list, query, counter, actions);
+    if phase == Phase::Quick {
+        return;
+    }
     // Upgraded into a local so no borrow of `results` is held while the
     // selected row runs (it may refresh the list again).
     let gate = results.borrow().enter_gate();

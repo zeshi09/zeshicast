@@ -248,6 +248,34 @@ where
     cancel
 }
 
+/// Runs `work` on a worker thread; every value it sends reaches `on_ui` on
+/// `ctx`, in order, as long as `generation` has not moved on.
+pub(crate) fn spawn_streaming<T, W, F>(
+    ctx: &glib::MainContext,
+    (generation, number): (Generation, u64),
+    work: W,
+    mut on_ui: F,
+) where
+    T: Send + 'static,
+    W: FnOnce(&Pusher<T>) + Send + 'static,
+    F: FnMut(T) + 'static,
+{
+    let (pusher, _job) = push_events_on(ctx, move |value| {
+        if generation.is_current(number) {
+            on_ui(value);
+        }
+    });
+    let spawned = std::thread::Builder::new()
+        .name("zeshicast-worker".to_string())
+        .spawn(move || {
+            // A panic ends the stream; what was sent before it still counts.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&pusher))).is_ok()
+        });
+    if let Err(error) = spawned {
+        log::warn!("could not start a worker thread: {error}");
+    }
+}
+
 /// Creates a push channel: values sent from any thread are handed to `on_ui`
 /// on the main context, in order. The stream ends when the last `Pusher` is
 /// dropped or the job is cancelled.

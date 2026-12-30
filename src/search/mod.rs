@@ -512,6 +512,7 @@ pub(crate) struct ExtensionsProvider<'a> {
 impl SearchProvider for ExtensionsProvider<'_> {
     fn search(&self, context: &SearchContext<'_>) -> Vec<Action> {
         let mut actions = Vec::new();
+        let mut asked = Vec::new();
         for manifest in self.manifests {
             if let Some(reason) = &manifest.binaries_blocked {
                 actions.extend(
@@ -522,18 +523,28 @@ impl SearchProvider for ExtensionsProvider<'_> {
             }
             let capabilities = commands::parse_capabilities(&manifest.origin.capabilities);
             for binary in &manifest.binaries {
-                actions.extend(
-                    extensions::search_extension(
-                        binary,
-                        &manifest.origin.name,
-                        context.query,
-                        &capabilities,
-                    )
-                    .into_iter()
-                    .map(|action| action.with_origin(manifest.origin.id.clone())),
-                );
+                asked.push((manifest, binary, capabilities.clone()));
             }
         }
+        // All at once: the list waits for the slowest one, not for their sum.
+        let query = context.query;
+        std::thread::scope(|scope| {
+            let answers: Vec<_> = asked
+                .into_iter()
+                .map(|(manifest, binary, capabilities)| {
+                    scope.spawn(move || {
+                        let name = &manifest.origin.name;
+                        extensions::search_extension(binary, name, query, &capabilities)
+                            .into_iter()
+                            .map(|action| action.with_origin(manifest.origin.id.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for answer in answers {
+                actions.extend(answer.join().unwrap_or_default());
+            }
+        });
         actions
     }
 }
