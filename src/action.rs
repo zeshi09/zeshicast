@@ -1493,7 +1493,7 @@ fn run_verified_request(request: ExecutionRequest, origin: Option<String>) -> Ou
                     crate::services::notifications::toggle_dnd();
                 }
                 crate::services::notifications::NotificationAction::ClearAll => {
-                    crate::services::notifications::clear_notifications();
+                    crate::services::notifications::clear_by_command();
                 }
             }
             Outcome::Ok("Done".to_string())

@@ -786,7 +786,29 @@ fn clear_saved() {
     }
 }
 
-/// Clear at once, with no undo (the "Clear all notifications" command).
+type UndoOffer = std::sync::Arc<dyn Fn(Dismissal) + Send + Sync>;
+
+static UNDO_OFFER: Mutex<Option<UndoOffer>> = Mutex::new(None);
+
+/// The palette registers how it offers to undo a clearing it did not start.
+pub fn set_undo_offer(offer: impl Fn(Dismissal) + Send + Sync + 'static) {
+    *UNDO_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(offer));
+}
+
+/// The "Clear all notifications" command: with an undo where there is a
+/// palette to offer it, at once otherwise.
+pub fn clear_by_command() {
+    let offer = UNDO_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let Some(offer) = offer else {
+        clear_notifications();
+        return;
+    };
+    if let Some(dismissal) = clear_for_undo() {
+        offer(dismissal);
+    }
+}
+
+/// Clear at once, with no undo.
 pub fn clear_notifications() {
     commit_pending();
     let mut closed: Vec<u32> = {
@@ -1561,6 +1583,26 @@ mod tests {
         push_notification("App", "new", "", 0);
         assert_eq!(restore_dismissed(dismissal.token), MAX_HISTORY - 1);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_command_offers_an_undo_when_there_is_a_palette() {
+        let _guard = isolated();
+        let seen = record_closes();
+        push_notification("App", "one", "", 0);
+        let offered: std::sync::Arc<Mutex<Vec<u64>>> = Default::default();
+        let sink = offered.clone();
+        set_undo_offer(move |dismissal| sink.lock().unwrap().push(dismissal.token));
+        clear_by_command();
+        clear_by_command();
+        *UNDO_OFFER.lock().unwrap() = None;
+        let tokens = offered.lock().unwrap().clone();
+        assert_eq!(tokens.len(), 1, "an empty history has nothing to undo");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(restore_dismissed(tokens[0]), 1);
+
+        clear_by_command();
+        assert_eq!(seen.lock().unwrap().len(), 1, "no palette: closed at once");
     }
 
     #[test]

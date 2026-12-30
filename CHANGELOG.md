@@ -42,6 +42,22 @@ the section under a version heading and tags it `vX.Y.Z`.
   your change on top of the file on disk.
 - `preferences.toml` repaired by hand can be written again without restarting
   the daemon, and `--import` says that the daemon needs a restart.
+- Error toasts wrap to up to three lines, stay at least 5 seconds and wait
+  while the pointer is on them.
+- "Hotkey binding copied" no longer appears when the copy failed.
+- A notification's actions now work from the history: apps are told it was
+  closed only when it leaves the history, not when its popup does.
+- "Clear all" and dismissing a notification can be undone with Ctrl+Z for 5
+  seconds.
+- The Audio view no longer lists port links as streams.
+- Installed and removed applications are picked up when the palette is opened,
+  without restarting the daemon.
+- Files under a symlinked `~/Downloads`, `~/Documents` or home folder no longer
+  disappear from search after a restart, and new files there are noticed.
+- Pinning no longer pushes a weak match above an exact or prefix match: with a
+  query, a pin only decides between results that match equally well.
+- Applications are found by their generic name, keywords and names in the
+  daemon's locale ("browser", "text editor").
 - Running the test suite with the GUI features no longer resizes the focused
   window or pauses the music of whoever runs it.
 

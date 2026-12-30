@@ -23,6 +23,13 @@ pub(crate) fn wire(ctx: &LauncherContext) {
             });
     }
 
+    // The search command clears the same history, so it gets the same undo.
+    crate::services::notifications::set_undo_offer(|dismissal| {
+        gtk::glib::MainContext::default().invoke(move || {
+            crate::ui::undo::offer_notification_restore(dismissal, true);
+        });
+    });
+
     {
         let notifications_view = notifications_view.clone();
         notifications_view
