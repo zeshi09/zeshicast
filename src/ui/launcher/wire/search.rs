@@ -15,7 +15,8 @@ pub(crate) fn enter_gate(ctx: &LauncherContext) -> Rc<EnterGate> {
         let entry = ctx.entry.clone();
         let counter = ctx.result_counter.clone();
         Rc::new(move || {
-            // The quick rows for this text are on screen: good enough (P3-1).
+            // The quick rows for this text are on screen: after this long
+            // their best match has to do (P3-1).
             if results.borrow().query() == entry.text().as_str() {
                 return;
             }

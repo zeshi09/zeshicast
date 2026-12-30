@@ -60,6 +60,8 @@ struct StoredNotification {
     /// The client's `(key, label)` actions; the session-only part of the
     /// entry (not persisted: a restored row has no client to call back).
     actions: Vec<(String, String)>,
+    /// The client keeps it after an action was invoked (`resident` hint).
+    resident: bool,
     /// Arrived in private mode: its body is never written to disk, not even
     /// when an undo saves the entry again.
     private: bool,
@@ -165,6 +167,7 @@ pub fn enable_persistence(config_dir: &std::path::Path, keep_bodies: bool) {
             sender: None,
             critical: row.critical,
             actions: Vec::new(),
+            resident: false,
             private: false,
         });
         for entry in restored {
@@ -322,6 +325,8 @@ pub struct NotificationRequest {
     pub critical: bool,
     /// `hints["transient"] == true`: shown once, never written to history.
     pub transient: bool,
+    /// `hints["resident"] == true`: an invoked action does not close it.
+    pub resident: bool,
     /// `expire_timeout` from the call: 0 = never expires on its own.
     pub expire_timeout: i32,
     /// The wire `actions` array: alternating key, label.
@@ -376,10 +381,10 @@ pub fn set_action_hook(hook: impl Fn(u32, &str, Option<&str>) + Send + Sync + 's
 
 /// Invoke the notification's `default` action: emit `ActionInvoked(id,
 /// "default")` to its client. Returns false when there is no such action (or
-/// no server to tell). The notification is not dismissed here: the client
-/// closes it itself if it wants to.
+/// no server to tell). As the spec has it, that ends the notification unless
+/// it is `resident`, so the action cannot be invoked twice.
 pub fn invoke_default_action(id: u32) -> bool {
-    let sender = {
+    let (sender, resident) = {
         let state = lock_state();
         let Some(entry) = state.entries.iter().find(|entry| entry.id == id) else {
             return false;
@@ -387,7 +392,7 @@ pub fn invoke_default_action(id: u32) -> bool {
         if !has_default_action(&entry.actions) {
             return false;
         }
-        entry.sender.clone()
+        (entry.sender.clone(), entry.resident)
     };
     let hook = ACTION_HOOK
         .lock()
@@ -396,6 +401,9 @@ pub fn invoke_default_action(id: u32) -> bool {
     match hook {
         Some(hook) => {
             hook(id, DEFAULT_ACTION_KEY, sender.as_deref());
+            if !resident {
+                close_notification_reason(id, None, CloseReason::Dismissed);
+            }
             true
         }
         None => false,
@@ -486,6 +494,7 @@ pub fn push_request_from(mut request: NotificationRequest, sender: Option<&str>)
             sender: sender.map(str::to_string),
             critical: request.critical,
             actions: parse_actions(&request.actions),
+            resident: request.resident,
             private,
         },
     );
@@ -1189,6 +1198,7 @@ mod tests {
             replaces_id: 0,
             critical: false,
             transient: true,
+            resident: false,
             expire_timeout: 0,
             actions: Vec::new(),
         };
@@ -1227,6 +1237,7 @@ mod tests {
             replaces_id: 0,
             critical: true,
             transient: false,
+            resident: false,
             expire_timeout: 0,
             actions: Vec::new(),
         };
@@ -1320,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_action_is_detected_and_invoked_without_dismissing() {
+    fn the_default_action_is_detected_and_invoked() {
         let _guard = isolated();
         mark_server_active();
         let with = push_request_from(
@@ -1346,8 +1357,10 @@ mod tests {
             *calls.lock().unwrap(),
             vec![(with, "default".to_string(), Some(":1.5".to_string()))]
         );
-        // Still in the history: the client decides whether to close it.
-        assert_eq!(notification_snapshot().history.len(), 2);
+        // The invoked one is over, the other one stays.
+        let history = notification_snapshot().history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, Some(without));
     }
 
     /// Records what `NotificationClosed` would have said. The hook is global,
@@ -1465,10 +1478,23 @@ mod tests {
         set_action_hook(move |id, _, _| sink.lock().unwrap().push(id));
         assert!(invoke_default_action(id));
         assert_eq!(*calls.lock().unwrap(), [id]);
-
-        close_notification(id);
+        assert!(!invoke_default_action(id), "it ended the notification");
         close_notification(id);
         assert_eq!(*seen.lock().unwrap(), [(id, CloseReason::Dismissed)]);
+    }
+
+    #[test]
+    fn a_resident_notification_outlives_its_action() {
+        let _guard = isolated();
+        mark_server_active();
+        let seen = record_closes();
+        set_action_hook(|_, _, _| {});
+        let mut request = request_with_actions(&["default", "Next track"]);
+        request.resident = true;
+        let id = push_request_from(request, Some(":1.5"));
+        assert!(invoke_default_action(id));
+        assert!(invoke_default_action(id));
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

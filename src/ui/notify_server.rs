@@ -97,37 +97,45 @@ fn emit_action(id: u32, key: &str, sender: Option<&str>) {
     }
 }
 
-/// R3.7: read the `urgency` and `transient` hints out of `a{sv}`.
-fn hints_of(hints: Option<glib::Variant>) -> (bool, bool) {
+/// The hints the server acts on.
+#[derive(Default)]
+struct Hints {
+    critical: bool,
+    transient: bool,
+    resident: bool,
+}
+
+/// R3.7: read the known hints out of `a{sv}`.
+fn hints_of(hints: Option<glib::Variant>) -> Hints {
+    let mut known = Hints::default();
     let Some(hints) = hints else {
-        return (false, false);
+        return known;
     };
-    let mut critical = false;
-    let mut transient = false;
     for i in 0..hints.n_children() {
         let entry = hints.child_value(i);
         let key_variant = entry.child_value(0);
-        let key = key_variant.str().unwrap_or_default();
         let value = entry.child_value(1).as_variant();
-        match key {
+        let flag = || {
+            value
+                .as_ref()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false)
+        };
+        match key_variant.str().unwrap_or_default() {
             "urgency" => {
                 // The spec says a byte; some clients send an int32.
                 let level = value.as_ref().and_then(|v| {
                     v.get::<u8>()
                         .or_else(|| v.get::<i32>().map(|level| u8::try_from(level).unwrap_or(0)))
                 });
-                critical = level == Some(2);
+                known.critical = level == Some(2);
             }
-            "transient" => {
-                transient = value
-                    .as_ref()
-                    .and_then(|v| v.get::<bool>())
-                    .unwrap_or(false);
-            }
+            "transient" => known.transient = flag(),
+            "resident" => known.resident = flag(),
             _ => {}
         }
     }
-    (critical, transient)
+    known
 }
 
 /// Acquire `org.freedesktop.Notifications` and start recording notifications.
@@ -255,7 +263,11 @@ fn handle_method_call(
                 .then(|| params.child_value(5).get::<Vec<String>>())
                 .flatten()
                 .unwrap_or_default();
-            let (critical, transient) = hints_of(hints);
+            let Hints {
+                critical,
+                transient,
+                resident,
+            } = hints_of(hints);
             let mut request = crate::services::notifications::NotificationRequest {
                 app_name,
                 summary,
@@ -263,6 +275,7 @@ fn handle_method_call(
                 replaces_id,
                 critical,
                 transient,
+                resident,
                 expire_timeout,
                 actions,
             };

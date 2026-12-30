@@ -19,6 +19,15 @@ pub(crate) struct Results {
     /// The footer's "8 of 24", so every render updates it, whoever asked for
     /// the render (L2).
     counter: Option<Label>,
+    /// These are the quick rows; the complete ones are on their way (P3-1).
+    quick: bool,
+}
+
+/// Whether the complete rows are highlighted from the top again. The quick
+/// rows did the same, so a highlight still there is not the user's choice, and
+/// Enter has to run the best match however late it came.
+fn starts_from_the_top(replaces_quick_rows: bool, selected: usize) -> bool {
+    replaces_quick_rows && selected == 0
 }
 
 impl Results {
@@ -42,6 +51,15 @@ impl Results {
     pub(crate) fn replace(&mut self, actions: Vec<Action>, query: &str) {
         self.actions = actions;
         self.query = query.to_string();
+        self.quick = false;
+    }
+
+    fn mark_quick(&mut self) {
+        self.quick = true;
+    }
+
+    fn has_quick_rows_of(&self, query: &str) -> bool {
+        self.quick && self.query == query
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&Action> {
@@ -305,9 +323,21 @@ pub(crate) fn deliver_results(
     actions: Vec<Action>,
     phase: Phase,
 ) {
+    let selected = list
+        .selected_row()
+        .and_then(|row| action_index_for_row(&row))
+        .unwrap_or(0);
+    let from_the_top = {
+        let results = results.borrow();
+        starts_from_the_top(results.has_quick_rows_of(query), selected)
+    };
     render_results(&launcher.borrow(), results, list, query, counter, actions);
     if phase == Phase::Quick {
+        results.borrow_mut().mark_quick();
         return;
+    }
+    if from_the_top {
+        select_first_action_row(list);
     }
     // Upgraded into a local so no borrow of `results` is held while the
     // selected row runs (it may refresh the list again).
@@ -770,7 +800,28 @@ pub(crate) fn action_index_from_tag(tag: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingEnter, RowEntrance, entrance_classes, result_count_text, typed_section};
+    use super::{
+        PendingEnter, Results, RowEntrance, entrance_classes, result_count_text,
+        starts_from_the_top, typed_section,
+    };
+
+    #[test]
+    fn a_late_best_match_is_highlighted_unless_the_user_chose_a_row() {
+        let mut results = Results::new();
+        results.replace(Vec::new(), "fi");
+        results.mark_quick();
+        assert!(starts_from_the_top(results.has_quick_rows_of("fi"), 0));
+        assert!(
+            !starts_from_the_top(results.has_quick_rows_of("fi"), 2),
+            "moved with the arrows"
+        );
+        assert!(!results.has_quick_rows_of("fir"));
+        results.replace(Vec::new(), "fi");
+        assert!(
+            !results.has_quick_rows_of("fi"),
+            "a refresh of the complete rows keeps the highlight"
+        );
+    }
 
     #[test]
     fn a_query_counts_its_results() {

@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{Align, Application, Box as GtkBox, Label, Orientation, Revealer, Window};
@@ -31,6 +31,8 @@ pub(super) struct ToastOsd {
     label: Label,
     revealer: Revealer,
     hovered: Rc<Cell<bool>>,
+    /// Until when it is shown at least, whatever the pointer does.
+    shown_until: Rc<Cell<Instant>>,
     generation: u64,
 }
 
@@ -114,7 +116,15 @@ pub fn show_toast_for(
     }
     osd.window.set_visible(true);
     osd.revealer.set_reveal_child(true);
+    osd.shown_until
+        .set(Instant::now() + Duration::from_millis(visible_ms));
     dismiss_after(osd.generation, visible_ms);
+}
+
+/// How long a toast stays once the pointer left it with `left` of its own
+/// time to go.
+fn after_hover_ms(left: Duration) -> u64 {
+    AFTER_HOVER_MS.max(left.as_millis() as u64)
 }
 
 /// Fade the toast of `generation` out after `delay_ms`, unless a newer one
@@ -162,6 +172,7 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
     pill.append(&label);
 
     let hovered = Rc::new(Cell::new(false));
+    let shown_until = Rc::new(Cell::new(Instant::now()));
     let motion = gtk::EventControllerMotion::new();
     {
         let hovered = Rc::clone(&hovered);
@@ -169,6 +180,7 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
     }
     {
         let hovered = Rc::clone(&hovered);
+        let shown_until = Rc::clone(&shown_until);
         motion.connect_leave(move |_| {
             hovered.set(false);
             // `try_borrow`: GTK can emit this from inside another call.
@@ -178,7 +190,8 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
                     .and_then(|slot| slot.as_ref().map(|osd| osd.generation))
             });
             if let Some(generation) = shown {
-                dismiss_after(generation, AFTER_HOVER_MS);
+                let left = shown_until.get().saturating_duration_since(Instant::now());
+                dismiss_after(generation, after_hover_ms(left));
             }
         });
     }
@@ -198,6 +211,7 @@ fn build_toast_osd(app: &Application) -> ToastOsd {
         label,
         revealer,
         hovered,
+        shown_until,
         generation: 0,
     }
 }
@@ -234,5 +248,11 @@ mod tests {
         assert!(shown.starts_with("Could not save the key to"), "{shown}");
         assert!(shown.ends_with(": permission denied"), "{shown}");
         assert!(shown.contains('…'));
+    }
+
+    #[test]
+    fn crossing_a_toast_does_not_cut_its_time_short() {
+        assert_eq!(after_hover_ms(Duration::from_millis(4200)), 4200);
+        assert_eq!(after_hover_ms(Duration::ZERO), AFTER_HOVER_MS);
     }
 }

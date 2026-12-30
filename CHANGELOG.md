@@ -58,7 +58,8 @@ the section under a version heading and tags it `vX.Y.Z`.
   while the pointer is on them.
 - "Hotkey binding copied" no longer appears when the copy failed.
 - A notification's actions now work from the history: apps are told it was
-  closed only when it leaves the history, not when its popup does.
+  closed only when it leaves the history, not when its popup does. Invoking an
+  action ends the notification unless the app marked it `resident`.
 - "Clear all" and dismissing a notification can be undone with Ctrl+Z for 5
   seconds.
 - The Audio view no longer lists port links as streams.
