@@ -625,7 +625,8 @@ fn values_do_not_execute_in_any_shell_construct() {
         ),
         ("if((1<{{clipboard}})); then :; fi", "a[$(echo PWNED >&2)]"),
         (
-            "while((0>{{clipboard}})); do :; done",
+            // `break`: dash reads `((0>x))` as a redirection that succeeds.
+            "while((0>{{clipboard}})); do break; done",
             "a[$(echo PWNED >&2)]",
         ),
         (
@@ -716,6 +717,10 @@ fn values_do_not_execute_in_any_shell_construct() {
             "; echo PWNED >&2",
         ),
     ];
+    // Some templates are redirections in one shell or another: keep the files
+    // they create out of the source tree.
+    let dir = std::env::temp_dir().join(format!("zeshicast-constructs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     for (template, value) in cases {
         let ctx = PlaceholderContext::new("", Some(&value.to_string()));
         let expanded = expand_placeholders_shell(template, &ctx);
@@ -723,6 +728,7 @@ fn values_do_not_execute_in_any_shell_construct() {
             let Ok(output) = std::process::Command::new(shell)
                 .arg("-c")
                 .arg(&expanded)
+                .current_dir(&dir)
                 .output()
             else {
                 continue;
@@ -734,6 +740,7 @@ fn values_do_not_execute_in_any_shell_construct() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Being careful must not cost the ordinary templates their values.
