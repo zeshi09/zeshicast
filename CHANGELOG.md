@@ -9,6 +9,11 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-31
+
+Back up `~/.config/zeshicast` before upgrading: the database format changes and
+0.7.2 cannot open it afterwards. GTK 4.14 or newer is required.
+
 ### Added
 
 - Screen readers: the selected result and the number of results, opened views,
