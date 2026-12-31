@@ -37,7 +37,7 @@ const GTK_BUILTIN_CLASSES: &[&str] = &[
 
 /// Selector names that look like classes but are GTK nodes or theme classes
 /// the stylesheet restyles (`.linked > button`): used by GTK, not by us.
-const GTK_STYLED_BY_US: &[&str] = &["linked"];
+const GTK_STYLED_BY_US: &[&str] = &["horizontal", "hovering", "linked", "vertical"];
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

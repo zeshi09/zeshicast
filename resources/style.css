@@ -1603,21 +1603,59 @@ switch:checked slider {
   background: @on_accent;
 }
 
-scrollbar {
-  background: transparent;
+/* 8px in all, the inset of a row: the bar runs beside the selection pill and
+   never over it. Every size is set here, as themes put a wide transparent
+   border around the slider; `background-clip` keeps ours unpainted. */
+scrollbar,
+scrollbar trough {
+  background: none;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+scrollbar slider {
+  background-color: alpha(@window_fg, 0.300);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 4px;
+  box-shadow: none;
+  outline: none;
+  margin: 0;
   min-width: 4px;
   min-height: 4px;
 }
 
-scrollbar slider {
-  background: alpha(@window_fg, 0.100);
-  border-radius: 2px;
-  min-width: 4px;
-  min-height: 24px;
+scrollbar.vertical slider {
+  min-height: 32px;
 }
 
-scrollbar slider:hover {
-  background: alpha(@window_fg, 0.180);
+scrollbar.horizontal slider {
+  min-width: 32px;
+}
+
+/* Thicker under the pointer, in the same 8px. */
+scrollbar.hovering slider,
+scrollbar slider:hover,
+scrollbar slider:active {
+  background-color: alpha(@window_fg, 0.450);
+  border-width: 1px;
+}
+
+scrollbar.vertical.hovering slider,
+scrollbar.vertical slider:hover,
+scrollbar.vertical slider:active {
+  min-width: 6px;
+}
+
+scrollbar.horizontal.hovering slider,
+scrollbar.horizontal slider:hover,
+scrollbar.horizontal slider:active {
+  min-height: 6px;
 }
 
 /* ════════════════════════════════════════════════════════════

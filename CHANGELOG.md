@@ -9,6 +9,12 @@ the section under a version heading and tags it `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Fixed
+
+- The scroll bar was a wide block that ran under the selected row with some GTK
+  themes: it is a thin line beside the rows now, a little thicker under the
+  pointer.
+
 ## [0.8.0] — 2026-12-31
 
 Back up `~/.config/zeshicast` before upgrading: the database format changes and
